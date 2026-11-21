@@ -1,3 +1,5 @@
 /target/
 /data/
 *.sqlite*
+*.synthera
+/.synthera-*.tmp

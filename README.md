@@ -1,72 +1,76 @@
-# Synthera Studio
+# Synthera
 
-Double-click **Synthera Studio.exe** in this folder. The Windows 11 x64 release runs locally on the CPU. Both executables use the SQLite library shipped with Windows. You can use the release without installing Rust, downloading model weights, signing in, or configuring the GTX 1070.
+**Synthera is an experimental, general purpose, trainable foundation model architecture written in Rust.** It learns to predict the next byte in arbitrary input streams, without pretrained models, a Transformer backbone, symbolic rules, or task specific cognitive modules. The trained model is stored in a single portable `.synthera` file, which another process can load for inference, evaluation, or further training.
 
-## Try it in one minute
+**Research status:** Functional CPU research prototype, **not** a frontier LLM, not yet capable of general assistant quality, and not proven to be more efficient than Transformers at comparable accuracy. Its biological analogies are computational hypotheses, not simulations of molecular biology.
 
-1. Open **Conversation**, select **Learn a program**, then **Send**. The example teaches a transformation called *ordered doubles* from three pairs of integer lists.
-2. Send `Run it on [5, -3, 2]`. The result should be `[-6, 4, 10]`.
-3. Send `Show Rust for ordered doubles` to see a standalone function you can copy.
-4. Open **Memory** to inspect the procedure and its demonstrations. Close and reopen Studio to use them again.
+## Quick start
 
-## What you can teach
+Build from source with a recent stable Rust toolchain and SQLite development library. Windows 11 uses the built in `winsqlite3` library.
 
-Send one message at a time. Type `help` for examples or `operations` for the program vocabulary.
-
-| Task | Messages to try, in order |
-| --- | --- |
-| Learn and correct a fact | `Remember launch day = Friday` → `What is launch day?` → `Remember launch day = Monday` |
-| Trace physical containment | `The notebook is in the drawer.` → `The drawer is in the desk.` → `Is the notebook inside the desk?` |
-| Teach phrasing | After learning *ordered doubles*, send `Phrase arrange these values = ordered doubles` → `Please arrange these values [4, 1, 3]` |
-| Learn and plan a route | `Observe foyer \| east \| gallery` → `Observe gallery \| north \| studio` → `Plan from foyer to studio` |
-| Predict an action | `Predict east from foyer`. Repeated new observations can change the prediction. |
-| Calculate | `Calculate (14 + 6) * 3` |
-| Inspect a response | `Why?` displays the last answer, its route and recorded work count. |
-
-To teach your own procedure, use a name and two to eight distinct demonstrations. A fitting program is a hypothesis. A new input that distinguishes two plausible rules is a good additional demonstration. Reissue the lesson with the original examples and the new one to revise the procedure.
-
-```text
-Learn tidy: [3, 1, 3] -> [1, 3]; [4, 2, 2] -> [2, 4]; [7, -1, 7] -> [-1, 7]
-Run tidy on [8, 3, 8, 1]
+```bash
+cargo build --release --locked --bin synthera
+cargo test --locked --all-targets
 ```
 
-## Experiments and performance
+Create training and validation text files. Then:
 
-**Experiments → Programs** compares seven solvers. Enter a seed, task count and candidate budget, then select **Run suite**. **Transitions** runs a separate noisy prediction experiment with hidden changes. Both suites use generated research data independent of your personal memories.
-
-**Performance** shows current and peak process working set, database size, process I/O and recent turn timing. Windows file caching can affect disk timings. The program search default uses two-way residual search. Send `Search mode adaptive` to enable the learned proposal weights, or `Search mode residual` to restore the default. Both modes save demonstrated programs. F1–F4 switch among the four views.
-
-## Keep or move your knowledge
-
-The default database is `%LOCALAPPDATA%\Synthera\memory.sqlite`. Studio and the CLI use the same file. To back it up, close Studio and any Synthera CLI sessions, then copy the **entire Synthera data folder**. To put knowledge on another SSD, launch with an explicit database path. Existing knowledge moves with the copied database files.
-
-```powershell
-& '.\Synthera Studio.exe' --db 'D:\Synthera\memory.sqlite'
-.\synthera.exe --db 'D:\Synthera\memory.sqlite' stats
+```bash
+cargo run --release -- init --out seed.synthera --width 48 --groups 3 --slots 0
+cargo run --release -- train --model seed.synthera --data ./corpus/train --out trained.synthera --epochs 3
+cargo run --release -- eval --model trained.synthera --data ./corpus/validation
+cargo run --release -- generate --model trained.synthera --prompt "Once upon a time" --bytes 256 --temperature 0.7
+cargo run --release -- inspect --model trained.synthera
 ```
 
-The CLI can stream a UTF-8 file into memory. A line with a tab becomes a fact with a key and value. A plain line becomes a searchable note identified by its source path and line number. Values can occupy up to 8,192 UTF-8 bytes. Imports commit in batches of 128 lines and can be rerun after correcting an error. Exact fact lookup and ranked word search serve different purposes. Word search considers a bounded set of recent postings per term.
+For the built binary, replace `cargo run --release --` with `synthera` (or `./target/release/synthera`). **The `init` and `train` commands never overwrite an existing checkpoint.** Resume from `trained.synthera` and output `trained-v2.synthera` to continue learning. A model file is self contained: no external SQLite database, tokenizer, prompt template, Python runtime, or companion state file is needed.
 
-```powershell
-.\synthera.exe import .\notes.txt
-.\synthera.exe memory launch
-.\synthera.exe chat
+Training recursively streams files with extensions `txt`, `md`, `jsonl`, `json`, `rs`, `csv`, `tsv`, `py`, `html`, `xml`, `c`, `h`, `cpp`, `js`, `toml`, and `log`. When given a file directly, it trains on its bytes. JSONL is treated as *raw text*, not as a parsed chat dataset. Documents reset recurrent state by default, preventing context leakage between files; `--carry` continues the saved training stream for the very first document. Use separate held out files to avoid evaluating on the training corpus.
+
+### Benchmarks
+
+```bash
+cargo run --release -- compare --train ./corpus/train --eval ./corpus/validation --width 48 --groups 3 --epochs 2
+cargo run --release -- probe --model trained.synthera --data ./choices.tsv
 ```
 
-## Build and reproduce
+`compare` uses identically seeded Pulse and dense recurrent controls, and prints byte level cross entropy and measured CPU times. It is an **architecture ablation**, not a parameter matched Transformer comparison. `probe` expects tab separated `prompt<TAB>correct<TAB>foil` lines with equal byte length completions. The reported metric is forced choice likelihood, not general reasoning ability.
 
-From this folder, with the Windows x64 MSVC Rust toolchain and Windows SDK installed:
+## Architecture
 
-```powershell
-cargo build --release --locked --offline
-cargo test --release --locked --offline
-cargo clippy --all-targets --offline -- -D warnings
-.\synthera.exe bench 73 256 480 research\rerun
-.\synthera.exe bench-one "Two-way residual" 73 256 480 research\rerun
-.\synthera.exe drift 73 32000
+The default **Pulse** substrate learns reusable distributed state updates across text with:
+
+- **Electrochemical analog:** sparse, competitive populations of recurrent continuous activity; the learned input embedding and neighboring / self recurrent couplings determine excitation.
+- **Protein mediated adaptation analog:** learned decay constants of per-cell slow traces that accumulate activity and feed back into the recurrent dynamics. These traces are continuous numerical state, not hardcoded concepts or protein chemistry.
+- **Neuromodulation analog:** smoothed surprise from next byte prediction modulates recurrent update rates and recruits additional compute. A differentiable gate learns how fast an active cell updates.
+- **Self organization and plasticity:** population selection changes as embeddings train; selected recurrent parameters, slow time constants and gates learn with truncated backpropagation through time.
+- **Optional associative memory:** `--slots 16384` enables a disk backed n-gram evidence bank. This is a separately measurable statistical baseline/augmentation, not a symbolic cognitive module or an external dependency.
+
+State advances once per byte; computation is **linear in sequence length for fixed model width and memory budget**, but training is sequential on the CPU and does *not* currently have optimized GPU kernels, parallel scans, mixed precision, or sparse parameter paging. A larger checkpoint file does not automatically imply smaller peak VRAM/RAM usage. The optional associative bank is cached within bounded memory, but **neural weights remain resident in RAM**.
+
+See [architecture and experiments](docs/ARCHITECTURE.md) for the mathematical mechanism, limitations, format, evaluation methodology, and a realistic research roadmap.
+
+## Rust library
+
+```rust
+use std::path::Path;
+use synthera::model::Model;
+
+fn main() -> synthera::Result<()> {
+    let mut model = Model::load(Path::new("trained.synthera"))?;
+    let mut session = model.session();
+    let output = model.generate(&mut session, b"Hello", 120, 0.7, 42)?;
+    println!("{}", String::from_utf8_lossy(&output));
+    Ok(())
+}
 ```
 
-The build produces both executables in `target\release`. All application, learning and benchmark source is Rust. The current language interface covers typed operations, learned phrases and local retrieval. Program synthesis is limited to compositions of integer-list primitives. Open-domain conversation, unrestricted software engineering, and frontier-level efficiency remain research goals.
+For more granular inference, use `Model::feed` and `Model::probabilities`. `Model::resume` opens a training capable copy and `Model::save` publishes a new artifact. Inference sessions are separate from model weights; the saved training stream is part of the checkpoint for precise continuation.
 
-[Read the research results, protocol and limitations](research/REPORT.md).
+## Legacy experiments
 
+The previous command grammar, program induction experiments, world graph and Synthera Studio remain in the repository **only for reproducibility and migration**. They are not the foundation model and are not involved in its inference or learning pipeline. The checked in prototype `.exe` files were removed because they represented that obsolete application rather than the current architecture. Historic benchmarks are in [research/REPORT.md](research/REPORT.md).
+
+## Status and contribution
+
+This is an exploratory research project. Reaching contemporary LLM quality requires substantially larger datasets, more compute, stronger training infrastructure, and controlled comparison against RetNet/RWKV/Mamba and Transformer baselines. Avoid claims of emergent intelligence, biologically faithful chemistry, or superior efficiency without reproducible data. See [AGENTS.md](AGENTS.md) for repository work guidance.

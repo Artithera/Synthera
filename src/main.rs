@@ -1,156 +1,176 @@
-use std::{
-    io::{self, BufRead, Write},
-    path::{Path, PathBuf},
-};
-use synthera::{
-    bench,
-    engine::Engine,
-    memory::{default_path, Memory},
-    metrics, Result,
-};
-const USAGE:&str="Synthera 0.1 • local research workbench\n\nsynthera [--db PATH] chat\nsynthera [--db PATH] ask \"message\"\nsynthera [--db PATH] memory [search text]\nsynthera [--db PATH] import FILE\nsynthera [--db PATH] stats\nsynthera bench [SEED=42] [CASES=64] [BUDGET=480] [OUTPUT_DIRECTORY]\nsynthera drift [SEED=42] [EVENTS=32000]\nsynthera storage-bench NEW_DB [RECORDS=16384] [BYTES=4096]\n\nLaunch synthera-studio.exe for the desktop app. Type help in conversation for examples.";
-fn run() -> Result<()> {
-    let mut args: Vec<_> = std::env::args().skip(1).collect();
-    let mut path = default_path();
-    if args.first().is_some_and(|s| s == "--db") {
-        if args.len() < 2 {
-            return Err("--db requires a path.".into());
+//! Foundation model command line interface. Legacy symbolic experiments remain in
+//! the library and native Studio, not in the primary training/inference workflow.
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::Path;
+use synthera::model::{workflow, Architecture, Config, Model};
+use synthera::Result;
+
+const HELP: &str = r#"Synthera | experimental general purpose recurrent foundation models
+
+  synthera init     --out MODEL.synthera [--width 48 --groups 3 --slots 0 --rate 0.002 --seed 42]
+  synthera train    --model IN.synthera --data CORPUS --out OUT.synthera [--epochs 1] [--carry]
+  synthera eval     --model MODEL.synthera --data HELD_OUT_CORPUS
+  synthera probe    --model MODEL.synthera --data CHOICES.tsv
+  synthera generate --model MODEL.synthera --prompt "text" [--bytes 256 --temperature 0.8 --seed 42] [--raw]
+  synthera inspect  --model MODEL.synthera
+  synthera compare  --train CORPUS --eval HELD_OUT_CORPUS [--width 48 --groups 3 --epochs 1 --seed 42]
+
+init also accepts --architecture pulse|dense|counts. Counts requires --slots >= 1024.
+Dataset paths may be a UTF-8/binary byte file or a directory of supported text files.
+Training consumes raw bytes and does not parse JSONL records or understand chat instructions.
+Save checkpoints to new paths. No existing model file is overwritten.
+Use a separate held-out corpus for honest evaluation.
+"#;
+
+fn flags(args: &[String], allowed: &[&str]) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        if !allowed.contains(&key) { return Err(format!("Unknown option: {}", key)); }
+        if map.contains_key(key) { return Err(format!("Repeated option: {}", key)); }
+        if key == "--carry" || key == "--raw" {
+            map.insert(key.to_string(), "true".into());
+            i += 1;
+        } else {
+            let val = args.get(i + 1).ok_or_else(|| format!("Missing value for {}", key))?;
+            map.insert(key.to_string(), val.clone());
+            i += 2;
         }
-        path = PathBuf::from(&args[1]);
-        args.drain(0..2);
     }
-    let cmd = args.first().map(String::as_str).unwrap_or("help");
-    match cmd {
-        "help" | "-h" | "--help" => println!("{USAGE}"),
-        "storage-bench" => {
-            let path = Path::new(args.get(1).ok_or("Supply a new database path.")?);
-            let val = |i: usize, def: usize| {
-                args.get(i)
-                    .map(|s| s.parse::<usize>())
-                    .transpose()
-                    .map(|v| v.unwrap_or(def))
-                    .map_err(|e| e.to_string())
-            };
-            print!(
-                "{}",
-                synthera::storage_bench::run(path, val(2, 16384)?, val(3, 4096)?, 42)?
-            );
+    Ok(map)
+}
+fn required<'a>(args: &'a HashMap<String, String>, key: &str) -> Result<&'a str> {
+    args.get(key).map(String::as_str).ok_or_else(|| format!("Missing {}", key))
+}
+fn number<T: std::str::FromStr>(
+    args: &HashMap<String, String>, key: &str, default: T
+) -> Result<T> where T::Err: std::fmt::Display {
+    args.get(key).map(|s| s.parse::<T>()
+        .map_err(|e| format!("Invalid {}: {}", key, e))).unwrap_or(Ok(default))
+}
+fn config(args: &HashMap<String, String>) -> Result<Config> {
+    let mut c = Config::default();
+    c.width = number(args, "--width", c.width)?;
+    c.groups = number(args, "--groups", c.groups)?;
+    c.slots = number(args, "--slots", c.slots)?;
+    c.rate = number(args, "--rate", c.rate)?;
+    c.seed = number(args, "--seed", c.seed)?;
+    c.architecture = match args.get("--architecture").map(String::as_str).unwrap_or("pulse") {
+        "pulse" => Architecture::Pulse,
+        "dense" => Architecture::Dense,
+        "counts" => Architecture::Counts,
+        other => return Err(format!("Unknown architecture: {}", other)),
+    };
+    c.validate()?;
+    Ok(c)
+}
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first().map(String::as_str) else {
+        println!("{}", HELP);
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match command {
+        "help" | "-h" | "--help" => println!("{}", HELP),
+        "init" => {
+            let opts = flags(rest, &[
+                "--out", "--width", "--groups", "--slots", "--rate", "--seed", "--architecture"
+            ])?;
+            let out = Path::new(required(&opts, "--out")?);
+            let mut model = Model::create(config(&opts)?)?;
+            model.save(out)?;
+            println!("Created {}\n{}", out.display(), model.describe());
         }
-        "drift" => {
-            let seed = args
-                .get(1)
-                .map(|v| v.parse::<u64>())
-                .transpose()
-                .map_err(|e| e.to_string())?
-                .unwrap_or(42);
-            let n = args
-                .get(2)
-                .map(|v| v.parse::<usize>())
-                .transpose()
-                .map_err(|e| e.to_string())?
-                .unwrap_or(32000);
-            print!("{}", synthera::world::drift(seed, n)?.csv());
-        }
-        "bench" | "bench-one" => {
-            let only = if cmd == "bench-one" {
-                Some(args.get(1).ok_or("Specify a method name.")?.as_str())
-            } else {
-                None
-            };
-            let offset = usize::from(only.is_some());
-            let parse = |i: usize, default: u64| {
-                args.get(i + offset)
-                    .map(|v| v.parse::<u64>().map_err(|e| e.to_string()))
-                    .unwrap_or(Ok(default))
-            };
-            let report = bench::run_selected(
-                parse(1, 42)?,
-                parse(2, 64)? as usize,
-                parse(3, bench::DEFAULT_BUDGET as u64)? as usize,
-                only,
+        "train" => {
+            let opts = flags(rest, &[
+                "--model", "--data", "--out", "--epochs", "--carry"
+            ])?;
+            let mut model = Model::resume(Path::new(required(&opts, "--model")?))?;
+            let data = Path::new(required(&opts, "--data")?);
+            let out = Path::new(required(&opts, "--out")?);
+            let epochs = number(&opts, "--epochs", 1usize)?;
+            let score = workflow::train_corpus(
+                &mut model, data, epochs, opts.contains_key("--carry"),
+                |epoch, path, metric| eprintln!(
+                    "epoch {} | {} | {}", epoch, path.display(), metric.summary()
+                )
             )?;
-            println!("{}", report.table());
-            if let Some(dir) = args.get(4 + offset) {
-                let dir = Path::new(dir);
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                let mut stem = format!("seed-{}-n{}-b{}", report.seed, report.cases, report.budget);
-                if only.is_some() {
-                    stem.push('-');
-                    stem.push_str(&report.rows[0].name.to_ascii_lowercase().replace(' ', "-"));
-                }
-                for (suffix, content) in [("summary", &report.csv()), ("tasks", &report.raw)] {
-                    std::fs::write(dir.join(format!("{stem}-{suffix}.csv")), content)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
+            model.save(out)?;
+            println!("Trained: {}\nSaved: {}\n{}", score.summary(), out.display(), model.describe());
         }
-        "ask" | "chat" => {
-            let engine = Engine::open(&path)?;
-            if cmd == "ask" {
-                let a = engine.ask(&args[1..].join(" "))?;
-                println!("{}", a.text);
+        "eval" => {
+            let opts = flags(rest, &["--model", "--data"])?;
+            let mut model = Model::load(Path::new(required(&opts, "--model")?))?;
+            let score = workflow::evaluate(&mut model, Path::new(required(&opts, "--data")?))?;
+            println!("{}", score.summary());
+        }
+        "probe" => {
+            let opts = flags(rest, &["--model", "--data"])?;
+            let mut model = Model::load(Path::new(required(&opts, "--model")?))?;
+            let r = workflow::choices(&mut model, Path::new(required(&opts, "--data")?))?;
+            println!("{} trials | {} wins | {} ties | {:.2}% forced-choice accuracy",
+                r.total, r.wins, r.ties, 100.0 * r.accuracy());
+        }
+        "generate" => {
+            let opts = flags(rest, &[
+                "--model", "--prompt", "--bytes", "--temperature", "--seed", "--raw"
+            ])?;
+            let mut model = Model::load(Path::new(required(&opts, "--model")?))?;
+            let mut session = model.session();
+            let out = model.generate(
+                &mut session, required(&opts, "--prompt")?.as_bytes(),
+                number(&opts, "--bytes", 256usize)?,
+                number(&opts, "--temperature", 0.8f32)?,
+                number(&opts, "--seed", 42u64)?
+            )?;
+            if opts.contains_key("--raw") {
+                io::stdout().write_all(&out).map_err(|e| e.to_string())?;
             } else {
-                println!("Synthera · {} · type help or /quit", path.display());
-                let stdin = io::stdin();
-                let mut lines = stdin.lock().lines();
-                loop {
-                    print!("\nYou > ");
-                    io::stdout().flush().map_err(|e| e.to_string())?;
-                    let Some(line) = lines.next() else { break };
-                    let line = line.map_err(|e| e.to_string())?;
-                    if line.trim() == "/quit" {
-                        break;
-                    }
-                    match engine.ask(&line) {
-                        Ok(a) => println!("\n{}\n[{} · {} µs]", a.text, a.route, a.micros),
-                        Err(e) => println!("{e}"),
-                    }
-                }
+                println!("{}", String::from_utf8_lossy(&out));
             }
         }
-        "memory" | "import" | "stats" => {
-            let m = Memory::open(&path)?;
-            match cmd {
-                "memory" => {
-                    let records = if args.len() > 1 {
-                        m.search(&args[1..].join(" "), 50)?
-                    } else {
-                        m.page(i64::MAX, 50)?
-                    };
-                    for r in records {
-                        println!(
-                            "#{}  {}  {}  [r{}]\n  {}",
-                            r.id, r.kind, r.key, r.revision, r.value
-                        );
-                    }
-                }
-                "import" => println!(
-                    "Processed {} records.",
-                    m.import(Path::new(
-                        args.get(1).ok_or("Specify a UTF-8 file to import.")?
-                    ))?
-                ),
-                _ => {
-                    let u = metrics::usage();
-                    println!("SQLite address limit: {} bytes", m.max_bytes()?);
-                    println!(
-                        "{}\n{} records · {} database · {} working set · {} peak working set",
-                        path.display(),
-                        m.count()?,
-                        metrics::bytes(m.bytes()?),
-                        metrics::bytes(u.working_set),
-                        metrics::bytes(u.peak)
-                    );
-                }
+        "inspect" => {
+            let opts = flags(rest, &["--model"])?;
+            let model = Model::load(Path::new(required(&opts, "--model")?))?;
+            println!("{}", model.describe());
+        }
+        "compare" => {
+            let opts = flags(rest, &[
+                "--train", "--eval", "--width", "--groups", "--epochs", "--seed"
+            ])?;
+            let epochs = number(&opts, "--epochs", 1usize)?;
+            let mut c = Config::default();
+            c.width = number(&opts, "--width", c.width)?;
+            c.groups = number(&opts, "--groups", c.groups)?;
+            c.seed = number(&opts, "--seed", c.seed)?;
+            c.slots = 0;
+            println!("architecture,parameters,train_bpb,eval_bpb,train_bytes,eval_bytes,train_seconds,eval_seconds");
+            for arch in [Architecture::Pulse, Architecture::Dense] {
+                c.architecture = arch;
+                c.validate()?;
+                let mut model = Model::create(c)?;
+                let train = workflow::train_corpus(
+                    &mut model, Path::new(required(&opts, "--train")?), epochs, false,
+                    |_, _, _| {}
+                )?;
+                let eval = workflow::evaluate(
+                    &mut model, Path::new(required(&opts, "--eval")?)
+                )?;
+                println!("{:?},{},{:.6},{:.6},{},{},{:.4},{:.4}",
+                    arch, model.parameters(), train.bpb(), eval.bpb(),
+                    train.bytes, eval.bytes, train.seconds, eval.seconds);
             }
         }
-        _ => return Err(format!("Unknown command.\n{USAGE}")),
+        _ => return Err(format!("Unknown command: {}\n{}", command, HELP)),
     }
     Ok(())
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("Synthera: {e}");
+        eprintln!("Synthera: {}", e);
         std::process::exit(1);
     }
 }
