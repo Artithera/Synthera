@@ -1,5 +1,0 @@
-seed,events,changes,early_events,method,latent_correct,observed_correct,early_correct
-211,32000,625,4996,Lifetime frequency,9445,9104,895
-211,32000,625,4996,Slow trace,21070,17558,72
-211,32000,625,4996,Fast trace,29528,23755,2951
-211,32000,625,4996,Surprise gate,29247,23550,2538

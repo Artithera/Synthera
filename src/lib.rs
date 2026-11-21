@@ -1,13 +1,11 @@
-pub mod bench;
-mod dense;
-pub mod engine;
-mod math;
-pub mod memory;
-pub mod metrics;
-pub mod model;
-pub mod program;
-mod sql;
-pub mod storage_bench;
-pub mod world;
+//! Synthera: sparse electrochemical state fabric research platform.
+//! No attention backbone, task scripts, or external runtime dependencies.
 
-pub type Result<T> = std::result::Result<T, String>;
+pub mod format;
+pub mod model;
+pub mod train;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub use model::{Config, LazyModel, Model, Session};
+pub use train::{evaluate, generate, train, Metrics};

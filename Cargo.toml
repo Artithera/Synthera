@@ -1,22 +1,19 @@
 [package]
 name = "synthera"
-version = "0.3.0"
+version = "0.1.0"
 edition = "2021"
-default-run = "synthera"
-description = "Experimental general purpose sparse recurrent foundation models with portable checkpoints"
+rust-version = "1.75"
+description = "Sparse Electrochemical State Fabric: experimental trainable recurrent foundation model"
+license = "MIT"
 
 [lib]
+name = "synthera"
 path = "src/lib.rs"
 
 [[bin]]
 name = "synthera"
 path = "src/main.rs"
 
-[[bin]]
-name = "synthera-legacy-studio"
-path = "src/studio.rs"
-
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true

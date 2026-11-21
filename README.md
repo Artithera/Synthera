@@ -1,76 +1,80 @@
 # Synthera
 
-**Synthera is an experimental, general purpose, trainable foundation model architecture written in Rust.** It learns to predict the next byte in arbitrary input streams, without pretrained models, a Transformer backbone, symbolic rules, or task specific cognitive modules. The trained model is stored in a single portable `.synthera` file, which another process can load for inference, evaluation, or further training.
+**Synthera is an experimental, general purpose foundation model substrate written in Rust.** It trains a causal next-byte distribution from arbitrary data using the **Sparse Electrochemical State Fabric (SESF)**, with learned recurrent electrical activity, slower chemical and proteinlike adaptation traces, neuromodulated update gates, and genuinely skipped computation for inactive groups.
 
-**Research status:** Functional CPU research prototype, **not** a frontier LLM, not yet capable of general assistant quality, and not proven to be more efficient than Transformers at comparable accuracy. Its biological analogies are computational hypotheses, not simulations of molecular biology.
+It is a **research implementation**, not an LLM-quality model, and efficiency or intelligence advantages over state-of-the-art architectures remain unproven. There are no pretrained weights, task specific symbolic modules, Python dependencies, or Transformer layers.
 
 ## Quick start
 
-Build from source with a recent stable Rust toolchain and SQLite development library. Windows 11 uses the built in `winsqlite3` library.
+Install stable Rust, then:
 
 ```bash
-cargo build --release --locked --bin synthera
-cargo test --locked --all-targets
-```
-
-Create training and validation text files. Then:
-
-```bash
-cargo run --release -- init --out seed.synthera --width 48 --groups 3 --slots 0
-cargo run --release -- train --model seed.synthera --data ./corpus/train --out trained.synthera --epochs 3
-cargo run --release -- eval --model trained.synthera --data ./corpus/validation
-cargo run --release -- generate --model trained.synthera --prompt "Once upon a time" --bytes 256 --temperature 0.7
+cargo test --all-targets
+cargo build --release
+cargo run --release -- init --out seed.synthera
+cargo run --release -- train --model seed.synthera --data examples/train.txt --out trained.synthera --epochs 10
+cargo run --release -- eval --model trained.synthera --data examples/validation.txt
+cargo run --release -- generate --model trained.synthera --prompt "The" --bytes 128 --temperature 0.8
 cargo run --release -- inspect --model trained.synthera
 ```
 
-For the built binary, replace `cargo run --release --` with `synthera` (or `./target/release/synthera`). **The `init` and `train` commands never overwrite an existing checkpoint.** Resume from `trained.synthera` and output `trained-v2.synthera` to continue learning. A model file is self contained: no external SQLite database, tokenizer, prompt template, Python runtime, or companion state file is needed.
+Replace the example files with a large, nonoverlapping training and held-out corpus. The example exists only to demonstrate that the pipeline runs. An initial small model cannot produce fluent text; realistic quality requires substantially more training data, compute, experiments and improved optimization.
 
-Training recursively streams files with extensions `txt`, `md`, `jsonl`, `json`, `rs`, `csv`, `tsv`, `py`, `html`, `xml`, `c`, `h`, `cpp`, `js`, `toml`, and `log`. When given a file directly, it trains on its bytes. JSONL is treated as *raw text*, not as a parsed chat dataset. Documents reset recurrent state by default, preventing context leakage between files; `--carry` continues the saved training stream for the very first document. Use separate held out files to avoid evaluating on the training corpus.
+Train on a directory to recursively stream all files in lexicographic order. File boundaries reset recurrent state. Input is raw bytes, so no external tokenizer is required. The output `.synthera` file stores **all trainable parameters, router, config, training byte count and format integrity checksum**. It supports independent loading for inference, evaluation and continued training. It does not save an in-progress document's hidden state, so training resumes at document boundaries rather than at a byte-exact interrupted position. Output files never overwrite existing checkpoints.
 
-### Benchmarks
+## Training controls
 
 ```bash
-cargo run --release -- compare --train ./corpus/train --eval ./corpus/validation --width 48 --groups 3 --epochs 2
-cargo run --release -- probe --model trained.synthera --data ./choices.tsv
+cargo run --release -- init --out initial.synthera --groups 8 --active 2 --width 32 --chunk 32 --seed 73
+cargo run --release -- train --model initial.synthera --data ./corpus/train --out epoch1.synthera --epochs 3 --lr 0.04
+cargo run --release -- train --model epoch1.synthera --data ./corpus/train --out epoch2.synthera --epochs 3 --lr 0.02
 ```
 
-`compare` uses identically seeded Pulse and dense recurrent controls, and prints byte level cross entropy and measured CPU times. It is an **architecture ablation**, not a parameter matched Transformer comparison. `probe` expects tab separated `prompt<TAB>correct<TAB>foil` lines with equal byte length completions. The reported metric is forced choice likelihood, not general reasoning ability.
+* `--groups`: number of stored recurrent groups. Default **8**.
+* `--active`: groups actually executed per chunk. Default **2**.
+* `--width`: state channels per group. Default **32**.
+* `--chunk`: routing interval and truncated backpropagation horizon, in bytes. Default **32**.
+* `--seed`: deterministic initial weights. Default **73**.
+* `--lr`: clipped minibatch SGD learning rate, default **0.04**.
 
-## Architecture
+Training uses **FP32**, teacher-forced causal next-byte cross entropy and exact truncated backpropagation through the three recurrent traces and the shared relay. Hard top-k assignment is nondifferentiable, but the selected groups' router gain is learned. Neuromodulation is based on causally observed prediction surprise, not future tokens. No autograd framework is required.
 
-The default **Pulse** substrate learns reusable distributed state updates across text with:
+## Benchmark
 
-- **Electrochemical analog:** sparse, competitive populations of recurrent continuous activity; the learned input embedding and neighboring / self recurrent couplings determine excitation.
-- **Protein mediated adaptation analog:** learned decay constants of per-cell slow traces that accumulate activity and feed back into the recurrent dynamics. These traces are continuous numerical state, not hardcoded concepts or protein chemistry.
-- **Neuromodulation analog:** smoothed surprise from next byte prediction modulates recurrent update rates and recruits additional compute. A differentiable gate learns how fast an active cell updates.
-- **Self organization and plasticity:** population selection changes as embeddings train; selected recurrent parameters, slow time constants and gates learn with truncated backpropagation through time.
-- **Optional associative memory:** `--slots 16384` enables a disk backed n-gram evidence bank. This is a separately measurable statistical baseline/augmentation, not a symbolic cognitive module or an external dependency.
+```bash
+cargo run --release -- benchmark --train ./corpus/train --eval ./corpus/heldout --groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --out benchmark.csv
+```
 
-State advances once per byte; computation is **linear in sequence length for fixed model width and memory budget**, but training is sequential on the CPU and does *not* currently have optimized GPU kernels, parallel scans, mixed precision, or sparse parameter paging. A larger checkpoint file does not automatically imply smaller peak VRAM/RAM usage. The optional associative bank is cached within bounded memory, but **neural weights remain resident in RAM**.
+This automatically trains two models from the same seed and trainable parameter count:
 
-See [architecture and experiments](docs/ARCHITECTURE.md) for the mathematical mechanism, limitations, format, evaluation methodology, and a realistic research roadmap.
+1. `sesf_sparse`: 2 of 8 group blocks active per chunk, with cold groups skipped.
+2. `sesf_all_groups`: all 8 groups active, dense-execution control for the same computation graph family.
 
-## Rust library
+It measures training/evaluation wall time, bytes per second, held-out bits per byte (BPB), next-byte accuracy, number of parameters, active fraction, and Linux process peak RSS when available. Both variants train on the same files and epochs, not matched FLOPs. These are **internal ablations**, not evidence of superiority over Transformers, Mamba, RWKV, or other external baselines. Measure energy and matched-quality performance separately before making broader claims.
+
+## Portable model and memory budget
+
+```bash
+cargo run --release -- eval --model trained.synthera --data ./corpus/heldout --cache-groups 2
+```
+
+The v3 binary `.synthera` file includes independently seekable per-group FP32 weights and a checksum. **Lazy inference** holds the small router, 256-byte output bias, fixed-size recurrent state and only the requested number of active group blocks in RAM. Inactive blocks are read on demand with an LRU cache. Thus stored model size may exceed resident parameter memory. Training still loads all trainable groups plus gradients into RAM. Disk I/O on group switches can reduce throughput. No memory mapping, quantization, GPU kernel, large-scale batching, or long-term associative memory bank is implemented yet.
+
+A model is a reusable conditional next-byte predictor, not a hardcoded question answering application. The architecture intentionally avoids growing attention KV caches; recurrent state is bounded for a fixed model. Model file format v3 is incompatible with the retired v2 Pulse/SQLite checkpoints by design. Git history preserves the previous implementation.
+
+## Rust API
 
 ```rust
 use std::path::Path;
-use synthera::model::Model;
+use synthera::model::{LazyModel, START};
 
 fn main() -> synthera::Result<()> {
-    let mut model = Model::load(Path::new("trained.synthera"))?;
-    let mut session = model.session();
-    let output = model.generate(&mut session, b"Hello", 120, 0.7, 42)?;
-    println!("{}", String::from_utf8_lossy(&output));
+    let mut model = LazyModel::load(Path::new("trained.synthera"), 2)?;
+    let mut state = model.session();
+    let probabilities = model.predict(&mut state, START)?;
+    println!("P('A') = {}", probabilities[b'A' as usize]);
     Ok(())
 }
 ```
 
-For more granular inference, use `Model::feed` and `Model::probabilities`. `Model::resume` opens a training capable copy and `Model::save` publishes a new artifact. Inference sessions are separate from model weights; the saved training stream is part of the checkpoint for precise continuation.
-
-## Legacy experiments
-
-The previous command grammar, program induction experiments, world graph and Synthera Studio remain in the repository **only for reproducibility and migration**. They are not the foundation model and are not involved in its inference or learning pipeline. The checked in prototype `.exe` files were removed because they represented that obsolete application rather than the current architecture. Historic benchmarks are in [research/REPORT.md](research/REPORT.md).
-
-## Status and contribution
-
-This is an exploratory research project. Reaching contemporary LLM quality requires substantially larger datasets, more compute, stronger training infrastructure, and controlled comparison against RetNet/RWKV/Mamba and Transformer baselines. Avoid claims of emergent intelligence, biologically faithful chemistry, or superior efficiency without reproducible data. See [AGENTS.md](AGENTS.md) for repository work guidance.
+See [Architecture](docs/ARCHITECTURE.md) for equations, routing semantics, backward graph, storage format, measurement protocol and current limitations. See [AGENTS.md](AGENTS.md) for contribution rules.

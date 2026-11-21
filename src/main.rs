@@ -1,176 +1,166 @@
-//! Foundation model command line interface. Legacy symbolic experiments remain in
-//! the library and native Studio, not in the primary training/inference workflow.
-use std::collections::HashMap;
-use std::io::{self, Write};
+use std::env;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
-use synthera::model::{workflow, Architecture, Config, Model};
+use std::time::Instant;
+
+use synthera::model::{Config, LazyModel, Model};
+use synthera::train::{active_fraction, estimated_peak_rss_bytes, evaluate, generate, train, Metrics};
 use synthera::Result;
 
-const HELP: &str = r#"Synthera | experimental general purpose recurrent foundation models
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].as_str())
+}
 
-  synthera init     --out MODEL.synthera [--width 48 --groups 3 --slots 0 --rate 0.002 --seed 42]
-  synthera train    --model IN.synthera --data CORPUS --out OUT.synthera [--epochs 1] [--carry]
-  synthera eval     --model MODEL.synthera --data HELD_OUT_CORPUS
-  synthera probe    --model MODEL.synthera --data CHOICES.tsv
-  synthera generate --model MODEL.synthera --prompt "text" [--bytes 256 --temperature 0.8 --seed 42] [--raw]
-  synthera inspect  --model MODEL.synthera
-  synthera compare  --train CORPUS --eval HELD_OUT_CORPUS [--width 48 --groups 3 --epochs 1 --seed 42]
+fn required<'a>(args: &'a [String], name: &str) -> Result<&'a str> {
+    option(args, name).ok_or_else(|| format!("missing {name}; run synthera help").into())
+}
 
-init also accepts --architecture pulse|dense|counts. Counts requires --slots >= 1024.
-Dataset paths may be a UTF-8/binary byte file or a directory of supported text files.
-Training consumes raw bytes and does not parse JSONL records or understand chat instructions.
-Save checkpoints to new paths. No existing model file is overwritten.
-Use a separate held-out corpus for honest evaluation.
-"#;
-
-fn flags(args: &[String], allowed: &[&str]) -> Result<HashMap<String, String>> {
-    let mut map = HashMap::new();
-    let mut i = 0;
-    while i < args.len() {
-        let key = args[i].as_str();
-        if !allowed.contains(&key) { return Err(format!("Unknown option: {}", key)); }
-        if map.contains_key(key) { return Err(format!("Repeated option: {}", key)); }
-        if key == "--carry" || key == "--raw" {
-            map.insert(key.to_string(), "true".into());
-            i += 1;
-        } else {
-            let val = args.get(i + 1).ok_or_else(|| format!("Missing value for {}", key))?;
-            map.insert(key.to_string(), val.clone());
-            i += 2;
-        }
+fn number<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T>
+where T::Err: std::fmt::Display {
+    match option(args, name) {
+        Some(text) => Ok(text.parse::<T>()
+            .map_err(|e| format!("invalid {name} value {text:?}: {e}"))?),
+        None => Ok(default),
     }
-    Ok(map)
 }
-fn required<'a>(args: &'a HashMap<String, String>, key: &str) -> Result<&'a str> {
-    args.get(key).map(String::as_str).ok_or_else(|| format!("Missing {}", key))
-}
-fn number<T: std::str::FromStr>(
-    args: &HashMap<String, String>, key: &str, default: T
-) -> Result<T> where T::Err: std::fmt::Display {
-    args.get(key).map(|s| s.parse::<T>()
-        .map_err(|e| format!("Invalid {}: {}", key, e))).unwrap_or(Ok(default))
-}
-fn config(args: &HashMap<String, String>) -> Result<Config> {
-    let mut c = Config::default();
-    c.width = number(args, "--width", c.width)?;
-    c.groups = number(args, "--groups", c.groups)?;
-    c.slots = number(args, "--slots", c.slots)?;
-    c.rate = number(args, "--rate", c.rate)?;
-    c.seed = number(args, "--seed", c.seed)?;
-    c.architecture = match args.get("--architecture").map(String::as_str).unwrap_or("pulse") {
-        "pulse" => Architecture::Pulse,
-        "dense" => Architecture::Dense,
-        "counts" => Architecture::Counts,
-        other => return Err(format!("Unknown architecture: {}", other)),
+
+fn config(args: &[String]) -> Result<Config> {
+    let cfg = Config {
+        groups: number(args, "--groups", 8)?,
+        active: number(args, "--active", 2)?,
+        width: number(args, "--width", 32)?,
+        chunk: number(args, "--chunk", 32)?,
+        seed: number(args, "--seed", 73)?,
     };
-    c.validate()?;
-    Ok(c)
+    cfg.validate()?;
+    Ok(cfg)
 }
-fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(command) = args.first().map(String::as_str) else {
-        println!("{}", HELP);
-        return Ok(());
-    };
-    let rest = &args[1..];
-    match command {
-        "help" | "-h" | "--help" => println!("{}", HELP),
+
+fn report(name: &str, stats: &Metrics) {
+    println!(
+        "{name}: bytes={} bpb={:.5} next_byte_accuracy={:.4} elapsed_s={:.3} bytes_per_s={:.1}",
+        stats.bytes, stats.bits_per_byte(), stats.accuracy(),
+        stats.elapsed.as_secs_f64(), stats.bytes_per_second()
+    );
+}
+
+fn help() {
+    println!(r#"Synthera | Sparse Electrochemical State Fabric (SESF)
+
+Usage:
+  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73]
+  synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04]
+  synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2]
+  synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42]
+  synthera inspect --model trained.synthera
+  synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --out results.csv]
+
+Checkpoints are self-contained v3 .synthera files. Existing files are never overwritten.
+Training streams raw bytes from files recursively, without loading a dataset into RAM.
+Benchmark compares the same initialized parameterization with sparse and all-group execution.
+Never evaluate on the training corpus when measuring generalization."#);
+}
+
+fn run(args: &[String]) -> Result<()> {
+    match args.get(1).map(String::as_str).unwrap_or("help") {
         "init" => {
-            let opts = flags(rest, &[
-                "--out", "--width", "--groups", "--slots", "--rate", "--seed", "--architecture"
-            ])?;
-            let out = Path::new(required(&opts, "--out")?);
-            let mut model = Model::create(config(&opts)?)?;
+            let out = Path::new(required(args, "--out")?);
+            let model = Model::new(config(args)?)?;
             model.save(out)?;
-            println!("Created {}\n{}", out.display(), model.describe());
+            println!("initialized {} | parameters={} active_fraction={:.3}",
+                     out.display(), model.config.parameter_count(), active_fraction(&model.config));
         }
         "train" => {
-            let opts = flags(rest, &[
-                "--model", "--data", "--out", "--epochs", "--carry"
-            ])?;
-            let mut model = Model::resume(Path::new(required(&opts, "--model")?))?;
-            let data = Path::new(required(&opts, "--data")?);
-            let out = Path::new(required(&opts, "--out")?);
-            let epochs = number(&opts, "--epochs", 1usize)?;
-            let score = workflow::train_corpus(
-                &mut model, data, epochs, opts.contains_key("--carry"),
-                |epoch, path, metric| eprintln!(
-                    "epoch {} | {} | {}", epoch, path.display(), metric.summary()
-                )
-            )?;
+            let mut model = Model::load(Path::new(required(args, "--model")?))?;
+            let data = Path::new(required(args, "--data")?);
+            let out = Path::new(required(args, "--out")?);
+            let stats = train(&mut model, data, number(args, "--epochs", 3)?,
+                              number(args, "--lr", 0.04)?)?;
             model.save(out)?;
-            println!("Trained: {}\nSaved: {}\n{}", score.summary(), out.display(), model.describe());
+            report("train", &stats);
+            println!("saved={} trained_bytes={} parameters={}",
+                     out.display(), model.trained_bytes, model.config.parameter_count());
         }
         "eval" => {
-            let opts = flags(rest, &["--model", "--data"])?;
-            let mut model = Model::load(Path::new(required(&opts, "--model")?))?;
-            let score = workflow::evaluate(&mut model, Path::new(required(&opts, "--data")?))?;
-            println!("{}", score.summary());
-        }
-        "probe" => {
-            let opts = flags(rest, &["--model", "--data"])?;
-            let mut model = Model::load(Path::new(required(&opts, "--model")?))?;
-            let r = workflow::choices(&mut model, Path::new(required(&opts, "--data")?))?;
-            println!("{} trials | {} wins | {} ties | {:.2}% forced-choice accuracy",
-                r.total, r.wins, r.ties, 100.0 * r.accuracy());
+            let path = Path::new(required(args, "--model")?);
+            let probe = LazyModel::load(path, 1)?;
+            let cache: usize = number(args, "--cache-groups", probe.config.active)?;
+            let mut model = LazyModel::load(path, cache)?;
+            let stats = evaluate(&mut model, Path::new(required(args, "--data")?))?;
+            report("heldout", &stats);
+            println!("resident_groups={} of {} model_bytes={}",
+                     model.resident_groups(), model.config.groups, model.file_bytes);
         }
         "generate" => {
-            let opts = flags(rest, &[
-                "--model", "--prompt", "--bytes", "--temperature", "--seed", "--raw"
-            ])?;
-            let mut model = Model::load(Path::new(required(&opts, "--model")?))?;
-            let mut session = model.session();
-            let out = model.generate(
-                &mut session, required(&opts, "--prompt")?.as_bytes(),
-                number(&opts, "--bytes", 256usize)?,
-                number(&opts, "--temperature", 0.8f32)?,
-                number(&opts, "--seed", 42u64)?
+            let path = Path::new(required(args, "--model")?);
+            let probe = LazyModel::load(path, 1)?;
+            let mut model = LazyModel::load(path, probe.config.active)?;
+            let prompt = option(args, "--prompt").unwrap_or("");
+            let output = generate(
+                &mut model, prompt.as_bytes(), number(args, "--bytes", 128)?,
+                number(args, "--temperature", 0.9)?, number(args, "--seed", 42)?,
             )?;
-            if opts.contains_key("--raw") {
-                io::stdout().write_all(&out).map_err(|e| e.to_string())?;
-            } else {
-                println!("{}", String::from_utf8_lossy(&out));
-            }
+            print!("{}{}", prompt, String::from_utf8_lossy(&output));
+            println!();
         }
         "inspect" => {
-            let opts = flags(rest, &["--model"])?;
-            let model = Model::load(Path::new(required(&opts, "--model")?))?;
-            println!("{}", model.describe());
+            let model = LazyModel::load(Path::new(required(args, "--model")?), 1)?;
+            println!(
+                "SESF v3 | groups={} active={} width={} chunk={} seed={} parameters={} trained_bytes={} file_bytes={} resident_groups={} ",
+                model.config.groups, model.config.active, model.config.width,
+                model.config.chunk, model.config.seed, model.config.parameter_count(),
+                model.trained_bytes, model.file_bytes, model.resident_groups()
+            );
         }
-        "compare" => {
-            let opts = flags(rest, &[
-                "--train", "--eval", "--width", "--groups", "--epochs", "--seed"
-            ])?;
-            let epochs = number(&opts, "--epochs", 1usize)?;
-            let mut c = Config::default();
-            c.width = number(&opts, "--width", c.width)?;
-            c.groups = number(&opts, "--groups", c.groups)?;
-            c.seed = number(&opts, "--seed", c.seed)?;
-            c.slots = 0;
-            println!("architecture,parameters,train_bpb,eval_bpb,train_bytes,eval_bytes,train_seconds,eval_seconds");
-            for arch in [Architecture::Pulse, Architecture::Dense] {
-                c.architecture = arch;
-                c.validate()?;
-                let mut model = Model::create(c)?;
-                let train = workflow::train_corpus(
-                    &mut model, Path::new(required(&opts, "--train")?), epochs, false,
-                    |_, _, _| {}
-                )?;
-                let eval = workflow::evaluate(
-                    &mut model, Path::new(required(&opts, "--eval")?)
-                )?;
-                println!("{:?},{},{:.6},{:.6},{},{},{:.4},{:.4}",
-                    arch, model.parameters(), train.bpb(), eval.bpb(),
-                    train.bytes, eval.bytes, train.seconds, eval.seconds);
+        "benchmark" => {
+            let base = config(args)?;
+            let path = Path::new(required(args, "--train")?);
+            let heldout = Path::new(required(args, "--eval")?);
+            if path == heldout { return Err("training and held-out paths must differ".into()); }
+            let epochs = number(args, "--epochs", 2)?;
+            let lr = number(args, "--lr", 0.04)?;
+            let mut results = Vec::new();
+            for (name, active) in [("sesf_sparse", base.active), ("sesf_all_groups", base.groups)] {
+                let mut cfg = base.clone();
+                cfg.active = active;
+                let mut model = Model::new(cfg.clone())?;
+                let started = Instant::now();
+                let trained = train(&mut model, path, epochs, lr)?;
+                let evaluated = evaluate(&mut model, heldout)?;
+                report(&format!("{name}/train"), &trained);
+                report(&format!("{name}/heldout"), &evaluated);
+                println!(
+                    "{name}: params={} fraction={:.3} total_s={:.3} peak_process_rss_bytes={}",
+                    cfg.parameter_count(), active_fraction(&cfg), started.elapsed().as_secs_f64(),
+                    estimated_peak_rss_bytes().map(|x| x.to_string()).unwrap_or("unavailable".into())
+                );
+                results.push((name, cfg, trained, evaluated));
             }
+            if let Some(out) = option(args, "--out") {
+                let mut file = OpenOptions::new().write(true).create_new(true).open(out)?;
+                writeln!(file, "architecture,parameters,groups,active,active_fraction,train_bytes,train_seconds,train_bytes_per_second,heldout_bytes,heldout_bits_per_byte,heldout_accuracy,eval_seconds,eval_bytes_per_second,process_peak_rss_bytes")?;
+                for (name, cfg, trained, evaluated) in &results {
+                    writeln!(file, "{},{},{},{},{:.6},{},{:.6},{:.3},{},{:.6},{:.6},{:.6},{:.3},{}",
+                        name, cfg.parameter_count(), cfg.groups, cfg.active, active_fraction(cfg),
+                        trained.bytes, trained.elapsed.as_secs_f64(), trained.bytes_per_second(),
+                        evaluated.bytes, evaluated.bits_per_byte(), evaluated.accuracy(),
+                        evaluated.elapsed.as_secs_f64(), evaluated.bytes_per_second(),
+                        estimated_peak_rss_bytes().map(|x| x.to_string()).unwrap_or_default())?;
+                }
+                println!("wrote {out}");
+            }
+            println!("Benchmark is a same-parameter all-group ablation, not a Transformer comparison.");
         }
-        _ => return Err(format!("Unknown command: {}\n{}", command, HELP)),
+        "help" | "--help" | "-h" => help(),
+        command => return Err(format!("unknown command {command:?}; run synthera help").into()),
     }
     Ok(())
 }
+
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("Synthera: {}", e);
+    if let Err(error) = run(&env::args().collect::<Vec<_>>()) {
+        eprintln!("error: {error}");
         std::process::exit(1);
     }
 }

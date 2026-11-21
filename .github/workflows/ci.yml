@@ -1,22 +1,29 @@
-name: Rust validation
+name: Rust CI
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+concurrency:
+  group: synthera-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  validate:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and test
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+      - name: Test all targets
         run: cargo test --locked --all-targets
-      - name: Command interface
-        run: cargo run --locked --bin synthera -- --help
+      - name: Build release executable
+        run: cargo build --release --locked

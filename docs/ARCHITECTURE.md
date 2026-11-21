@@ -1,54 +1,68 @@
-# Synthera research architecture
+# Sparse Electrochemical State Fabric (SESF) v0.1
 
-## Research basis
+## Motivation and invariants
 
-The attached research report *Beyond Transformers: Reinventing the Architecture of Intelligence* surveys RWKV, xLSTM, S4/Mamba, Hyena, RetNet, Titans, liquid networks, spiking systems, predictive coding and several speculative proposals. It specifically motivates linear time recurrence, adaptive compute, episodic traces, and explicit efficiency measurement. The paper's invented proposals are hypotheses, not empirical validations, and several examples retain Transformers or symbolic interpreters. Synthera deliberately takes the non symbolic, non attention recurrent direction.
+Synthera was redesigned from a narrow symbolic/cognitive application into a **trainable reusable sequence model**. SESF is a single computational substrate, not a controller composed of fixed planner, language or memory modules. Its biological terminology is analogy only. No physical electrical chemistry, protein synthesis, biological claim of equivalence or frontier-scale result is asserted.
 
-## Contract
+Goals: **bounded recurrent context**, **sparse local processing**, **separable stored vs resident parameters**, **multiple time scales**, and a falsifiable empirical comparison against strong conventional models. The initial reference implementation is intentionally small, auditable, deterministic given a file order and seed, and CPU only.
 
-A model is a parameterized conditional distribution `p(next byte | previous bytes, recurrent state)`, trained from arbitrary streams by cross entropy, with no domain specific command grammar. The architecture is reusable across datasets. At present the tokenizer is a fixed 256 byte vocabulary with a separate start of document input row; it requires no external tokenizer asset. This enables a minimal self contained model, but is expensive in sequence steps per semantic token.
+## Computational graph
 
-### Pulse update
+With `G` interchangeable groups and `d` state channels per group, select `k` groups at the start of each `C`-byte chunk. Default `G=8, k=2, C=32`. Unselected groups do not perform embedding projection, state updates or output projection. The selected groups share a low bandwidth relay vector `b` of width `d`. The state vectors for all groups remain allocated (to permit cheap reactivation), but this bounded state is **not an attention key/value cache**.
 
-For each active cell i, let h be electrical activity, z a slow adaptation trace, x the previous observed byte embedding, and u a smoothed surprise variable. Learned recurrent couplings a,b,c,d and learned gate g define:
+For a selected group `g`, cell `j`, input byte `x`, old electrical `v`, chemical `c`, proteinlike `p`, and previous global relay `b`:
 
 ```text
-drive_i = embedding[x,i] + a_i*h_i + b_i*h_(i-1) + c_i*z_i + d_i*z_i*h_i
-r_i     = sigmoid(g_i + 1.5*(u - 0.5) + 0.4*z_i)
-h'_i    = h_i + r_i*(tanh(drive_i) - h_i)
-q_i     = sigmoid(t_i)                          # learned slow retention
-z'_i    = q_i*z_i + (1 - q_i)*h'_i
+z[g,j] = E[g,x,j] + we[g,j]*v[g,j] + wc[g,j]*c[g,j]
+       + wp[g,j]*p[g,j] + wl[g,j]*v[g,(j-1) mod d] + wb[g,j]*b[j]
+
+a[g,j] = sigmoid(gate[g,j] + 0.12*p[g,j] + 0.20*surprise)
+r[g,j] = sigmoid(rc[g,j])                  # learned chemical retention
+s[g,j] = sigmoid(rp[g,j])                  # learned proteinlike retention
+v'[g,j] = v[g,j] + a[g,j]*(tanh(z[g,j]) - v[g,j])
+c'[g,j] = r[g,j]*c[g,j] + (1-r[g,j])*v'[g,j]
+p'[g,j] = s[g,j]*p[g,j] + (1-s[g,j])*c'[g,j]
+
+b'[j] = mean(v'[g,j] for g in selected groups)
+gain[g,x] = 2*sigmoid(router[x,g])
+logit[y] = bias[y] + sum(g selected) gain[g,x] * dot(H[g,y,:],v'[g,:]) / sqrt(k*d)
+P(y|history) = softmax(logit)[y]
 ```
 
-Inactive h decays by 0.96 while its z still changes according to the learned retention. Eight cell groups compete using the summed magnitude of learned input drive and trace feedback. The strongest configured groups activate; high surprise permits one extra group. The output distribution is a learned 256 way softmax over active cells. Hard top-k routing is nondifferentiable; gradients flow through *selected* state dynamics, embedding, output weights, gate and trace retention. A top-k surrogate or differentiable routing remains future research.
+Each group has its own learned embedding `E`, output head `H`, recurrent couplings and retention/gate parameters. Inference has **O(sequence length)** recurrent state space and time for fixed `G,d,k`, but computes all 256 byte logits each step. It cannot yet exploit matmul batching or accelerator throughput.
 
-Surprise `u` is an exponentially smoothed normalized negative log likelihood of the observed next byte. It is computed causally from the label already observed, not from future inputs. Fixed surprise coefficients and decay are architectural hyperparameters, **not** themselves learned. The trainable gate and trace retention are neuromodulation/plasticity analogs; no discrete chemical species are simulated.
+At the start of a chunk, score each group with `router[previous_input,g] + 0.08*mean(abs(electrical_state[g]))`. Select the highest `k` scores, with deterministic tie breaking. The router is input conditioned, and its contribution to selected group output is trained through differentiable `gain`, while hard selection itself uses a stop gradient. The mild selected score penalty discourages permanent monopoly but does not guarantee load balance. This is **a heuristic hard routing policy**, not an unbiased policy gradient or soft mixture of experts.
 
-Training uses 32 byte truncated backpropagation through time, clipped gradients, and RMS style adaptive updates with persisted optimizer accumulators. The dense recurrent control performs a full width by width recurrent matrix update, with identical input and output byte projections. The `counts` control only uses optional hashed n-gram evidence and cannot be created without a bank. Optional memory bank blending changes likelihood and contributes a tempered neural gradient, so ablations should set slots to zero.
+`surprise` is an EMA of the **already observed** next-byte negative log likelihood divided by `ln(256)`; it controls next-step gating. It is detached from the backprop graph and never accesses future labels during generation. This is a simple neuromodulation analog, not a chemical simulator.
 
-### Portable file
+## Learning
 
-A `.synthera` file is a versioned SQLite database with exactly two tables: `core` (configuration, trained weights, optimizer accumulators, stream state, counters) and `bank` (optional hashed count memory). The core block uses magic `SYNTHRA2` and a trailing 64 bit noncryptographic integrity check; model blocks have a strict size and numerical range bound. The database carries a version and application identifier. The whole file can be copied and loaded on another machine with the native SQLite runtime, no independent database or weights folder. Save is staged and published without overwriting an existing checkpoint. Format v1 core files are read and upgraded to v2 on next save; new gates/traces are initialized in a migration.
+Training examples are raw byte streams with an initial start-of-document marker. For each observed target `y_t`, the model processes previous input `x_{t-1}` and emits the distribution for `y_t`, then incorporates `y_t` at the following step. There is no future-token leakage. Recurrent state resets across documents and is carried across chunks *within* a document.
 
-The checksum detects accidental corruption, **not** malicious tampering. Unknown model schemas and versions fail closed. Only load files from trusted sources: SQLite is a general purpose parser, not a hardened model sandbox.
+Loss is teacher-forced cross entropy. Manual reverse-mode differentiation propagates across all active steps of a chunk through `v, c, p` and the shared relay, accounting for identity-state propagation across skipped groups. The output head and selected routing gain receive gradients. Gradients are averaged per chunk and globally clipped before FP32 SGD; no Adam optimizer, parallel scans or gradient accumulation across documents. `C` is both routing interval and BPTT horizon. Routing decisions and surprise are detached. The router is not fully end-to-end trained through the top-k choice. Long-range temporal gradients are truncated, although the forward state persists.
 
-### Memory characteristics
+Group parameter count: `G * d * (257 + 256 + 8)`; router: `257 * G`; output bias: `256`. Group work is proportional to `k*d*256`, and the selection step scans electrical group state once per chunk. The runtime and gradient memory cost should be profiled rather than inferred from nominal active parameter counts.
 
-Model parameters are loaded into RAM, with count bank rows cached on demand. The bank keeps a bounded cache and uses SQLite for overflow; checkpoint size can exceed the active bank cache. However, OS SQLite page cache, training optimizer buffers, temporary database backup, and dense output projections add overhead. No GPU backend, neural weight paging, on demand expert loading, automatic clustering, or compression is currently implemented. Report actual RSS, peak RSS, CPU time, throughput, disk bytes and evaluation likelihood before claiming resource savings.
+## Inference memory / portable checkpoint
 
-## Evaluation protocol
+A single `.synthera` file contains magic `SYNTHR03`, format version 3, validated dimensions, seed, cumulative trained byte count, output bias, router, and contiguous **independently addressable group blocks**, followed by an FNV64 integrity checksum. All scalar parameters are little-endian FP32, all sizes computed from validated metadata. An entire checkpoint may be up to 8 GiB (safety bound); nonfinite parameter values and mismatched checksums fail validation. The checksum protects against accidental corruption, **not adversarial tampering**. Treat files from unknown sources as untrusted data.
 
-1. Train on a fixed corpus; keep a separate held out dataset or stable train/validation split that excludes duplicate data.
-2. Compare Pulse against the dense recurrent control and an external established Transformer/SSM benchmark at matched training tokens, compute budget, and where practical model parameter count. `synthera compare` only implements the first ablation.
-3. Report bits per byte (lower is better), next byte accuracy, sample quality, elapsed time, bytes per second, peak memory, trainable parameter count, and checkpoint size.
-4. Run multiple seeds and several widths; test long range dependencies, compositional generalization, continual training, forgetting, and training stability.
-5. Ablate learned traces, gates, surprise recruitment, sparsity and optional count bank independently. Record baseline vs modification; retain failed experiments.
+`LazyModel` checks the file once, then only reads active group blocks into a bounded LRU. Resident memory is approximately `O(G*d + G*257 + k*d*(257+256+8))` FP32 values plus the small logits and temporary activation buffers, rather than `O(G*d*(257+256+8))` weights. On a switch, filesystem I/O adds latency. `Model::load` deliberately loads all weights for training. There is **no automatic per-parameter quantization, page mapping, mmap or GPU VRAM backend yet**.
 
-## Roadmap
+Saving stages a new file and atomically publishes it through a hard link on the same filesystem, refusing to overwrite any existing destination. The user must choose a new file for continued training. Checkpoints store no hidden session state or optimizer moments, and are resumable at document boundaries. Exact continuation through a partially read file is not supported.
 
-- **Now:** a working train/eval/generate/resume/serialize pipeline and sparse adaptive recurrent substrate, small CPU baseline and regression tests.
-- **Next:** efficient batching / scan approximations, proper train/validation manifests, scheduled checkpoints, higher throughput dataset streaming, parameter matched automated baselines, learned routing, and quantitative neurodynamic ablations.
-- **Later:** learnable memory allocation, more flexible learned multiscale adaptation and homeostasis, quantized tensors, CPU and GPU kernels, selective parameter paging, multimodal input encoders sharing the same core substrate, long context probes and foundation scale training.
-- **Unproven:** superior capability at lower parameters, biology faithful molecular processes, frontier reasoning quality and extreme energy efficiency.
+## Evaluation and falsification
 
-The goal is a **research platform for general purpose intelligence architectures**, not a completed substitute for a frontier LLM.
+Use held-out files with deduplicated training material. The built-in benchmark trains identically initialized models in two modes: sparse `k` and all-groups `G`. Report cross entropy as **bits per byte**, accuracy, training and inference throughput, elapsed wall time, parameter count, and process peak RSS if available. At fixed total parameter count, sparse and dense-execution modes receive different computational budgets. Process RSS peak is cumulative, not the exact resident model allocation.
+
+Required follow-up experiments: (1) scaling curves at matched tokens and FLOPs; (2) a similarly sized Transformer and RWKV/Mamba external baseline; (3) ablate each `c,p,surprise,relay,router` mechanism independently; (4) multi-seed evaluation; (5) long-context retrieval and continual-learning forgetting; (6) disk-cache miss/latency profiles; (7) numerical training stability and precision experiments. Do not claim equal intelligence at a fraction of the compute without reproducing that result.
+
+### Research roadmap
+
+**Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
+
+**Medium term:** byte-pair or learned tokenization embedded in the file, efficient grouped SIMD kernels, multicore CPU training, optional GPU kernels, offloaded training groups, quantized inference, mmap/prefetch, learned memory bank and learned multiscale adaptation.
+
+**Long term:** larger scale corpora, continued training stability, nontext modalities sharing this substrate, distributed training, controlled comparisons to modern sequence models, model quality/latency/energy Pareto curves.
+
+SESF is a hypothesis and runnable reference substrate, not a demonstrated successor to Transformers.

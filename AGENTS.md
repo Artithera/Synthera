@@ -1,11 +1,15 @@
-# Repository guidance
+# Synthera engineering contract
 
-Synthera's primary product is a **general purpose trainable recurrent foundation model**, not a symbolic assistant, rule engine, learned program library, knowledge graph QA application or desktop chat gimmick. Keep the `synthera` CLI and `synthera::model` API centered on training, evaluation, portable `.synthera` checkpoints and inference.
+Synthera is **one general purpose trainable sequence model architecture**, SESF. Do not recreate narrow symbolic assistants, rule engines, agent applications, knowledge graphs, desktop UIs or hardcoded domain modules in the backbone.
 
-Research mechanisms may be inspired by electrochemical signaling, slow protein adaptation, neuromodulation, self organization and plasticity, but implement them as trainable mathematical dynamics. Avoid hardcoding concepts, domains, reasoning procedures or dataset specific behaviors into the backbone. Document which mechanisms are learned and which are manually defined hyperparameters.
+Maintain the following invariants:
+- Rust core; CPU first, no mandatory paid services, no pretrained weights.
+- Actual sparse dispatch: inactive groups must skip their expensive forward and backward parameter operations.
+- Trainable electrical/chemical/proteinlike state updates and explicit causal next-byte targets.
+- Reusable portable `.synthera` files, independently loadable for training and lazy inference.
+- Bounded recurrent inference memory; measured resident memory, not a claimed theoretical benefit.
+- No overwrite of model checkpoints; format versioning, checksum and validation.
+- Clean held-out evaluation, seeded ablations, model capacity and throughput reporting.
+- Strict separation between implemented features, research proposals and empirical claims.
 
-Preserve saved model compatibility when feasible. If the serialization layout changes, bump its version, validate bounds, provide migration, and add resume/roundtrip tests. Do not silently overwrite model files. Keep checkpointing safe and all state required for continuation in one portable artifact.
-
-Before declaring a feature working, execute regression tests, held out evaluation, and a small end to end train/save/load/infer/resume smoke test. State unsupported capabilities precisely. Measure speed, peak memory and quality against baselines; never imply frontier quality or novel discoveries from a toy experiment.
-
-Prefer a focused group of commits with complete changes before starting or rerunning PR checks. Avoid adding generated binaries, trained models, datasets or machine local state to version control.
+On architecture changes, update docs and tests. Prefer end-to-end tests that initialize, train, checkpoint, load, evaluate and resume. Regression CI should compile and run tests on Linux and Windows. Finish all intended edits and commits before opening a PR or deliberately rerunning checks. Keep PRs focused and avoid generated model/data binaries and obsolete app code.

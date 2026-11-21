@@ -1,0 +1,3 @@
+Sparse recurrent state dynamics can learn from sequential byte streams.
+The model should be evaluated on different text from its training data.
+The purpose is to measure generalization, not memorize the training corpus.
