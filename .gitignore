@@ -1,5 +1,7 @@
 /target/
-/data/
-*.sqlite*
-*.synthera
-/.synthera-*.tmp
+/*.synthera
+/**/*.synthera
+/*.csv
+.DS_Store
+*.tmp
+*.exe

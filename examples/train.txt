@@ -1,0 +1,5 @@
+Synthera studies sparse recurrent models for general purpose learning.
+Electrical states propagate rapidly. Chemical traces integrate slower information.
+Proteinlike traces retain still slower information for adaptive state dynamics.
+The same group of cells processes each byte without task specific rules.
+Sparse group selection limits the active computation at each step.

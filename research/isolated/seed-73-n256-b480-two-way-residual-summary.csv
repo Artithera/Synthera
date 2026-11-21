@@ -1,2 +1,0 @@
-seed,cases,budget,method,fit,exact,long,probes,primitive_example_calls,median_us,p95_us,peak_frontier_states,training_us_shared,process_peak_bytes_shared
-73,256,480,Two-way residual,241,217,217,30547,121786,50,368,289,4,6008832

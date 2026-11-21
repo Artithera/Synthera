@@ -1,0 +1,314 @@
+//! Streaming byte-language-model training, exact state BPTT within a chunk,
+//! held-out evaluation and comparable sparse/full-execution ablations.
+
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::model::{Config, Group, LazyModel, Model, Session, Trace, VOCAB, START};
+use crate::Result;
+
+#[derive(Clone, Default, Debug)]
+pub struct Metrics {
+    pub bytes: u64,
+    pub negative_log_likelihood: f64,
+    pub correct: u64,
+    pub elapsed: Duration,
+}
+
+impl Metrics {
+    pub fn record(&mut self, probabilities: &[f32; VOCAB], target: u8) {
+        self.bytes += 1;
+        self.negative_log_likelihood -= probabilities[target as usize].max(1e-30).ln() as f64;
+        let best = probabilities.iter().enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+        if best == target as usize { self.correct += 1; }
+    }
+
+    pub fn bits_per_byte(&self) -> f64 {
+        self.negative_log_likelihood / (self.bytes.max(1) as f64 * std::f64::consts::LN_2)
+    }
+
+    pub fn accuracy(&self) -> f64 { self.correct as f64 / self.bytes.max(1) as f64 }
+
+    pub fn bytes_per_second(&self) -> f64 {
+        self.bytes as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+pub fn corpus_files(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    fn visit(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        if path.is_file() {
+            files.push(path.to_owned());
+        } else if path.is_dir() {
+            let mut children = fs::read_dir(path)?.map(|e| e.map(|v| v.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            children.sort();
+            for child in children { visit(&child, files)?; }
+        } else { return Err(format!("corpus path does not exist: {}", path.display()).into()); }
+        Ok(())
+    }
+    visit(path, &mut files)?;
+    if files.is_empty() { return Err("corpus contains no files".into()); }
+    Ok(files)
+}
+
+/// Actual supervised truncated backpropagation through electrical, chemical,
+/// protein and shared relay state. Hard top-k assignment and surprise are stop-gradient.
+fn update(model: &mut Model, window: &[Trace], learning_rate: f32) {
+    if window.is_empty() { return; }
+    let cfg = &model.config;
+    let width = cfg.width;
+    let units = cfg.groups * width;
+    let scale = ((cfg.active * width) as f32).sqrt().recip();
+
+    let mut gg: Vec<Option<Group>> = vec![None; cfg.groups];
+    let mut gr = vec![0.0f32; model.router.len()];
+    let mut gb = [0.0f32; VOCAB];
+    let mut dv = vec![0.0f32; units];
+    let mut dc = vec![0.0f32; units];
+    let mut dp = vec![0.0f32; units];
+    let mut dbus = vec![0.0f32; width];
+
+    for step in window.iter().rev() {
+        let mut dlogits = step.probabilities;
+        dlogits[step.target as usize] -= 1.0;
+        for (g, delta) in gb.iter_mut().zip(dlogits) { *g += delta; }
+
+        // Cross entropy -> output heads, differentiable routing gains and state.
+        for cell in &step.cells {
+            let g = cell.index;
+            let params = &model.groups[g];
+            let grad = gg[g].get_or_insert_with(|| Group::zero(width));
+            let mut d_gain = 0.0f32;
+            for (y, &delta) in dlogits.iter().enumerate() {
+                let begin = y * width;
+                let mut projection = 0.0f32;
+                for j in 0..width {
+                    projection += params.head[begin + j] * cell.new_v[j] * scale;
+                    grad.head[begin + j] += delta * cell.gain * scale * cell.new_v[j];
+                    dv[g * width + j] += delta * cell.gain * scale * params.head[begin + j];
+                }
+                d_gain += delta * projection;
+            }
+            let index = step.input as usize * cfg.groups + g;
+            gr[index] += d_gain * cell.gain * (1.0 - cell.gain * 0.5);
+        }
+
+        let mut previous_bus_gradient = vec![0.0f32; width];
+        // Backpropagate from future relay and recurrent traces through each active cell.
+        // For inactive cells, gradients pass unchanged through the identity state update.
+        for cell in &step.cells {
+            let g = cell.index;
+            let params = &model.groups[g];
+            let grad = gg[g].as_mut().expect("output pass created group gradients");
+            let base = g * width;
+            let mut prior_v = vec![0.0f32; width];
+            let mut prior_c = vec![0.0f32; width];
+            let mut prior_p = vec![0.0f32; width];
+            for j in 0..width {
+                let rc = cell.rc[j];
+                let rp = cell.rp[j];
+                let gate = cell.gate[j];
+                let protein_grad = dp[base + j];
+                let chemical_grad = dc[base + j] + protein_grad * (1.0 - rp);
+                grad.protein_decay[j] += protein_grad * (cell.old_p[j] - cell.new_c[j]) * rp * (1.0 - rp);
+                prior_p[j] += protein_grad * rp;
+                grad.chemical_decay[j] += chemical_grad * (cell.old_c[j] - cell.new_v[j]) * rc * (1.0 - rc);
+                prior_c[j] += chemical_grad * rc;
+
+                let electric_grad = dv[base + j]
+                    + dbus[j] / cfg.active as f32
+                    + chemical_grad * (1.0 - rc);
+                let drive_grad = electric_grad * gate * (1.0 - cell.activation[j].powi(2));
+                let gate_grad = electric_grad * (cell.activation[j] - cell.old_v[j]) * gate * (1.0 - gate);
+
+                prior_v[j] += electric_grad * (1.0 - gate)
+                    + drive_grad * params.electrical[j];
+                prior_c[j] += drive_grad * params.chemical[j];
+                prior_p[j] += drive_grad * params.protein[j] + 0.12 * gate_grad;
+                let neighbor = (j + width - 1) % width;
+                prior_v[neighbor] += drive_grad * params.lateral[j];
+                previous_bus_gradient[j] += drive_grad * params.relay[j];
+
+                grad.embed[step.input as usize * width + j] += drive_grad;
+                grad.electrical[j] += drive_grad * cell.old_v[j];
+                grad.chemical[j] += drive_grad * cell.old_c[j];
+                grad.protein[j] += drive_grad * cell.old_p[j];
+                grad.lateral[j] += drive_grad * cell.old_v[neighbor];
+                grad.relay[j] += drive_grad * step.old_bus[j];
+                grad.gate[j] += gate_grad;
+            }
+            dv[base..base + width].copy_from_slice(&prior_v);
+            dc[base..base + width].copy_from_slice(&prior_c);
+            dp[base..base + width].copy_from_slice(&prior_p);
+        }
+        dbus = previous_bus_gradient;
+    }
+
+    // Mild router score balancing prevents permanently monopolized groups.
+    // This is an explicit regularizer, not an end-to-end gradient of hard top-k.
+    if let Some(first) = window.first() {
+        for cell in &first.cells {
+            gr[first.input as usize * cfg.groups + cell.index] += 0.01;
+        }
+    }
+
+    let mut norm_sq: f64 = gr.iter().chain(gb.iter()).map(|x| (*x as f64).powi(2)).sum();
+    for group in gg.iter().flatten() {
+        for a in group.arrays() {
+            norm_sq += a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+        }
+    }
+    let norm = norm_sq.sqrt() / window.len() as f64;
+    let clip = if norm > 1.0 { (1.0 / norm) as f32 } else { 1.0 };
+    let eta = learning_rate * clip / window.len() as f32;
+    for (v, d) in model.router.iter_mut().zip(gr) { *v -= eta * d; }
+    for (v, d) in model.bias.iter_mut().zip(gb) { *v -= eta * d; }
+    for (g, gradient) in gg.into_iter().enumerate() {
+        if let Some(gradient) = gradient {
+            let parameters = model.groups[g].arrays_mut();
+            let gradients = gradient.arrays();
+            for (weights, dw) in parameters.into_iter().zip(gradients) {
+                for (weight, delta) in weights.iter_mut().zip(dw.iter()) {
+                    *weight -= eta * *delta;
+                }
+            }
+        }
+    }
+}
+
+pub fn train(model: &mut Model, path: &Path, epochs: u32, lr: f32) -> Result<Metrics> {
+    if epochs == 0 || epochs > 100_000 || !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
+        return Err("epochs must be positive and lr must be in (0, 1]".into());
+    }
+    let files = corpus_files(path)?;
+    let start = std::time::Instant::now();
+    let mut metrics = Metrics::default();
+    for _ in 0..epochs {
+        for path in &files {
+            let mut reader = BufReader::new(File::open(path)?);
+            let mut session = model.session();
+            let mut input = START;
+            let mut window = Vec::with_capacity(model.config.chunk);
+            let mut buffer = [0u8; 65536];
+            loop {
+                let n = reader.read(&mut buffer)?;
+                if n == 0 { break; }
+                for &target in &buffer[..n] {
+                    let trace = model.trace(&mut session, input, target);
+                    metrics.record(&trace.probabilities, target);
+                    session.observe(&trace.probabilities, target);
+                    window.push(trace);
+                    if window.len() == model.config.chunk {
+                        update(model, &window, lr);
+                        window.clear();
+                    }
+                    input = target as u16;
+                    model.trained_bytes += 1;
+                }
+            }
+            update(model, &window, lr);
+        }
+    }
+    metrics.elapsed = start.elapsed();
+    if metrics.bytes == 0 { return Err("corpus contains zero bytes".into()); }
+    Ok(metrics)
+}
+
+pub trait Predictor {
+    fn new_session(&self) -> Session;
+    fn next(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]>;
+}
+
+impl Predictor for Model {
+    fn new_session(&self) -> Session { self.session() }
+    fn next(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]> {
+        Ok(self.predict(session, input))
+    }
+}
+
+impl Predictor for LazyModel {
+    fn new_session(&self) -> Session { self.session() }
+    fn next(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]> {
+        self.predict(session, input)
+    }
+}
+
+pub fn evaluate<P: Predictor>(model: &mut P, path: &Path) -> Result<Metrics> {
+    let files = corpus_files(path)?;
+    let start = std::time::Instant::now();
+    let mut metrics = Metrics::default();
+    for path in files {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut session = model.new_session();
+        let mut input = START;
+        let mut buffer = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 { break; }
+            for &target in &buffer[..n] {
+                let probabilities = model.next(&mut session, input)?;
+                metrics.record(&probabilities, target);
+                session.observe(&probabilities, target);
+                input = target as u16;
+            }
+        }
+    }
+    metrics.elapsed = start.elapsed();
+    if metrics.bytes == 0 { return Err("validation corpus contains zero bytes".into()); }
+    Ok(metrics)
+}
+
+pub fn sample(probabilities: &[f32; VOCAB], temperature: f32, rng: &mut crate::model::Rng) -> u8 {
+    if temperature <= 0.0 {
+        return probabilities.iter().enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u8;
+    }
+    let mut weights = [0.0f32; VOCAB];
+    let mut total = 0.0;
+    for (i, &p) in probabilities.iter().enumerate() {
+        weights[i] = p.max(1e-30).powf(1.0 / temperature);
+        total += weights[i];
+    }
+    let mut r = rng.float() * total;
+    for (i, weight) in weights.iter().enumerate() {
+        r -= weight;
+        if r <= 0.0 { return i as u8; }
+    }
+    255
+}
+
+pub fn generate(model: &mut LazyModel, prompt: &[u8], length: usize, temperature: f32, seed: u64)
+    -> Result<Vec<u8>>
+{
+    if !temperature.is_finite() || temperature < 0.0 || temperature > 10.0 {
+        return Err("temperature must be between 0 and 10".into());
+    }
+    let mut session = model.session();
+    let mut next = model.predict(&mut session, START)?;
+    for &byte in prompt {
+        session.observe(&next, byte);
+        next = model.predict(&mut session, byte as u16)?;
+    }
+    let mut rng = crate::model::Rng::new(seed);
+    let mut output = Vec::with_capacity(length);
+    for _ in 0..length {
+        let byte = sample(&next, temperature, &mut rng);
+        output.push(byte);
+        session.observe(&next, byte);
+        next = model.predict(&mut session, byte as u16)?;
+    }
+    Ok(output)
+}
+
+pub fn estimated_peak_rss_bytes() -> Option<u64> {
+    // Linux VmHWM is a process peak, not a pure model-only allocation estimate.
+    let text = fs::read_to_string("/proc/self/status").ok()?;
+    let line = text.lines().find(|line| line.starts_with("VmHWM:"))?;
+    line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
+}
+
+pub fn active_fraction(cfg: &Config) -> f64 { cfg.active as f64 / cfg.groups as f64 }
