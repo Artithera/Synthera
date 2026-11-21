@@ -39,6 +39,8 @@ impl Sha256 {
                 let block = self.chunk;
                 self.compress(&block);
                 self.buffered = 0;
+            } else {
+                return; // preserve buffered bytes until an entire block is available
             }
         }
         while data.len() >= 64 {
