@@ -181,10 +181,25 @@ fn update(model: &mut Model, window: &[Trace], learning_rate: f32) {
 }
 
 pub fn train(model: &mut Model, path: &Path, epochs: u32, lr: f32) -> Result<Metrics> {
+    train_with_progress(model, path, epochs, lr, |_, _| Ok(()))
+}
+
+/// Progress callback can return an error to cancel safely at the next 4 KiB boundary.
+/// Incomplete training is never saved by this function.
+pub fn train_with_progress(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    mut progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Metrics> {
     if epochs == 0 || epochs > 100_000 || !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
         return Err("epochs must be positive and lr must be in (0, 1]".into());
     }
     let files = corpus_files(path)?;
+    let mut total = 0u64;
+    for file in &files {
+        total = total.checked_add(file.metadata()?.len()).ok_or("corpus size overflow")?;
+    }
+    total = total.checked_mul(epochs as u64).ok_or("epoch byte count overflow")?;
+    if total == 0 { return Err("corpus contains zero bytes".into()); }
     let start = std::time::Instant::now();
     let mut metrics = Metrics::default();
     for _ in 0..epochs {
@@ -208,13 +223,14 @@ pub fn train(model: &mut Model, path: &Path, epochs: u32, lr: f32) -> Result<Met
                     }
                     input = target as u16;
                     model.trained_bytes += 1;
+                    if metrics.bytes % 4096 == 0 { progress(metrics.bytes, total)?; }
                 }
             }
             update(model, &window, lr);
         }
     }
     metrics.elapsed = start.elapsed();
-    if metrics.bytes == 0 { return Err("corpus contains zero bytes".into()); }
+    progress(metrics.bytes, total)?;
     Ok(metrics)
 }
 
@@ -238,7 +254,20 @@ impl Predictor for LazyModel {
 }
 
 pub fn evaluate<P: Predictor>(model: &mut P, path: &Path) -> Result<Metrics> {
+    evaluate_with_progress(model, path, |_, _| Ok(()))
+}
+
+/// Held-out evaluation with a cooperative cancellation/progress callback.
+pub fn evaluate_with_progress<P: Predictor>(
+    model: &mut P, path: &Path,
+    mut progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Metrics> {
     let files = corpus_files(path)?;
+    let mut total = 0u64;
+    for file in &files {
+        total = total.checked_add(file.metadata()?.len()).ok_or("corpus size overflow")?;
+    }
+    if total == 0 { return Err("validation corpus contains zero bytes".into()); }
     let start = std::time::Instant::now();
     let mut metrics = Metrics::default();
     for path in files {
@@ -254,11 +283,12 @@ pub fn evaluate<P: Predictor>(model: &mut P, path: &Path) -> Result<Metrics> {
                 metrics.record(&probabilities, target);
                 session.observe(&probabilities, target);
                 input = target as u16;
+                if metrics.bytes % 4096 == 0 { progress(metrics.bytes, total)?; }
             }
         }
     }
     metrics.elapsed = start.elapsed();
-    if metrics.bytes == 0 { return Err("validation corpus contains zero bytes".into()); }
+    progress(metrics.bytes, total)?;
     Ok(metrics)
 }
 

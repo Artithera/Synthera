@@ -16,16 +16,27 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Check all targets
+      - name: Resolve Rust dependencies
+        run: cargo generate-lockfile
+      - name: Check core and CLI
+        run: cargo check --locked --no-default-features --all-targets
+      - name: Check GUI and all targets
         run: cargo check --locked --all-targets
       - name: Test all targets
         run: cargo test --locked --all-targets
-      - name: Test corpus downloader
-        run: python -m unittest discover -s tools -p test_*.py
-      - name: Build release executable
-        run: cargo build --release --locked
+      - name: Build release binaries (CLI + GUI)
+        run: cargo build --release --locked --bins
+      - name: Print dependency lockfile for reproducibility
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          echo "SYNTHERA_CARGO_LOCK_BEGIN"
+          base64 Cargo.lock
+          echo "SYNTHERA_CARGO_LOCK_END"

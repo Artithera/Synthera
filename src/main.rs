@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use synthera::model::{Config, LazyModel, Model};
+use synthera::corpus::{DownloadOptions, prepare};
 use synthera::train::{active_fraction, estimated_peak_rss_bytes, evaluate, generate, train, Metrics};
 use synthera::Result;
 
@@ -54,6 +55,7 @@ Usage:
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2]
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42]
   synthera inspect --model trained.synthera
+  synthera corpus --dataset all [--data data --max-train-mib 16]
   synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --out results.csv]
 
 Checkpoints are self-contained v3 .synthera files. Existing files are never overwritten.
@@ -64,6 +66,15 @@ Never evaluate on the training corpus when measuring generalization."#);
 
 fn run(args: &[String]) -> Result<()> {
     match args.get(1).map(String::as_str).unwrap_or("help") {
+        "corpus" => {
+            let options = DownloadOptions {
+                dataset: option(args, "--dataset").unwrap_or("wikitext103").into(),
+                directory: option(args, "--data").unwrap_or("data").into(),
+                max_train_mib: option(args, "--max-train-mib").map(str::parse::<u64>)
+                    .transpose().map_err(|_| "invalid --max-train-mib")?,
+            };
+            prepare(&options, |message| println!("{message}"))?;
+        }
         "init" => {
             let out = Path::new(required(args, "--out")?);
             let model = Model::new(config(args)?)?;
