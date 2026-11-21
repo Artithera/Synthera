@@ -2,11 +2,11 @@ use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use synthera::model::{Config, LazyModel, Model};
 use synthera::corpus::{DownloadOptions, prepare};
-use synthera::train::{active_fraction, estimated_peak_rss_bytes, evaluate, generate, train, Metrics};
+use synthera::train::{active_fraction, estimated_peak_rss_bytes, evaluate, generate, train_with_events, Metrics, TrainingEvent};
 use synthera::Result;
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -46,20 +46,50 @@ fn report(name: &str, stats: &Metrics) {
     );
 }
 
+fn train_logged(model: &mut Model, data: &Path, epochs: u32, lr: f32,
+                interval: Duration, name: &str) -> Result<Metrics> {
+    let mut last_log = Instant::now();
+    train_with_events(model, data, epochs, lr, |event| {
+        match event {
+            TrainingEvent::Started(plan) => {
+                println!("[{name}] START | {}", plan.summary());
+            }
+            TrainingEvent::Progress(snapshot) => {
+                if interval.is_zero() || last_log.elapsed() >= interval {
+                    println!("[{name}] PROGRESS | {}", snapshot.summary());
+                    last_log = Instant::now();
+                }
+            }
+            TrainingEvent::EpochCompleted(snapshot) => {
+                println!("[{name}] EPOCH COMPLETE | {}", snapshot.summary());
+                last_log = Instant::now();
+            }
+            TrainingEvent::Finished(snapshot) => {
+                println!("[{name}] COMPLETE | {} total trained bytes | {} optimizer steps in last epoch",
+                    snapshot.trained_bytes, snapshot.optimizer_steps);
+            }
+        }
+        std::io::stdout().flush()?;
+        Ok(())
+    })
+}
+
 fn help() {
     println!(r#"Synthera | Sparse Electrochemical State Fabric (SESF)
 
 Usage:
   synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73]
-  synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04]
+  synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2]
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42]
   synthera inspect --model trained.synthera
   synthera corpus --dataset all [--data data --max-train-mib 16]
-  synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --out results.csv]
+  synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv]
 
 Checkpoints are self-contained v3 .synthera files. Existing files are never overwritten.
 Training streams raw bytes from files recursively, without loading a dataset into RAM.
+Training reports epoch/file progress, BPB, perplexity, accuracy, throughput, ETA and gradient clipping.
+--log-seconds controls live log frequency; 0 reports every 1 KiB, epoch summaries always print.
 Benchmark compares the same initialized parameterization with sparse and all-group execution.
 Never evaluate on the training corpus when measuring generalization."#);
 }
@@ -86,8 +116,10 @@ fn run(args: &[String]) -> Result<()> {
             let mut model = Model::load(Path::new(required(args, "--model")?))?;
             let data = Path::new(required(args, "--data")?);
             let out = Path::new(required(args, "--out")?);
-            let stats = train(&mut model, data, number(args, "--epochs", 3)?,
-                              number(args, "--lr", 0.04)?)?;
+            let stats = train_logged(&mut model, data, number(args, "--epochs", 3)?,
+                number(args, "--lr", 0.04)?, Duration::from_secs(number(args, "--log-seconds", 5)?),
+                "train")?;
+            println!("[train] SAVING | {}", out.display());
             model.save(out)?;
             report("train", &stats);
             println!("saved={} trained_bytes={} parameters={}",
@@ -137,7 +169,8 @@ fn run(args: &[String]) -> Result<()> {
                 cfg.active = active;
                 let mut model = Model::new(cfg.clone())?;
                 let started = Instant::now();
-                let trained = train(&mut model, path, epochs, lr)?;
+                let trained = train_logged(&mut model, path, epochs, lr,
+                    Duration::from_secs(number(args, "--log-seconds", 5)?), name)?;
                 let evaluated = evaluate(&mut model, heldout)?;
                 report(&format!("{name}/train"), &trained);
                 report(&format!("{name}/heldout"), &evaluated);

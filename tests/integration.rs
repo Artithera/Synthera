@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use synthera::model::{Config, LazyModel, Model, START};
-use synthera::train::{evaluate, generate, train};
+use synthera::train::{evaluate, generate, train, train_with_events, train_with_progress, TrainingEvent};
 
 fn workspace(name: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -104,5 +104,68 @@ fn corpus_directory_streaming_and_stability() {
     let result = train(&mut model, &root, 1, 0.02).unwrap();
     assert_eq!(result.bytes, 25 + 38);
     assert!(result.bits_per_byte().is_finite());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn verbose_training_events_are_consistent() {
+    let root = workspace("events");
+    let corpus = root.join("small.txt");
+    fs::write(&corpus, b"abc abc abc abc").unwrap();
+    let mut model = Model::new(small_config()).unwrap();
+    let mut starts = 0;
+    let mut epochs = Vec::new();
+    let mut finishes = 0;
+    let stats = train_with_events(&mut model, &corpus, 3, 0.04, |event| {
+        match event {
+            TrainingEvent::Started(plan) => {
+                starts += 1;
+                assert_eq!(plan.files, 1);
+                assert_eq!(plan.bytes_per_epoch, 15);
+                assert_eq!(plan.total_bytes, 45);
+                assert!(plan.summary().contains("parameters="));
+            }
+            TrainingEvent::Progress(snapshot) => {
+                assert_eq!(snapshot.bytes % 1024, 0);
+            }
+            TrainingEvent::EpochCompleted(snapshot) => {
+                assert_eq!(snapshot.epoch_bytes, 15);
+                assert_eq!(snapshot.bytes, snapshot.epoch as u64 * 15);
+                assert_eq!(snapshot.epoch_metrics.bytes, 15);
+                assert!(snapshot.optimizer_steps > 0);
+                assert!(snapshot.average_gradient_norm.is_finite());
+                assert!(snapshot.summary().contains("gradient avg/max"));
+                epochs.push(snapshot.epoch);
+            }
+            TrainingEvent::Finished(snapshot) => {
+                finishes += 1;
+                assert_eq!(snapshot.bytes, snapshot.total_bytes);
+                assert_eq!(snapshot.trained_bytes, 45);
+            }
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(starts, 1);
+    assert_eq!(epochs, [1, 2, 3]);
+    assert_eq!(finishes, 1);
+    assert_eq!(stats.bytes, 45);
+    assert!(stats.perplexity().is_finite());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn training_callbacks_keep_four_kib_cancellation() {
+    let root = workspace("cancel");
+    let corpus = root.join("large.txt");
+    fs::write(&corpus, vec![b'x'; 4100]).unwrap();
+    let mut model = Model::new(Config {
+        groups: 1, active: 1, width: 1, chunk: 8, seed: 5,
+    }).unwrap();
+    let result = train_with_progress(&mut model, &corpus, 2, 0.01, |done, total| {
+        assert_eq!(total, 8200);
+        if done == 4096 { Err("stop".into()) } else { Ok(()) }
+    });
+    assert!(result.is_err());
+    assert_eq!(model.trained_bytes, 4096);
     fs::remove_dir_all(root).unwrap();
 }

@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::model::{Config, Group, LazyModel, Model, Session, Trace, VOCAB, START};
 use crate::Result;
@@ -35,6 +35,117 @@ impl Metrics {
     pub fn bytes_per_second(&self) -> f64 {
         self.bytes as f64 / self.elapsed.as_secs_f64().max(1e-9)
     }
+
+    pub fn perplexity(&self) -> f64 {
+        2.0f64.powf(self.bits_per_byte())
+    }
+}
+
+/// Summary of a single training run, emitted before the first byte is processed.
+#[derive(Clone, Debug)]
+pub struct TrainingPlan {
+    pub corpus: PathBuf,
+    pub files: usize,
+    pub bytes_per_epoch: u64,
+    pub total_bytes: u64,
+    pub epochs: u32,
+    pub learning_rate: f32,
+    pub config: Config,
+    pub prior_trained_bytes: u64,
+}
+
+impl TrainingPlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "corpus={} | files={} | bytes/epoch={} | total bytes={} | epochs={} | lr={} | parameters={} | groups={} active={} ({:.1}%) width={} chunk={} | previously trained={}",
+            self.corpus.display(), self.files, self.bytes_per_epoch, self.total_bytes,
+            self.epochs, self.learning_rate, self.config.parameter_count(),
+            self.config.groups, self.config.active, active_fraction(&self.config) * 100.0,
+            self.config.width, self.config.chunk, self.prior_trained_bytes,
+        )
+    }
+}
+
+/// Snapshot of actual processed bytes, predictive quality and optimizer behavior.
+/// Loss/accuracy refer to the *training* stream, not held-out validation.
+#[derive(Clone, Debug)]
+pub struct TrainingSnapshot {
+    pub epoch: u32,
+    pub epochs: u32,
+    pub file_index: usize,
+    pub files: usize,
+    pub file: PathBuf,
+    pub file_bytes: u64,
+    pub file_total_bytes: u64,
+    pub epoch_bytes: u64,
+    pub epoch_total_bytes: u64,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub total_metrics: Metrics,
+    pub epoch_metrics: Metrics,
+    pub optimizer_steps: u64,
+    pub clipped_steps: u64,
+    pub average_gradient_norm: f64,
+    pub maximum_gradient_norm: f64,
+    pub trained_bytes: u64,
+}
+
+impl TrainingSnapshot {
+    pub fn eta(&self) -> Option<Duration> {
+        if self.bytes == 0 { return None; }
+        let remaining = self.total_bytes.saturating_sub(self.bytes) as f64;
+        let seconds = remaining / self.total_metrics.bytes_per_second();
+        if seconds.is_finite() && seconds >= 0.0 {
+            Some(Duration::from_secs_f64(seconds.min(u64::MAX as f64)))
+        } else { None }
+    }
+
+    pub fn summary(&self) -> String {
+        let eta = self.eta().map(|d| format_duration(d))
+            .unwrap_or_else(|| "unknown".into());
+        format!(
+            "epoch {}/{} {:.1}% | total {:.1}% ({}/{}) | file {}/{} {} {:.1}% | bpb {:.4} (overall {:.4}) | perplexity {:.2} | accuracy {:.2}% | {:.0} bytes/s | elapsed {} | ETA {} | updates={} clipped={:.1}% | gradient avg/max {:.3}/{:.3}",
+            self.epoch, self.epochs, 100.0 * self.epoch_bytes as f64 / self.epoch_total_bytes.max(1) as f64,
+            100.0 * self.bytes as f64 / self.total_bytes.max(1) as f64,
+            self.bytes, self.total_bytes, self.file_index, self.files,
+            self.file.display(), 100.0 * self.file_bytes as f64 / self.file_total_bytes.max(1) as f64,
+            self.epoch_metrics.bits_per_byte(), self.total_metrics.bits_per_byte(),
+            self.epoch_metrics.perplexity(), self.epoch_metrics.accuracy() * 100.0,
+            self.total_metrics.bytes_per_second(), format_duration(self.total_metrics.elapsed), eta,
+            self.optimizer_steps, 100.0 * self.clipped_steps as f64 / self.optimizer_steps.max(1) as f64,
+            self.average_gradient_norm, self.maximum_gradient_norm,
+        )
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds / 60) % 60, seconds % 60)
+}
+
+#[derive(Clone, Debug)]
+pub enum TrainingEvent {
+    Started(TrainingPlan),
+    Progress(TrainingSnapshot),
+    EpochCompleted(TrainingSnapshot),
+    Finished(TrainingSnapshot),
+}
+
+#[derive(Default)]
+struct OptimizerTotals {
+    steps: u64,
+    clipped: u64,
+    gradient_sum: f64,
+    gradient_max: f64,
+}
+
+impl OptimizerTotals {
+    fn record(&mut self, gradient_norm: f64) {
+        self.steps += 1;
+        if gradient_norm > 1.0 { self.clipped += 1; }
+        self.gradient_sum += gradient_norm;
+        self.gradient_max = self.gradient_max.max(gradient_norm);
+    }
 }
 
 pub fn corpus_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -57,8 +168,8 @@ pub fn corpus_files(path: &Path) -> Result<Vec<PathBuf>> {
 
 /// Actual supervised truncated backpropagation through electrical, chemical,
 /// protein and shared relay state. Hard top-k assignment and surprise are stop-gradient.
-fn update(model: &mut Model, window: &[Trace], learning_rate: f32) {
-    if window.is_empty() { return; }
+fn update(model: &mut Model, window: &[Trace], learning_rate: f32) -> Option<f64> {
+    if window.is_empty() { return None; }
     let cfg = &model.config;
     let width = cfg.width;
     let units = cfg.groups * width;
@@ -178,59 +289,127 @@ fn update(model: &mut Model, window: &[Trace], learning_rate: f32) {
             }
         }
     }
+    Some(norm)
 }
 
 pub fn train(model: &mut Model, path: &Path, epochs: u32, lr: f32) -> Result<Metrics> {
     train_with_progress(model, path, epochs, lr, |_, _| Ok(()))
 }
 
-/// Progress callback can return an error to cancel safely at the next 4 KiB boundary.
-/// Incomplete training is never saved by this function.
+/// Compatibility callback: invoked at each 4 KiB boundary and after completion.
+/// Returning an error cancels without saving a partial model.
 pub fn train_with_progress(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
     mut progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Metrics> {
+    train_with_events(model, path, epochs, lr, |event| match event {
+        TrainingEvent::Progress(snapshot) if snapshot.bytes % 4096 == 0 =>
+            progress(snapshot.bytes, snapshot.total_bytes),
+        TrainingEvent::Finished(snapshot) =>
+            progress(snapshot.bytes, snapshot.total_bytes),
+        _ => Ok(()),
+    })
+}
+
+/// Event driven training for CLI and Studio. Live progress arrives every 1 KiB.
+/// Every event callback can request
+/// cancellation by returning an error; no checkpoint is written by this API.
+pub fn train_with_events(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    mut on_event: impl FnMut(TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if epochs == 0 || epochs > 100_000 || !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
         return Err("epochs must be positive and lr must be in (0, 1]".into());
     }
     let files = corpus_files(path)?;
-    let mut total = 0u64;
-    for file in &files {
-        total = total.checked_add(file.metadata()?.len()).ok_or("corpus size overflow")?;
-    }
-    total = total.checked_mul(epochs as u64).ok_or("epoch byte count overflow")?;
+    let sizes = files.iter().map(|f| f.metadata().map(|m| m.len()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let epoch_total = sizes.iter().try_fold(0u64, |sum, &n|
+        sum.checked_add(n).ok_or("corpus size overflow"))?;
+    let total = epoch_total.checked_mul(epochs as u64).ok_or("epoch byte count overflow")?;
     if total == 0 { return Err("corpus contains zero bytes".into()); }
-    let start = std::time::Instant::now();
+
+    on_event(TrainingEvent::Started(TrainingPlan {
+        corpus: path.to_owned(), files: files.len(), bytes_per_epoch: epoch_total,
+        total_bytes: total, epochs, learning_rate: lr, config: model.config.clone(),
+        prior_trained_bytes: model.trained_bytes,
+    }))?;
+    let start = Instant::now();
     let mut metrics = Metrics::default();
-    for _ in 0..epochs {
-        for path in &files {
-            let mut reader = BufReader::new(File::open(path)?);
+    let mut last_snapshot = None;
+    for epoch in 1..=epochs {
+        let epoch_start = Instant::now();
+        let mut epoch_metrics = Metrics::default();
+        let mut epoch_done = 0u64;
+        let mut optimizer = OptimizerTotals::default();
+
+        let snapshot = |file_index: usize, file: &Path, file_done: u64,
+                        file_total: u64, epoch_done: u64, total_metrics: &Metrics,
+                        epoch_metrics: &Metrics, optimizer: &OptimizerTotals,
+                        trained_bytes: u64| {
+            let mut total_metrics = total_metrics.clone();
+            total_metrics.elapsed = start.elapsed();
+            let mut epoch_metrics = epoch_metrics.clone();
+            epoch_metrics.elapsed = epoch_start.elapsed();
+            TrainingSnapshot {
+                epoch, epochs, file_index, files: files.len(), file: file.to_owned(),
+                file_bytes: file_done, file_total_bytes: file_total,
+                epoch_bytes: epoch_done, epoch_total_bytes: epoch_total,
+                bytes: total_metrics.bytes, total_bytes: total,
+                total_metrics, epoch_metrics, optimizer_steps: optimizer.steps,
+                clipped_steps: optimizer.clipped,
+                average_gradient_norm: optimizer.gradient_sum / optimizer.steps.max(1) as f64,
+                maximum_gradient_norm: optimizer.gradient_max,
+                trained_bytes,
+            }
+        };
+
+        for (index, file) in files.iter().enumerate() {
+            let mut reader = BufReader::new(File::open(file)?);
             let mut session = model.session();
             let mut input = START;
             let mut window = Vec::with_capacity(model.config.chunk);
             let mut buffer = [0u8; 65536];
+            let mut file_done = 0u64;
             loop {
                 let n = reader.read(&mut buffer)?;
                 if n == 0 { break; }
                 for &target in &buffer[..n] {
                     let trace = model.trace(&mut session, input, target);
                     metrics.record(&trace.probabilities, target);
+                    epoch_metrics.record(&trace.probabilities, target);
                     session.observe(&trace.probabilities, target);
                     window.push(trace);
                     if window.len() == model.config.chunk {
-                        update(model, &window, lr);
+                        if let Some(norm) = update(model, &window, lr) { optimizer.record(norm); }
                         window.clear();
                     }
                     input = target as u16;
                     model.trained_bytes += 1;
-                    if metrics.bytes % 4096 == 0 { progress(metrics.bytes, total)?; }
+                    epoch_done += 1;
+                    file_done += 1;
+                    if metrics.bytes % 1024 == 0 {
+                        on_event(TrainingEvent::Progress(snapshot(
+                            index + 1, file, file_done, sizes[index], epoch_done,
+                            &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+                        )))?;
+                    }
                 }
             }
-            update(model, &window, lr);
+            if let Some(norm) = update(model, &window, lr) { optimizer.record(norm); }
         }
+        let index = files.len() - 1;
+        let completed = snapshot(
+            files.len(), &files[index], sizes[index], sizes[index], epoch_done,
+            &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+        );
+        on_event(TrainingEvent::EpochCompleted(completed.clone()))?;
+        last_snapshot = Some(completed);
     }
     metrics.elapsed = start.elapsed();
-    progress(metrics.bytes, total)?;
+    let mut completed = last_snapshot.expect("positive epochs yield a final snapshot");
+    completed.total_metrics = metrics.clone();
+    on_event(TrainingEvent::Finished(completed))?;
     Ok(metrics)
 }
 

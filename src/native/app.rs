@@ -9,8 +9,9 @@ use std::io::Write;
 use std::path::{Path,PathBuf};
 use std::ptr::{null,null_mut};
 use std::sync::{mpsc::{self,Receiver,Sender},Arc,atomic::{AtomicBool,Ordering}};
+use std::time::{Duration,Instant};
 use synthera::{Result,model::{Config,LazyModel,Model},corpus::{DownloadOptions,prepare},
-    train::{train_with_progress,evaluate_with_progress,generate,active_fraction,Metrics}};
+    train::{train_with_events,TrainingEvent,evaluate_with_progress,generate,active_fraction,Metrics}};
 
 const NAV: u32=100;
 const PRIMARY:u32=210;
@@ -105,6 +106,41 @@ fn progress(
     }
     Ok(())
 }
+/// Shared log stream for Studio training and each benchmark run.
+fn train_logged(
+    model:&mut Model,corpus:&Path,epochs:u32,lr:f32,
+    tx:&Sender<Notice>,cancel:&AtomicBool,offset:f32,span:f32,label:&str,
+)->Result<Metrics> {
+    let mut last_progress=0;
+    let mut last_log=Instant::now();
+    train_with_events(model,corpus,epochs,lr,|event| {
+        if cancel.load(Ordering::Relaxed) {return Err("Training cancelled".into());}
+        match event {
+            TrainingEvent::Started(plan)=>{
+                send(tx,Notice::Log(format!("{label} START | {}",plan.summary())));
+            }
+            TrainingEvent::Progress(snapshot)=>{
+                progress(snapshot.bytes,snapshot.total_bytes,tx,cancel,
+                    &mut last_progress,offset,span)?;
+                if last_log.elapsed()>=Duration::from_secs(5) {
+                    send(tx,Notice::Log(format!("{label} PROGRESS | {}",snapshot.summary())));
+                    last_log=Instant::now();
+                }
+            }
+            TrainingEvent::EpochCompleted(snapshot)=>{
+                send(tx,Notice::Progress(offset+span*
+                    (snapshot.bytes as f32/snapshot.total_bytes as f32)));
+                send(tx,Notice::Log(format!("{label} EPOCH COMPLETE | {}",snapshot.summary())));
+                last_log=Instant::now();
+            }
+            TrainingEvent::Finished(snapshot)=>{
+                send(tx,Notice::Log(format!("{label} COMPLETE | trained bytes={} | updates in last epoch={}",
+                    snapshot.trained_bytes,snapshot.optimizer_steps)));
+            }
+        }
+        Ok(())
+    })
+}
 fn execute(
     page:usize,secondary:bool,values:BTreeMap<&'static str,String>,
     tx:&Sender<Notice>,cancel:&AtomicBool,
@@ -145,10 +181,9 @@ fn execute(
             let epochs=integer(&values,"epochs")?;
             let lr=integer(&values,"lr")?;
             let mut model=Model::load(source)?;
-            let mut last=0;
-            let measured=train_with_progress(&mut model,corpus,epochs,lr,
-                |done,total| progress(done,total,tx,cancel,&mut last,0.0,0.98))?;
+            let measured=train_logged(&mut model,corpus,epochs,lr,tx,cancel,0.0,0.98,"Training")?;
             if cancel.load(Ordering::Relaxed) {return Err("Training cancelled".into());}
+            send(tx,Notice::Log(format!("Saving checkpoint to {}",target.display())));
             model.save(target)?;
             Ok(format!("Saved {} | {}",target.display(),stats(&measured)))
         }
@@ -178,11 +213,9 @@ fn execute(
                 setup.active=active;
                 let mut model=Model::new(setup.clone())?;
                 send(tx,Notice::Log(format!("Training {name}")));
+                let trained=train_logged(&mut model,corpus,epochs,lr,tx,cancel,
+                    index as f32*0.5,0.35,name)?;
                 let mut last=0;
-                let trained=train_with_progress(&mut model,corpus,epochs,lr,
-                    |done,total|progress(done,total,tx,cancel,&mut last,
-                        index as f32*0.5,0.35))?;
-                last=0;
                 let evaluated=evaluate_with_progress(&mut model,heldout,
                     |done,total|progress(done,total,tx,cancel,&mut last,
                         index as f32*0.5+0.35,0.15))?;
