@@ -181,10 +181,15 @@ pub(super) fn save(m: &mut Model, path: &Path) -> Result<()> {
             Err(e) => return Err(e.to_string()),
         }
     };
-    let write = m.db.transaction(|| {
-        m.bank.flush(&m.db)?;
-        m.db.exec("PRAGMA user_version=2", &[])?;
-        m.db.blob("INSERT OR REPLACE INTO core VALUES(?1,?2)", 0, Some(&encode(m)), 0)?;
+    // Capture an immutable checkpoint before mutably flushing the separate bank.
+    // Splitting the borrows avoids borrowing all of Model through the closure.
+    let checkpoint = encode(m);
+    let db = &m.db;
+    let bank = &mut m.bank;
+    let write = db.transaction(|| {
+        bank.flush(db)?;
+        db.exec("PRAGMA user_version=2", &[])?;
+        db.blob("INSERT OR REPLACE INTO core VALUES(?1,?2)", 0, Some(&checkpoint), 0)?;
         Ok(())
     });
     if let Err(e) = write { m.failed = true; return Err(e); }
