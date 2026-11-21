@@ -1,30 +1,28 @@
-# Public training corpora
+# Synthera corpus data (zero external crates)
 
-The **Synthera Studio** GUI has a Datasets screen for downloading these corpora. All dataset acquisition is implemented in Rust, using the `synthera corpus` command and the Rust standard/HTTP/ZIP libraries. **No Python, shell downloader, paid plan or external data service is needed.**
+All acquisition code is **Rust only**, using standard-library files and manually bound Windows WinHTTP for TLS. No Python, external ZIP or HTTP libraries, browser automation, or downloaded executables.
 
-From the repository root, after installing a recent stable Rust toolchain:
+Use the **Datasets** screen in `synthera-gui.exe`, or on Windows from Git Bash:
 
 ```bash
 cargo run --release --bin synthera -- corpus --dataset wikitext103 --data data
-cargo run --release --bin synthera -- corpus --dataset all --data data
-```
-
-The `--dataset` value is one of `wikitext2`, `wikitext103`, `tinystories` or `all`. `all` acquires WikiText-103 and TinyStories.
-
-For a quick small training subset, with the source provider's complete validation/test split:
-
-```bash
 cargo run --release --bin synthera -- corpus --dataset all --data data --max-train-mib 16
 ```
 
-Remove `--max-train-mib` to get the full training data. Roughly **2.8 GB of extracted training text** is available (WikiText-103 ~541 MB; TinyStories ~2.23 GB). ZIP archives have additional temporary space requirements. The downloadable WikiText-103 ZIP is ~192 MB compressed. Because each byte is an autoregressive step on the current CPU backbone, large-corpus training can be very slow.
+`--dataset` accepts `wikitext2`, `wikitext103`, `tinystories`, or `all`. `--max-train-mib` caps each training file while keeping validation/test files intact. Omit the cap for full training. Large datasets are ignored by Git.
 
-## On-disk layout
+| Dataset | Direct text source | Approximate training bytes | License |
+|---|---|---:|---|
+| WikiText-103 Raw | [Raw text mirror](https://huggingface.co/datasets/segyges/wikitext-103/tree/main), from Salesforce WikiText | 541 MB | CC BY-SA 4.0 |
+| TinyStories V2 GPT-4 | [Original publisher](https://huggingface.co/datasets/roneneldan/TinyStories/tree/main) | 2.23 GB | CDLA Sharing 1.0 |
+| WikiText-2 | [PyTorch example](https://github.com/pytorch/examples/tree/main/word_language_model/data/wikitext-2), from Salesforce WikiText | 10.8 MB | CC BY-SA 4.0 |
+
+WikiText-103 files are accessed as directly hosted `wiki.train.raw`, `wiki.valid.raw`, and `wiki.test.raw` from the cited mirror. TinyStories is pinned to revision `f54c09fd23315a6f9c86f9dc80f725de7d8f9c64`. WikiText-2 is sourced from the PyTorch example. These are hosted text files, not ZIPs. WikiText-2 and WikiText-103 overlap, so avoid using one as an independent benchmark against the other.
 
 ```text
 data/
-  README.md             versioned documentation only
-  manifest.json         local source URLs, license, split, byte count and SHA256
+  README.md         committed documentation
+  manifest.tsv      local URLs, byte size, SHA-256 digest and training cap
   train/
     wikitext103.txt
     tinystories-v2.txt
@@ -35,18 +33,6 @@ data/
     wikitext103.txt
 ```
 
-WikiText-2, if selected, has its own `wikitext2.txt` files in the same three split directories. Files are raw text consumed as bytes; there is no tokenizer dependency.
+Files are downloaded to temporary `.part` paths and renamed on completion; transfers resume using HTTP byte ranges when the server supports them. Completed files are verified against the locally recorded SHA-256 manifest. Source-published checksums are **not** provided for every mirrored text file; the locally recorded SHA-256 detects later corruption, but does not prove authenticity. HTTPS authenticates the network connection.
 
-Partial downloads are retained as `.part` files for resumption; downloaded WikiText ZIPs are checked against their published SHA256 digests. Completed text files are checked against the local manifest on repeated runs. TinyStories' SHA256 is recorded upon download but is **not checked against a provider-published checksum**. Downloads are streamed rather than held in memory. Archives are removed after successful extraction.
-
-Never train with `--data data` because it contains validation and test files. Instead train with `--data data/train` and evaluate with `--data data/validation`.
-
-## Data provenance / licenses
-
-| Corpus | Canonical source | Reported dataset terms |
-|---|---|---|
-| WikiText-103 Raw v1 | [Salesforce WikiText](https://huggingface.co/datasets/Salesforce/wikitext) / [archive](https://s3.amazonaws.com/research.metamind.io/wikitext/wikitext-103-raw-v1.zip) | CC BY-SA 4.0 |
-| WikiText-2 Raw v1 | [Salesforce WikiText](https://huggingface.co/datasets/Salesforce/wikitext) / [archive](https://s3.amazonaws.com/research.metamind.io/wikitext/wikitext-2-raw-v1.zip) | CC BY-SA 4.0 |
-| TinyStories V2 GPT-4 | [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories), pinned at revision `f54c09fd23315a6f9c86f9dc80f725de7d8f9c64` | CDLA Sharing 1.0 |
-
-WikiText-2 and WikiText-103 overlap. Do not merge both into a supposedly independent benchmark. TinyStories is a synthetic text dataset, not general web language coverage. Respect original licensing and attribution requirements if redistributing corpus data.
+Use `data/train` for training and `data/validation` for evaluation. **Never train on the entire `data/` directory**, since it contains validation and test data. Full byte-level training on the current CPU reference implementation will take substantial time.

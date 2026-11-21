@@ -1,23 +1,11 @@
 [package]
 name = "synthera"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-rust-version = "1.88"
-description = "Sparse Electrochemical State Fabric: a Rust-only desktop and trainable recurrent foundation model"
-license = "MIT"
+rust-version = "1.85"
 default-run = "synthera-gui"
-
-[features]
-default = ["desktop"]
-desktop = ["dep:eframe"]
-
-[dependencies]
-eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+description = "Dependency-free Rust Win32 research desktop for the Sparse Electrochemical State Fabric"
+license = "MIT"
 
 [lib]
 name = "synthera"
@@ -30,8 +18,8 @@ path = "src/main.rs"
 [[bin]]
 name = "synthera-gui"
 path = "src/gui.rs"
-required-features = ["desktop"]
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true

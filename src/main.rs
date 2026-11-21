@@ -73,7 +73,7 @@ fn run(args: &[String]) -> Result<()> {
                 max_train_mib: option(args, "--max-train-mib").map(str::parse::<u64>)
                     .transpose().map_err(|_| "invalid --max-train-mib")?,
             };
-            prepare(&options, |message| println!("{message}"))?;
+            prepare(&options, |message| { if !message.is_empty() { println!("{message}"); } Ok(()) })?;
         }
         "init" => {
             let out = Path::new(required(args, "--out")?);
