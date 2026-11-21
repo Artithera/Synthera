@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "Sparse Electrochemical State Fabric: a Rust-only desktop and trainable recurrent foundation model"
 license = "MIT"
-default-run = "synthera"
+default-run = "synthera-gui"
 
 [features]
 default = ["desktop"]

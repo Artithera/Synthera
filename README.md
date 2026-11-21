@@ -13,7 +13,7 @@ cargo build --release
 ./target/release/synthera-gui
 ```
 
-Windows Git Bash also supports `./target/release/synthera-gui.exe`. The GUI is a native dark-themed **Rust-only** desktop application built with egui/eframe. It runs work on background Rust threads, not Python or spawned command-line programs.
+Windows Git Bash also supports `./target/release/synthera-gui.exe`. Alternatively, `cargo run --release` opens the GUI directly. The CLI remains available with `--bin synthera`. The GUI is a native dark-themed **Rust-only** desktop application built with egui/eframe. It runs work on background Rust threads, not Python or spawned command-line programs.
 
 <details>
 <summary>GUI workflows</summary>
