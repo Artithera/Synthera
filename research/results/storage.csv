@@ -1,0 +1,2 @@
+seed,records,payload_bytes,db_bytes,ingest_ms,reopened_lookups,p50_us,p95_us,working_bytes,peak_bytes,process_read_bytes,process_write_bytes
+42,131072,4096,706682880,38271,1024,25,42,11558912,12386304,1017818568,2414211080

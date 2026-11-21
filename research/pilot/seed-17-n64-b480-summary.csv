@@ -1,0 +1,5 @@
+seed,cases,budget,method,fit,exact,long,probes,primitive_example_calls,median_us,p95_us,peak_frontier_states,training_us_shared,process_peak_bytes_shared
+17,64,480,Replay,9,7,7,5054,20216,67,102,0,563,5758976
+17,64,480,Blind search,26,23,23,23929,95716,440,639,233,563,5758976
+17,64,480,Residual search,44,40,40,15622,62488,175,565,279,563,5758976
+17,64,480,Plastic search,44,40,40,15441,61764,168,613,283,563,5758976

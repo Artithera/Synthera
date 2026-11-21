@@ -1,0 +1,257 @@
+seed,case,method,budget,target,fitted,short_all,long_all,joint,probes,primitive_example_calls,peak_frontier_states,microseconds,proposal
+73,0,Two-way residual,480,drop-last | unique | drop-last,true,true,true,true,184,733,111,198,drop-last | unique | drop-last
+73,1,Two-way residual,480,reverse | unique | drop-last | unique,true,true,true,true,184,733,109,148,reverse | unique | drop-last
+73,2,Two-way residual,480,double | increment | sort,true,true,true,true,21,81,18,17,sort | double | increment
+73,3,Two-way residual,480,reverse | double | sort | reverse,true,true,true,true,115,460,92,103,double | sort | reverse
+73,4,Two-way residual,480,drop-first | reverse | drop-last,true,true,true,true,63,249,53,52,drop-first | drop-first | reverse
+73,5,Two-way residual,480,drop-first | double | even | reverse,true,true,true,true,28,112,27,25,reverse | drop-last | double
+73,6,Two-way residual,480,even | negate | drop-last,true,true,true,true,40,160,35,30,even | drop-last | negate
+73,7,Two-way residual,480,odd | absolute | drop-last | unique,false,false,false,false,480,1917,212,367,
+73,8,Two-way residual,480,rotate | drop-first | negate,true,true,true,true,123,489,91,121,rotate | drop-first | negate
+73,9,Two-way residual,480,drop-first | negate | drop-last | unique,true,true,false,false,51,201,45,44,drop-last | drop-first | negate
+73,10,Two-way residual,480,negate | unique | unique,true,true,true,true,17,65,13,15,unique | negate
+73,11,Two-way residual,480,rotate | drop-last | rotate | double,true,true,true,true,57,228,51,49,drop-first | double | rotate
+73,12,Two-way residual,480,sort | absolute | negate,true,true,true,true,24,93,21,18,sort | absolute | negate
+73,13,Two-way residual,480,even | increment | sort | absolute,false,false,false,false,480,1917,262,603,
+73,14,Two-way residual,480,double | drop-first | unique,true,true,true,true,20,80,19,18,drop-first | unique | double
+73,15,Two-way residual,480,reverse | negate | odd | increment,true,true,true,true,270,1080,121,237,odd | negate | reverse | increment
+73,16,Two-way residual,480,increment | rotate | odd,true,false,false,false,22,85,18,18,even | increment | rotate
+73,17,Two-way residual,480,drop-first | rotate | sort | reverse,true,true,true,true,31,121,27,24,drop-first | sort | reverse
+73,18,Two-way residual,480,negate | negate | even,true,true,true,true,8,32,8,7,even
+73,19,Two-way residual,480,reverse | even | reverse | sort,true,true,true,true,19,76,18,14,even | sort
+73,20,Two-way residual,480,reverse | even | even,true,true,true,true,17,68,13,13,even | reverse
+73,21,Two-way residual,480,odd | odd | double | negate,true,true,true,true,33,132,30,26,odd | double | negate
+73,22,Two-way residual,480,even | unique | increment,true,true,true,true,20,77,18,16,even | unique | increment
+73,23,Two-way residual,480,increment | reverse | odd | drop-last,true,true,true,true,172,685,104,132,even | reverse | drop-last | increment
+73,24,Two-way residual,480,drop-last | negate | unique,true,true,true,true,44,173,41,37,drop-last | unique | negate
+73,25,Two-way residual,480,sort | rotate | drop-first | double,false,false,false,false,480,1920,272,471,
+73,26,Two-way residual,480,absolute | absolute | sort,true,true,true,true,19,73,17,18,absolute | sort
+73,27,Two-way residual,480,increment | unique | even | reverse,true,true,true,true,188,752,111,153,odd | increment | unique | reverse
+73,28,Two-way residual,480,absolute | negate | even,true,true,true,true,24,96,22,20,even | absolute | negate
+73,29,Two-way residual,480,even | reverse | rotate | increment,true,true,true,true,186,741,104,149,even | increment | reverse | rotate
+73,30,Two-way residual,480,odd | absolute | absolute,true,true,true,true,24,93,21,19,odd | absolute
+73,31,Two-way residual,480,drop-first | negate | sort | reverse,true,true,true,true,19,73,16,15,drop-first | sort | negate
+73,32,Two-way residual,480,double | negate | rotate,true,true,true,true,23,92,22,18,double | negate | rotate
+73,33,Two-way residual,480,even | negate | increment | double,true,true,true,true,166,664,112,135,even | negate | increment | double
+73,34,Two-way residual,480,sort | odd | odd,true,true,true,true,19,73,17,15,odd | sort
+73,35,Two-way residual,480,reverse | absolute | unique | increment,true,true,true,true,152,605,94,111,absolute | reverse | unique | increment
+73,36,Two-way residual,480,unique | odd | drop-first,true,true,true,true,267,1065,108,202,odd | unique | drop-first
+73,37,Two-way residual,480,reverse | drop-first | drop-first | drop-last,true,true,true,true,375,1497,180,282,drop-last | drop-last | drop-first | reverse
+73,38,Two-way residual,480,rotate | negate | rotate,true,true,true,true,29,113,27,24,negate | rotate | rotate
+73,39,Two-way residual,480,unique | negate | double | absolute,true,true,true,true,60,240,53,53,unique | absolute | double
+73,40,Two-way residual,480,sort | absolute | odd,true,true,true,true,156,621,95,115,odd | sort | absolute
+73,41,Two-way residual,480,unique | drop-last | double | drop-last,true,true,true,true,280,1120,123,220,unique | drop-last | drop-last | double
+73,42,Two-way residual,480,unique | unique | absolute,true,false,false,false,7,28,6,6,absolute
+73,43,Two-way residual,480,reverse | rotate | even | drop-first,false,false,false,false,480,1920,255,383,
+73,44,Two-way residual,480,unique | increment | drop-last,true,true,true,true,52,206,46,50,unique | drop-last | increment
+73,45,Two-way residual,480,even | reverse | absolute | drop-last,true,true,true,true,168,672,107,134,even | drop-first | absolute | reverse
+73,46,Two-way residual,480,double | drop-first | double,true,true,true,true,21,84,18,18,drop-first | double | double
+73,47,Two-way residual,480,sort | even | sort | increment,true,true,true,true,19,73,16,14,even | sort | increment
+73,48,Two-way residual,480,negate | increment | even,true,true,true,true,23,92,22,18,odd | negate | increment
+73,49,Two-way residual,480,drop-first | absolute | sort | increment,true,true,true,true,175,697,105,137,drop-first | absolute | sort | increment
+73,50,Two-way residual,480,double | double | sort,true,true,true,true,21,84,19,17,sort | double | double
+73,51,Two-way residual,480,drop-first | drop-first | double | even,true,true,true,true,75,300,67,61,drop-first | drop-first | double
+73,52,Two-way residual,480,drop-first | reverse | reverse,true,true,true,true,10,40,10,8,drop-first
+73,53,Two-way residual,480,increment | absolute | rotate | negate,true,true,true,true,168,669,107,127,rotate | increment | absolute | negate
+73,54,Two-way residual,480,unique | unique | sort,true,true,true,true,20,77,17,16,sort | unique
+73,55,Two-way residual,480,rotate | double | absolute | reverse,true,true,true,true,186,744,111,152,absolute | rotate | reverse | double
+73,56,Two-way residual,480,double | negate | negate,true,true,true,true,4,16,4,4,double
+73,57,Two-way residual,480,rotate | negate | double | increment,true,true,true,true,165,657,107,124,negate | rotate | double | increment
+73,58,Two-way residual,480,negate | drop-first | even,true,false,false,false,17,68,13,12,even | negate
+73,59,Two-way residual,480,absolute | rotate | negate | negate,true,true,true,true,17,65,13,14,absolute | rotate
+73,60,Two-way residual,480,rotate | increment | absolute,true,true,true,true,72,285,56,55,increment | absolute | rotate
+73,61,Two-way residual,480,drop-first | absolute | even | drop-last,false,false,false,false,480,1920,240,367,
+73,62,Two-way residual,480,even | unique | drop-last,true,true,true,true,196,784,109,206,even | unique | drop-last
+73,63,Two-way residual,480,increment | negate | reverse | increment,true,true,true,true,17,65,13,13,negate | reverse
+73,64,Two-way residual,480,increment | even | reverse,true,true,true,true,18,72,13,13,odd | reverse | increment
+73,65,Two-way residual,480,reverse | drop-first | increment | drop-first,true,true,true,true,174,693,108,155,drop-last | drop-last | reverse | increment
+73,66,Two-way residual,480,drop-last | odd | increment,true,true,true,true,50,200,45,41,drop-last | odd | increment
+73,67,Two-way residual,480,double | reverse | increment | reverse,true,true,true,true,17,65,13,12,double | increment
+73,68,Two-way residual,480,increment | negate | sort,true,true,true,true,174,693,106,132,sort | increment | reverse | negate
+73,69,Two-way residual,480,rotate | even | negate | reverse,true,true,false,false,173,692,108,138,negate | even | rotate | reverse
+73,70,Two-way residual,480,negate | reverse | odd,true,true,true,true,18,69,13,14,odd | reverse | negate
+73,71,Two-way residual,480,absolute | unique | reverse | rotate,true,true,true,true,162,645,109,137,absolute | unique | reverse | rotate
+73,72,Two-way residual,480,drop-first | double | negate,true,true,true,true,57,228,51,47,drop-first | double | negate
+73,73,Two-way residual,480,absolute | drop-first | even | even,true,true,true,true,180,720,110,142,drop-first | even | absolute
+73,74,Two-way residual,480,reverse | absolute | negate,true,true,true,true,24,93,22,20,reverse | absolute | negate
+73,75,Two-way residual,480,drop-last | double | increment | reverse,true,true,true,true,165,657,105,123,drop-last | reverse | double | increment
+73,76,Two-way residual,480,negate | odd | sort,true,true,true,true,163,649,92,118,odd | negate | sort
+73,77,Two-way residual,480,double | absolute | double | rotate,true,true,true,true,165,660,109,134,absolute | double | double | rotate
+73,78,Two-way residual,480,double | absolute | double,true,true,true,true,21,84,20,19,absolute | double | double
+73,79,Two-way residual,480,absolute | rotate | drop-first | double,true,true,true,true,240,960,109,188,rotate | drop-first | absolute | double
+73,80,Two-way residual,480,drop-first | increment | unique,true,true,true,true,20,77,18,17,drop-first | unique | increment
+73,81,Two-way residual,480,unique | increment | odd | drop-first,true,true,true,true,351,1401,133,237,even | unique | drop-first | increment
+73,82,Two-way residual,480,absolute | even | drop-last,true,true,true,true,172,688,110,134,even | absolute | drop-last
+73,83,Two-way residual,480,rotate | negate | odd | absolute,true,true,true,true,180,717,109,144,rotate | odd | absolute
+73,84,Two-way residual,480,unique | drop-first | absolute,true,false,false,false,216,861,107,174,drop-first | unique | absolute
+73,85,Two-way residual,480,drop-last | drop-first | reverse | double,true,true,true,true,256,1024,113,204,drop-last | reverse | drop-last | double
+73,86,Two-way residual,480,increment | double | unique,true,true,true,true,34,136,30,28,unique | increment | double
+73,87,Two-way residual,480,sort | rotate | sort | odd,true,true,true,true,19,73,17,14,odd | sort
+73,88,Two-way residual,480,odd | increment | absolute,true,true,true,true,180,720,109,140,odd | increment | absolute
+73,89,Two-way residual,480,rotate | absolute | drop-last | increment,true,true,true,true,36,141,34,29,drop-first | absolute | increment
+73,90,Two-way residual,480,even | increment | odd,true,true,true,true,17,65,13,13,even | increment
+73,91,Two-way residual,480,reverse | negate | reverse | unique,true,true,true,true,17,65,13,14,unique | negate
+73,92,Two-way residual,480,unique | rotate | double,true,true,true,true,45,180,43,39,unique | double | rotate
+73,93,Two-way residual,480,drop-last | even | rotate | unique,false,false,false,false,480,1920,251,373,
+73,94,Two-way residual,480,absolute | drop-first | negate,true,true,true,true,24,93,22,22,drop-first | absolute | negate
+73,95,Two-way residual,480,drop-last | odd | double | reverse,true,true,true,true,162,648,108,124,drop-last | odd | reverse | double
+73,96,Two-way residual,480,double | drop-first | negate,true,true,true,true,33,132,32,29,drop-first | double | negate
+73,97,Two-way residual,480,odd | unique | reverse | absolute,true,false,false,false,24,93,20,18,odd | absolute | reverse
+73,98,Two-way residual,480,unique | even | double,true,true,true,true,20,80,19,15,even | unique | double
+73,99,Two-way residual,480,even | drop-last | increment | odd,true,true,true,true,28,109,25,23,even | drop-last | increment
+73,100,Two-way residual,480,drop-last | increment | even,true,true,true,true,62,248,55,65,drop-last | odd | increment
+73,101,Two-way residual,480,drop-last | reverse | absolute | even,true,true,true,true,180,720,112,164,drop-last | even | absolute | reverse
+73,102,Two-way residual,480,drop-last | absolute | increment,true,true,true,true,28,109,25,22,absolute | drop-last | increment
+73,103,Two-way residual,480,sort | double | reverse | drop-first,true,true,true,true,447,1788,253,367,sort | reverse | drop-first | double
+73,104,Two-way residual,480,rotate | even | absolute,true,true,true,true,180,720,108,157,rotate | even | absolute
+73,105,Two-way residual,480,increment | increment | reverse | even,true,true,true,true,166,664,109,143,even | reverse | increment | increment
+73,106,Two-way residual,480,even | drop-first | increment,true,true,true,true,27,105,24,22,even | drop-first | increment
+73,107,Two-way residual,480,odd | increment | absolute | absolute,true,true,true,true,180,720,109,139,odd | increment | absolute
+73,108,Two-way residual,480,absolute | odd | absolute,true,true,true,true,24,93,20,19,odd | absolute
+73,109,Two-way residual,480,reverse | sort | rotate | absolute,true,true,true,true,60,237,54,51,sort | absolute | rotate
+73,110,Two-way residual,480,reverse | unique | rotate,true,true,false,false,18,69,13,14,unique | reverse | rotate
+73,111,Two-way residual,480,increment | drop-last | absolute | sort,false,false,false,false,480,1917,279,440,
+73,112,Two-way residual,480,increment | drop-first | odd,true,true,true,true,61,241,55,63,drop-first | even | increment
+73,113,Two-way residual,480,drop-first | rotate | reverse | negate,true,true,true,true,185,737,109,148,drop-first | negate | rotate | reverse
+73,114,Two-way residual,480,rotate | negate | drop-last,true,true,true,true,17,65,13,15,drop-first | negate
+73,115,Two-way residual,480,negate | even | drop-first | negate,true,true,true,true,27,108,25,21,even | drop-first
+73,116,Two-way residual,480,double | absolute | unique,true,true,true,true,32,128,30,27,absolute | unique | double
+73,117,Two-way residual,480,reverse | sort | double | drop-last,true,true,true,true,40,160,38,34,sort | drop-last | double
+73,118,Two-way residual,480,drop-last | rotate | reverse,true,true,true,true,53,209,49,46,drop-last | rotate | reverse
+73,119,Two-way residual,480,drop-last | unique | double | reverse,true,true,true,true,246,984,110,200,drop-last | unique | reverse | double
+73,120,Two-way residual,480,unique | absolute | sort,true,true,true,true,187,745,108,152,unique | absolute | sort
+73,121,Two-way residual,480,absolute | negate | absolute | even,true,true,true,true,24,96,23,21,even | absolute
+73,122,Two-way residual,480,negate | unique | drop-last,true,false,false,false,56,221,49,48,drop-last | unique | negate
+73,123,Two-way residual,480,negate | unique | reverse | even,true,false,false,false,30,120,26,23,even | reverse | negate
+73,124,Two-way residual,480,unique | increment | double,true,true,false,false,17,68,12,13,increment | double
+73,125,Two-way residual,480,absolute | absolute | negate | sort,true,true,true,true,187,745,111,147,absolute | negate | sort
+73,126,Two-way residual,480,odd | sort | drop-last,true,false,false,false,28,109,25,23,odd | drop-last | reverse
+73,127,Two-way residual,480,drop-first | even | unique | increment,true,true,false,false,49,193,42,52,drop-first | even | increment
+73,128,Two-way residual,480,drop-first | increment | double,true,true,true,true,22,88,19,16,drop-first | increment | double
+73,129,Two-way residual,480,sort | unique | unique | drop-first,false,false,false,false,480,1917,278,412,
+73,130,Two-way residual,480,reverse | even | drop-first,true,true,true,true,40,160,35,34,even | drop-last | reverse
+73,131,Two-way residual,480,drop-last | even | even | unique,true,true,true,true,164,656,109,135,drop-last | even | unique
+73,132,Two-way residual,480,absolute | absolute | even,true,true,true,true,24,96,23,20,even | absolute
+73,133,Two-way residual,480,increment | unique | increment | sort,true,true,true,true,166,661,106,136,sort | unique | increment | increment
+73,134,Two-way residual,480,increment | rotate | negate,true,true,true,true,23,89,21,19,increment | negate | rotate
+73,135,Two-way residual,480,even | double | drop-last | increment,true,true,true,true,165,657,109,127,even | drop-last | double | increment
+73,136,Two-way residual,480,drop-first | even | drop-last,true,true,true,true,184,736,111,147,drop-first | even | drop-last
+73,137,Two-way residual,480,double | absolute | unique | reverse,true,true,true,true,186,744,111,144,absolute | unique | reverse | double
+73,138,Two-way residual,480,rotate | double | unique,true,true,true,true,32,128,30,27,rotate | unique | double
+73,139,Two-way residual,480,increment | negate | drop-first | odd,true,true,true,true,226,901,108,166,drop-first | even | increment | negate
+73,140,Two-way residual,480,rotate | unique | drop-last,true,true,true,true,196,781,111,158,rotate | unique | drop-last
+73,141,Two-way residual,480,increment | sort | absolute | increment,true,true,true,true,312,1245,154,259,sort | increment | absolute | increment
+73,142,Two-way residual,480,increment | increment | double,true,true,true,true,34,136,32,28,increment | increment | double
+73,143,Two-way residual,480,negate | reverse | unique | unique,true,false,false,false,42,165,40,35,unique | reverse | negate
+73,144,Two-way residual,480,odd | unique | reverse,true,true,true,true,20,77,18,16,odd | unique | reverse
+73,145,Two-way residual,480,odd | unique | negate | double,true,true,true,true,176,704,111,135,odd | negate | unique | double
+73,146,Two-way residual,480,odd | sort | unique,true,true,true,true,163,649,107,128,odd | unique | sort
+73,147,Two-way residual,480,unique | absolute | absolute | increment,true,true,true,true,24,93,21,20,unique | absolute | increment
+73,148,Two-way residual,480,increment | negate | unique,true,true,true,true,118,469,91,92,unique | increment | negate
+73,149,Two-way residual,480,negate | absolute | odd | sort,true,true,true,true,163,649,110,125,odd | absolute | sort
+73,150,Two-way residual,480,even | negate | even,true,true,true,true,17,68,13,13,even | negate
+73,151,Two-way residual,480,double | rotate | negate | absolute,true,true,true,true,21,84,20,18,absolute | double | rotate
+73,152,Two-way residual,480,reverse | double | drop-first,true,true,true,true,30,120,29,26,drop-last | reverse | double
+73,153,Two-way residual,480,reverse | increment | odd | absolute,true,true,true,true,192,765,105,143,even | increment | absolute | reverse
+73,154,Two-way residual,480,odd | drop-last | sort,true,true,true,true,163,649,103,126,odd | drop-last | sort
+73,155,Two-way residual,480,double | reverse | rotate | even,true,true,true,true,18,72,13,16,double | reverse | rotate
+73,156,Two-way residual,480,sort | odd | drop-first,true,true,true,true,411,1641,179,291,odd | sort | drop-first
+73,157,Two-way residual,480,odd | reverse | negate | increment,true,true,true,true,162,648,111,125,odd | negate | reverse | increment
+73,158,Two-way residual,480,unique | double | reverse,true,true,true,true,90,360,79,76,unique | reverse | double
+73,159,Two-way residual,480,odd | increment | even | increment,true,true,true,true,22,85,20,19,odd | increment | increment
+73,160,Two-way residual,480,odd | negate | rotate,true,true,true,true,23,89,21,18,odd | negate | rotate
+73,161,Two-way residual,480,unique | negate | sort | increment,true,true,true,true,212,845,111,173,negate | sort | unique | increment
+73,162,Two-way residual,480,unique | odd | odd,true,false,false,false,9,36,9,8,odd
+73,163,Two-way residual,480,odd | increment | even | sort,true,true,true,true,19,76,18,14,odd | sort | increment
+73,164,Two-way residual,480,double | reverse | increment,true,true,true,true,21,81,19,18,reverse | double | increment
+73,165,Two-way residual,480,increment | rotate | drop-last | odd,true,true,true,true,49,193,44,53,drop-first | even | increment
+73,166,Two-way residual,480,odd | increment | rotate,true,true,true,true,22,88,21,18,odd | increment | rotate
+73,167,Two-way residual,480,odd | odd | drop-last | increment,true,true,true,true,28,112,26,28,odd | drop-last | increment
+73,168,Two-way residual,480,rotate | even | negate,true,true,true,true,157,628,107,222,rotate | even | negate
+73,169,Two-way residual,480,odd | odd | double | reverse,true,true,true,true,18,72,13,44,odd | reverse | double
+73,170,Two-way residual,480,absolute | drop-first | even,true,true,true,true,168,672,110,195,drop-first | even | absolute
+73,171,Two-way residual,480,increment | double | absolute | even,true,true,true,true,48,192,44,42,increment | absolute | double
+73,172,Two-way residual,480,negate | even | increment,true,true,true,true,23,89,21,19,even | negate | increment
+73,173,Two-way residual,480,reverse | negate | rotate | drop-first,false,false,false,false,480,1917,289,439,
+73,174,Two-way residual,480,drop-first | odd | rotate,true,true,true,true,50,197,45,63,drop-first | odd | rotate
+73,175,Two-way residual,480,double | reverse | double | drop-first,true,true,true,true,345,1380,158,275,drop-last | reverse | double | double
+73,176,Two-way residual,480,rotate | absolute | drop-last,true,true,true,true,24,93,22,22,drop-first | absolute
+73,177,Two-way residual,480,increment | drop-first | reverse | rotate,true,true,true,true,246,981,114,205,drop-first | increment | reverse | rotate
+73,178,Two-way residual,480,absolute | reverse | drop-first,true,true,true,true,40,157,36,35,absolute | drop-last | reverse
+73,179,Two-way residual,480,drop-last | reverse | rotate | absolute,true,true,true,true,162,645,105,125,drop-last | absolute | reverse | rotate
+73,180,Two-way residual,480,absolute | rotate | absolute,true,true,true,true,17,65,13,15,absolute | rotate
+73,181,Two-way residual,480,double | drop-last | negate | increment,true,true,true,true,172,685,111,146,negate | double | drop-last | increment
+73,182,Two-way residual,480,unique | double | drop-first,true,true,true,true,75,300,70,62,unique | drop-first | double
+73,183,Two-way residual,480,even | unique | drop-first | sort,true,true,false,false,164,656,108,124,even | drop-first | unique
+73,184,Two-way residual,480,reverse | sort | rotate,true,true,true,true,17,65,13,14,sort | rotate
+73,185,Two-way residual,480,absolute | increment | drop-first | negate,false,false,false,false,480,1917,281,433,
+73,186,Two-way residual,480,even | negate | sort,true,true,true,true,163,652,109,131,even | negate | sort
+73,187,Two-way residual,480,drop-first | double | increment | reverse,true,true,true,true,172,685,110,136,reverse | double | drop-last | increment
+73,188,Two-way residual,480,negate | drop-last | odd,true,true,true,true,74,293,65,60,drop-last | odd | negate
+73,189,Two-way residual,480,drop-last | unique | drop-first | increment,true,false,false,false,172,685,110,138,unique | drop-first | drop-last | increment
+73,190,Two-way residual,480,increment | negate | double,true,true,true,true,93,372,75,78,increment | double | negate
+73,191,Two-way residual,480,reverse | rotate | drop-first | drop-last,true,true,true,true,52,205,46,44,drop-last | drop-last | reverse
+73,192,Two-way residual,480,reverse | sort | increment,true,true,true,true,17,65,13,14,sort | increment
+73,193,Two-way residual,480,drop-last | absolute | drop-last | increment,true,true,true,true,184,733,106,142,absolute | drop-last | drop-last | increment
+73,194,Two-way residual,480,increment | reverse | increment,true,true,true,true,22,85,20,19,reverse | increment | increment
+73,195,Two-way residual,480,drop-first | sort | drop-last | even,false,false,false,false,480,1920,223,354,
+73,196,Two-way residual,480,odd | unique | sort,true,true,false,false,19,73,17,16,odd | sort
+73,197,Two-way residual,480,increment | negate | drop-first | reverse,true,true,true,true,282,1126,138,241,drop-first | increment | reverse | negate
+73,198,Two-way residual,480,reverse | drop-last | drop-first,true,true,true,true,27,106,24,24,drop-last | drop-first | reverse
+73,199,Two-way residual,480,drop-first | increment | unique | absolute,false,false,false,false,480,1917,258,382,
+73,200,Two-way residual,480,double | drop-first | drop-first,true,true,true,true,75,300,66,64,drop-first | drop-first | double
+73,201,Two-way residual,480,even | even | reverse | unique,true,true,true,true,164,656,108,142,even | reverse | unique
+73,202,Two-way residual,480,rotate | sort | even,true,true,true,true,19,76,18,17,even | sort
+73,203,Two-way residual,480,drop-last | absolute | double | drop-last,true,true,true,true,168,672,103,130,drop-last | drop-last | absolute | double
+73,204,Two-way residual,480,odd | unique | odd,true,false,false,false,9,36,9,8,odd
+73,205,Two-way residual,480,sort | double | reverse | rotate,true,true,true,true,162,648,110,124,double | sort | reverse | rotate
+73,206,Two-way residual,480,drop-last | odd | negate,true,true,true,true,98,389,80,83,drop-last | odd | negate
+73,207,Two-way residual,480,drop-last | absolute | double | increment,true,true,true,true,172,685,110,135,absolute | double | drop-last | increment
+73,208,Two-way residual,480,unique | drop-last | drop-first,true,true,true,true,172,685,111,174,unique | drop-first | drop-last
+73,209,Two-way residual,480,rotate | unique | absolute | reverse,true,true,true,true,312,1245,158,268,rotate | unique | absolute | reverse
+73,210,Two-way residual,480,even | even | even,true,true,true,true,8,32,8,7,even
+73,211,Two-way residual,480,drop-first | unique | drop-first | negate,false,false,false,false,480,1917,254,415,
+73,212,Two-way residual,480,unique | reverse | double,true,true,true,true,30,120,29,29,unique | reverse | double
+73,213,Two-way residual,480,reverse | reverse | odd | double,true,true,true,true,17,68,12,12,odd | double
+73,214,Two-way residual,480,odd | negate | increment,true,true,true,true,35,140,33,30,odd | negate | increment
+73,215,Two-way residual,480,rotate | reverse | odd | increment,true,true,true,true,258,1032,108,198,rotate | odd | reverse | increment
+73,216,Two-way residual,480,increment | negate | negate,true,true,true,true,5,20,5,6,increment
+73,217,Two-way residual,480,rotate | absolute | double | drop-last,true,true,true,true,24,96,21,21,drop-first | absolute | double
+73,218,Two-way residual,480,unique | drop-first | double,true,true,true,true,87,348,78,79,unique | drop-first | double
+73,219,Two-way residual,480,reverse | drop-last | negate | increment,true,true,true,true,172,685,108,135,negate | reverse | drop-last | increment
+73,220,Two-way residual,480,odd | reverse | drop-last,true,true,true,true,39,153,33,31,odd | drop-first | reverse
+73,221,Two-way residual,480,drop-first | drop-first | double | double,true,true,true,true,177,708,106,130,drop-first | drop-first | double | double
+73,222,Two-way residual,480,negate | absolute | double,true,true,true,true,17,68,13,15,absolute | double
+73,223,Two-way residual,480,odd | double | drop-first | sort,true,true,true,true,175,700,110,136,odd | drop-first | sort | double
+73,224,Two-way residual,480,reverse | unique | negate,true,true,true,true,152,605,107,124,reverse | unique | negate
+73,225,Two-way residual,480,reverse | drop-last | absolute | drop-first,true,true,true,true,192,765,109,160,drop-last | drop-first | absolute | reverse
+73,226,Two-way residual,480,sort | drop-first | reverse,true,true,true,true,147,585,103,119,sort | drop-first | reverse
+73,227,Two-way residual,480,reverse | double | sort | even,true,true,true,true,17,68,13,14,sort | double
+73,228,Two-way residual,480,double | even | absolute,true,true,true,true,17,68,13,14,absolute | double
+73,229,Two-way residual,480,negate | negate | drop-first | negate,true,true,true,true,17,65,12,14,drop-first | negate
+73,230,Two-way residual,480,double | rotate | increment,true,true,true,true,21,81,19,18,rotate | double | increment
+73,231,Two-way residual,480,rotate | double | drop-first | negate,false,false,false,false,480,1920,263,395,
+73,232,Two-way residual,480,double | increment | reverse,true,true,true,true,21,81,19,19,reverse | double | increment
+73,233,Two-way residual,480,odd | unique | sort | negate,true,false,false,false,19,73,16,19,odd | sort | negate
+73,234,Two-way residual,480,increment | sort | unique,true,false,false,false,17,65,12,14,sort | increment
+73,235,Two-way residual,480,reverse | increment | absolute | even,true,true,true,true,180,720,111,151,odd | increment | absolute | reverse
+73,236,Two-way residual,480,even | even | absolute,true,true,true,true,24,96,22,19,even | absolute
+73,237,Two-way residual,480,drop-first | negate | drop-first | even,false,false,false,false,480,1920,222,368,
+73,238,Two-way residual,480,absolute | rotate | increment,true,true,true,true,22,85,20,20,absolute | increment | rotate
+73,239,Two-way residual,480,absolute | even | unique | double,true,true,true,true,200,800,109,160,even | absolute | unique | double
+73,240,Two-way residual,480,negate | drop-last | unique,true,true,true,true,80,317,68,65,drop-last | unique | negate
+73,241,Two-way residual,480,even | reverse | rotate | reverse,true,true,true,true,197,788,111,162,even | reverse | rotate | reverse
+73,242,Two-way residual,480,rotate | increment | reverse,true,true,true,true,30,117,26,24,rotate | reverse | increment
+73,243,Two-way residual,480,drop-last | negate | reverse | drop-first,true,true,true,true,222,885,110,174,drop-last | drop-last | reverse | negate
+73,244,Two-way residual,480,absolute | sort | drop-last,true,true,true,true,172,685,108,139,absolute | sort | drop-last
+73,245,Two-way residual,480,unique | drop-first | even | unique,true,false,false,false,49,196,43,38,drop-first | even
+73,246,Two-way residual,480,absolute | negate | negate,true,true,true,true,7,28,7,6,absolute
+73,247,Two-way residual,480,negate | unique | negate | drop-first,true,true,false,false,32,125,29,28,drop-first | unique
+73,248,Two-way residual,480,even | increment | increment,true,true,true,true,22,88,20,18,even | increment | increment
+73,249,Two-way residual,480,reverse | odd | drop-last | absolute,true,true,true,true,168,669,104,128,odd | drop-first | absolute | reverse
+73,250,Two-way residual,480,unique | even | reverse,true,false,false,false,17,68,12,13,even | reverse
+73,251,Two-way residual,480,reverse | double | negate | negate,true,true,true,true,17,68,12,14,reverse | double
+73,252,Two-way residual,480,double | rotate | even,true,true,true,true,17,68,13,13,rotate | double
+73,253,Two-way residual,480,absolute | sort | sort | even,true,true,true,true,163,652,111,131,even | absolute | sort
+73,254,Two-way residual,480,drop-last | absolute | absolute,true,true,true,true,28,109,25,24,absolute | drop-last
+73,255,Two-way residual,480,reverse | negate | odd | unique,true,true,true,true,464,1853,214,372,odd | reverse | unique | negate

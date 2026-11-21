@@ -1,0 +1,257 @@
+seed,case,method,budget,target,fitted,short_all,long_all,joint,probes,primitive_example_calls,peak_frontier_states,microseconds,proposal
+73,0,Residual search,480,drop-last | unique | drop-last,true,true,true,true,179,716,107,200,drop-last | unique | drop-last
+73,1,Residual search,480,reverse | unique | drop-last | unique,true,true,true,true,179,716,105,143,reverse | unique | drop-last
+73,2,Residual search,480,double | increment | sort,true,true,true,true,161,644,100,138,sort | double | increment
+73,3,Residual search,480,reverse | double | sort | reverse,true,true,true,true,160,640,107,137,sort | reverse | double
+73,4,Residual search,480,drop-first | reverse | drop-last,true,true,true,true,167,668,103,121,reverse | drop-last | drop-last
+73,5,Residual search,480,drop-first | double | even | reverse,true,true,true,true,167,668,106,131,reverse | double | drop-last
+73,6,Residual search,480,even | negate | drop-last,true,true,true,true,167,668,102,120,even | negate | drop-last
+73,7,Residual search,480,odd | absolute | drop-last | unique,false,false,false,false,480,1920,210,344,
+73,8,Residual search,480,rotate | drop-first | negate,false,false,false,false,480,1920,272,408,
+73,9,Residual search,480,drop-first | negate | drop-last | unique,true,true,false,false,167,668,101,128,drop-first | negate | drop-last
+73,10,Residual search,480,negate | unique | unique,true,true,true,true,15,60,14,15,negate | unique
+73,11,Residual search,480,rotate | drop-last | rotate | double,true,true,true,true,160,640,105,131,drop-first | rotate | double
+73,12,Residual search,480,sort | absolute | negate,false,false,false,false,480,1920,265,389,
+73,13,Residual search,480,even | increment | sort | absolute,false,false,false,false,480,1920,260,410,
+73,14,Residual search,480,double | drop-first | unique,true,true,true,true,159,636,104,121,drop-first | double | unique
+73,15,Residual search,480,reverse | negate | odd | increment,false,false,false,false,480,1920,229,354,
+73,16,Residual search,480,increment | rotate | odd,true,false,false,false,149,596,86,109,even | rotate | increment
+73,17,Residual search,480,drop-first | rotate | sort | reverse,false,false,false,false,480,1920,256,371,
+73,18,Residual search,480,negate | negate | even,true,true,true,true,8,32,8,8,even
+73,19,Residual search,480,reverse | even | reverse | sort,true,true,true,true,14,56,13,12,even | sort
+73,20,Residual search,480,reverse | even | even,true,true,true,true,13,52,13,11,even | reverse
+73,21,Residual search,480,odd | odd | double | negate,true,true,true,true,160,640,105,116,odd | negate | double
+73,22,Residual search,480,even | unique | increment,true,true,true,true,159,636,106,130,even | increment | unique
+73,23,Residual search,480,increment | reverse | odd | drop-last,false,false,false,false,480,1920,263,390,
+73,24,Residual search,480,drop-last | negate | unique,true,false,false,false,167,668,105,130,negate | unique | drop-last
+73,25,Residual search,480,sort | rotate | drop-first | double,false,false,false,false,480,1920,268,396,
+73,26,Residual search,480,absolute | absolute | sort,true,true,true,true,14,56,13,14,absolute | sort
+73,27,Residual search,480,increment | unique | even | reverse,false,false,false,false,480,1920,216,327,
+73,28,Residual search,480,absolute | negate | even,true,true,true,true,354,1416,154,271,even | absolute | negate
+73,29,Residual search,480,even | reverse | rotate | increment,false,false,false,false,480,1920,245,344,
+73,30,Residual search,480,odd | absolute | absolute,true,true,true,true,19,76,17,17,odd | absolute
+73,31,Residual search,480,drop-first | negate | sort | reverse,false,false,false,false,480,1920,254,367,
+73,32,Residual search,480,double | negate | rotate,true,true,true,true,160,640,106,133,negate | rotate | double
+73,33,Residual search,480,even | negate | increment | double,false,false,false,false,480,1920,223,351,
+73,34,Residual search,480,sort | odd | odd,true,true,true,true,14,56,13,13,odd | sort
+73,35,Residual search,480,reverse | absolute | unique | increment,false,false,false,false,480,1920,252,357,
+73,36,Residual search,480,unique | odd | drop-first,true,true,true,true,262,1048,105,198,odd | unique | drop-first
+73,37,Residual search,480,reverse | drop-first | drop-first | drop-last,false,false,false,false,480,1920,222,335,
+73,38,Residual search,480,rotate | negate | rotate,true,true,true,true,228,912,102,178,negate | rotate | rotate
+73,39,Residual search,480,unique | negate | double | absolute,true,true,true,true,187,748,105,152,double | unique | absolute
+73,40,Residual search,480,sort | absolute | odd,true,true,true,true,151,604,91,106,odd | sort | absolute
+73,41,Residual search,480,unique | drop-last | double | drop-last,false,false,false,false,480,1920,226,350,
+73,42,Residual search,480,unique | unique | absolute,true,false,false,false,7,28,6,8,absolute
+73,43,Residual search,480,reverse | rotate | even | drop-first,false,false,false,false,480,1920,253,351,
+73,44,Residual search,480,unique | increment | drop-last,true,true,true,true,179,716,104,147,increment | unique | drop-last
+73,45,Residual search,480,even | reverse | absolute | drop-last,false,false,false,false,480,1920,214,324,
+73,46,Residual search,480,double | drop-first | double,true,true,true,true,148,592,91,108,drop-first | double | double
+73,47,Residual search,480,sort | even | sort | increment,true,true,true,true,149,596,90,106,even | sort | increment
+73,48,Residual search,480,negate | increment | even,true,true,true,true,161,644,107,116,odd | negate | increment
+73,49,Residual search,480,drop-first | absolute | sort | increment,false,false,false,false,480,1920,269,373,
+73,50,Residual search,480,double | double | sort,true,true,true,true,160,640,103,126,sort | double | double
+73,51,Residual search,480,drop-first | drop-first | double | even,true,true,true,true,160,640,106,121,drop-first | drop-first | double
+73,52,Residual search,480,drop-first | reverse | reverse,true,true,true,true,10,40,10,9,drop-first
+73,53,Residual search,480,increment | absolute | rotate | negate,false,false,false,false,480,1920,263,379,
+73,54,Residual search,480,unique | unique | sort,true,true,true,true,15,60,13,14,sort | unique
+73,55,Residual search,480,rotate | double | absolute | reverse,false,false,false,false,480,1920,269,396,
+73,56,Residual search,480,double | negate | negate,true,true,true,true,4,16,4,5,double
+73,57,Residual search,480,rotate | negate | double | increment,false,false,false,false,480,1920,269,384,
+73,58,Residual search,480,negate | drop-first | even,true,false,false,false,18,72,17,16,even | negate
+73,59,Residual search,480,absolute | rotate | negate | negate,true,true,true,true,24,96,22,22,absolute | rotate
+73,60,Residual search,480,rotate | increment | absolute,true,true,true,true,187,748,89,140,rotate | increment | absolute
+73,61,Residual search,480,drop-first | absolute | even | drop-last,false,false,false,false,480,1920,236,370,
+73,62,Residual search,480,even | unique | drop-last,true,true,true,true,191,764,104,146,even | unique | drop-last
+73,63,Residual search,480,increment | negate | reverse | increment,true,true,true,true,49,196,44,41,negate | reverse
+73,64,Residual search,480,increment | even | reverse,true,true,true,true,161,644,106,134,odd | reverse | increment
+73,65,Residual search,480,reverse | drop-first | increment | drop-first,false,false,false,false,480,1920,262,405,
+73,66,Residual search,480,drop-last | odd | increment,true,true,true,true,173,692,104,246,drop-last | odd | increment
+73,67,Residual search,480,double | reverse | increment | reverse,true,true,true,true,17,68,16,18,double | increment
+73,68,Residual search,480,increment | negate | sort,true,true,true,true,374,1496,204,341,increment | negate | sort
+73,69,Residual search,480,rotate | even | negate | reverse,false,false,false,false,480,1920,246,364,
+73,70,Residual search,480,negate | reverse | odd,true,true,true,true,157,628,104,130,odd | negate | reverse
+73,71,Residual search,480,absolute | unique | reverse | rotate,false,false,false,false,480,1920,270,408,
+73,72,Residual search,480,drop-first | double | negate,true,true,true,true,160,640,102,128,drop-first | negate | double
+73,73,Residual search,480,absolute | drop-first | even | even,true,true,true,true,175,700,105,135,drop-first | even | absolute
+73,74,Residual search,480,reverse | absolute | negate,true,true,true,true,169,676,106,124,absolute | negate | reverse
+73,75,Residual search,480,drop-last | double | increment | reverse,false,false,false,false,480,1920,266,372,
+73,76,Residual search,480,negate | odd | sort,true,true,true,true,158,632,88,110,odd | negate | sort
+73,77,Residual search,480,double | absolute | double | rotate,false,false,false,false,480,1920,246,348,
+73,78,Residual search,480,double | absolute | double,true,true,true,true,163,652,105,139,double | double | absolute
+73,79,Residual search,480,absolute | rotate | drop-first | double,false,false,false,false,480,1920,274,380,
+73,80,Residual search,480,drop-first | increment | unique,true,true,true,true,159,636,99,124,drop-first | increment | unique
+73,81,Residual search,480,unique | increment | odd | drop-first,false,false,false,false,480,1920,216,337,
+73,82,Residual search,480,absolute | even | drop-last,true,true,true,true,167,668,105,120,even | absolute | drop-last
+73,83,Residual search,480,rotate | negate | odd | absolute,true,true,true,true,175,700,105,134,rotate | odd | absolute
+73,84,Residual search,480,unique | drop-first | absolute,true,false,false,false,211,844,103,163,drop-first | unique | absolute
+73,85,Residual search,480,drop-last | drop-first | reverse | double,false,false,false,false,480,1920,256,325,
+73,86,Residual search,480,increment | double | unique,true,true,true,true,159,636,100,114,increment | double | unique
+73,87,Residual search,480,sort | rotate | sort | odd,true,true,true,true,14,56,13,12,odd | sort
+73,88,Residual search,480,odd | increment | absolute,true,true,true,true,175,700,104,139,odd | increment | absolute
+73,89,Residual search,480,rotate | absolute | drop-last | increment,true,true,true,true,161,644,104,130,drop-first | absolute | increment
+73,90,Residual search,480,even | increment | odd,true,true,true,true,17,68,16,15,even | increment
+73,91,Residual search,480,reverse | negate | reverse | unique,true,true,true,true,15,60,14,13,negate | unique
+73,92,Residual search,480,unique | rotate | double,true,true,true,true,196,784,107,154,unique | rotate | double
+73,93,Residual search,480,drop-last | even | rotate | unique,false,false,false,false,480,1920,249,365,
+73,94,Residual search,480,absolute | drop-first | negate,true,true,true,true,394,1576,223,314,absolute | negate | drop-first
+73,95,Residual search,480,drop-last | odd | double | reverse,false,false,false,false,480,1920,235,325,
+73,96,Residual search,480,double | drop-first | negate,true,true,true,true,160,640,105,130,drop-first | negate | double
+73,97,Residual search,480,odd | unique | reverse | absolute,true,false,false,false,145,580,91,134,odd | absolute | reverse
+73,98,Residual search,480,unique | even | double,true,true,true,true,159,636,101,113,even | double | unique
+73,99,Residual search,480,even | drop-last | increment | odd,true,true,true,true,167,668,104,122,even | increment | drop-last
+73,100,Residual search,480,drop-last | increment | even,true,true,true,true,173,692,107,127,drop-last | odd | increment
+73,101,Residual search,480,drop-last | reverse | absolute | even,false,false,false,false,480,1920,222,364,
+73,102,Residual search,480,drop-last | absolute | increment,true,true,true,true,167,668,102,119,absolute | increment | drop-last
+73,103,Residual search,480,sort | double | reverse | drop-first,false,false,false,false,480,1920,275,415,
+73,104,Residual search,480,rotate | even | absolute,true,true,true,true,175,700,103,127,rotate | even | absolute
+73,105,Residual search,480,increment | increment | reverse | even,false,false,false,false,480,1920,260,394,
+73,106,Residual search,480,even | drop-first | increment,true,true,true,true,161,644,104,117,even | drop-first | increment
+73,107,Residual search,480,odd | increment | absolute | absolute,true,true,true,true,175,700,105,126,odd | increment | absolute
+73,108,Residual search,480,absolute | odd | absolute,true,true,true,true,19,76,16,16,odd | absolute
+73,109,Residual search,480,reverse | sort | rotate | absolute,true,true,true,true,192,768,106,166,sort | absolute | rotate
+73,110,Residual search,480,reverse | unique | rotate,true,true,false,false,159,636,102,115,reverse | rotate | unique
+73,111,Residual search,480,increment | drop-last | absolute | sort,false,false,false,false,480,1920,280,385,
+73,112,Residual search,480,increment | drop-first | odd,true,true,true,true,161,644,105,113,drop-first | even | increment
+73,113,Residual search,480,drop-first | rotate | reverse | negate,false,false,false,false,480,1920,287,423,
+73,114,Residual search,480,rotate | negate | drop-last,true,true,true,true,46,184,42,43,negate | drop-first
+73,115,Residual search,480,negate | even | drop-first | negate,true,true,true,true,22,88,20,17,even | drop-first
+73,116,Residual search,480,double | absolute | unique,true,true,true,true,159,636,106,126,double | absolute | unique
+73,117,Residual search,480,reverse | sort | double | drop-last,true,true,true,true,167,668,107,123,sort | double | drop-last
+73,118,Residual search,480,drop-last | rotate | reverse,true,true,true,true,217,868,103,168,drop-last | rotate | reverse
+73,119,Residual search,480,drop-last | unique | double | reverse,false,false,false,false,480,1920,246,324,
+73,120,Residual search,480,unique | absolute | sort,true,true,true,true,182,728,104,135,unique | absolute | sort
+73,121,Residual search,480,absolute | negate | absolute | even,true,true,true,true,19,76,18,17,even | absolute
+73,122,Residual search,480,negate | unique | drop-last,true,true,true,true,167,668,105,139,negate | unique | drop-last
+73,123,Residual search,480,negate | unique | reverse | even,true,false,false,false,169,676,87,133,even | negate | reverse
+73,124,Residual search,480,unique | increment | double,true,true,false,false,28,112,23,21,increment | double
+73,125,Residual search,480,absolute | absolute | negate | sort,true,true,true,true,182,728,107,145,absolute | negate | sort
+73,126,Residual search,480,odd | sort | drop-last,true,false,false,false,157,628,103,141,odd | drop-last | reverse
+73,127,Residual search,480,drop-first | even | unique | increment,true,true,false,false,161,644,106,120,drop-first | even | increment
+73,128,Residual search,480,drop-first | increment | double,true,true,true,true,172,688,90,121,drop-first | increment | double
+73,129,Residual search,480,sort | unique | unique | drop-first,false,false,false,false,480,1920,278,380,
+73,130,Residual search,480,reverse | even | drop-first,true,true,true,true,169,676,106,125,even | drop-last | reverse
+73,131,Residual search,480,drop-last | even | even | unique,true,true,true,true,159,636,104,111,drop-last | even | unique
+73,132,Residual search,480,absolute | absolute | even,true,true,true,true,19,76,18,16,even | absolute
+73,133,Residual search,480,increment | unique | increment | sort,false,false,false,false,480,1920,279,391,
+73,134,Residual search,480,increment | rotate | negate,false,false,false,false,480,1920,280,363,
+73,135,Residual search,480,even | double | drop-last | increment,false,false,false,false,480,1920,231,325,
+73,136,Residual search,480,drop-first | even | drop-last,true,true,true,true,179,716,106,129,drop-first | even | drop-last
+73,137,Residual search,480,double | absolute | unique | reverse,false,false,false,false,480,1920,269,346,
+73,138,Residual search,480,rotate | double | unique,true,true,true,true,171,684,98,155,rotate | double | unique
+73,139,Residual search,480,increment | negate | drop-first | odd,false,false,false,false,480,1920,238,326,
+73,140,Residual search,480,rotate | unique | drop-last,true,true,true,true,191,764,107,146,rotate | unique | drop-last
+73,141,Residual search,480,increment | sort | absolute | increment,false,false,false,false,480,1920,268,378,
+73,142,Residual search,480,increment | increment | double,true,true,true,true,208,832,104,167,increment | increment | double
+73,143,Residual search,480,negate | reverse | unique | unique,true,true,true,true,159,636,102,115,negate | reverse | unique
+73,144,Residual search,480,odd | unique | reverse,true,true,true,true,157,628,107,127,odd | unique | reverse
+73,145,Residual search,480,odd | unique | negate | double,false,false,false,false,480,1920,228,339,
+73,146,Residual search,480,odd | sort | unique,true,true,true,true,158,632,103,113,odd | unique | sort
+73,147,Residual search,480,unique | absolute | absolute | increment,true,true,true,true,173,692,107,148,unique | absolute | increment
+73,148,Residual search,480,increment | negate | unique,true,true,true,true,159,636,102,115,increment | negate | unique
+73,149,Residual search,480,negate | absolute | odd | sort,true,true,true,true,158,632,106,118,odd | absolute | sort
+73,150,Residual search,480,even | negate | even,true,true,true,true,18,72,17,15,even | negate
+73,151,Residual search,480,double | rotate | negate | absolute,true,true,true,true,168,672,106,142,absolute | double | rotate
+73,152,Residual search,480,reverse | double | drop-first,true,true,true,true,160,640,104,208,drop-last | reverse | double
+73,153,Residual search,480,reverse | increment | odd | absolute,false,false,false,false,480,1920,225,369,
+73,154,Residual search,480,odd | drop-last | sort,true,true,true,true,158,632,99,160,odd | drop-last | sort
+73,155,Residual search,480,double | reverse | rotate | even,true,true,true,true,160,640,106,195,reverse | rotate | double
+73,156,Residual search,480,sort | odd | drop-first,true,true,true,true,406,1624,175,311,odd | sort | drop-first
+73,157,Residual search,480,odd | reverse | negate | increment,false,false,false,false,480,1920,223,312,
+73,158,Residual search,480,unique | double | reverse,true,true,true,true,184,736,101,132,unique | reverse | double
+73,159,Residual search,480,odd | increment | even | increment,true,true,true,true,161,644,105,118,odd | increment | increment
+73,160,Residual search,480,odd | negate | rotate,true,true,true,true,168,672,99,134,odd | negate | rotate
+73,161,Residual search,480,unique | negate | sort | increment,false,false,false,false,480,1920,286,430,
+73,162,Residual search,480,unique | odd | odd,true,false,false,false,9,36,9,10,odd
+73,163,Residual search,480,odd | increment | even | sort,true,true,true,true,161,644,107,118,odd | sort | increment
+73,164,Residual search,480,double | reverse | increment,true,true,true,true,161,644,102,122,reverse | double | increment
+73,165,Residual search,480,increment | rotate | drop-last | odd,true,true,true,true,161,644,104,119,drop-first | even | increment
+73,166,Residual search,480,odd | increment | rotate,true,true,true,true,161,644,104,131,odd | rotate | increment
+73,167,Residual search,480,odd | odd | drop-last | increment,true,true,true,true,161,644,106,117,odd | drop-last | increment
+73,168,Residual search,480,rotate | even | negate,true,true,true,true,270,1080,106,185,rotate | even | negate
+73,169,Residual search,480,odd | odd | double | reverse,true,true,true,true,160,640,106,119,odd | reverse | double
+73,170,Residual search,480,absolute | drop-first | even,true,true,true,true,163,652,105,120,drop-first | even | absolute
+73,171,Residual search,480,increment | double | absolute | even,true,true,true,true,163,652,107,121,increment | double | absolute
+73,172,Residual search,480,negate | even | increment,true,true,true,true,161,644,104,116,even | negate | increment
+73,173,Residual search,480,reverse | negate | rotate | drop-first,false,false,false,false,480,1920,290,409,
+73,174,Residual search,480,drop-first | odd | rotate,true,true,true,true,252,1008,107,191,drop-first | odd | rotate
+73,175,Residual search,480,double | reverse | double | drop-first,false,false,false,false,480,1920,236,334,
+73,176,Residual search,480,rotate | absolute | drop-last,true,true,true,true,19,76,18,18,drop-first | absolute
+73,177,Residual search,480,increment | drop-first | reverse | rotate,false,false,false,false,480,1920,281,412,
+73,178,Residual search,480,absolute | reverse | drop-first,true,true,true,true,163,652,107,144,drop-last | reverse | absolute
+73,179,Residual search,480,drop-last | reverse | rotate | absolute,false,false,false,false,480,1920,272,401,
+73,180,Residual search,480,absolute | rotate | absolute,true,true,true,true,19,76,18,20,rotate | absolute
+73,181,Residual search,480,double | drop-last | negate | increment,false,false,false,false,480,1920,277,363,
+73,182,Residual search,480,unique | double | drop-first,true,true,true,true,184,736,106,167,unique | drop-first | double
+73,183,Residual search,480,even | unique | drop-first | sort,true,true,false,false,159,636,104,124,even | drop-first | unique
+73,184,Residual search,480,reverse | sort | rotate,true,true,true,true,36,144,32,30,sort | rotate
+73,185,Residual search,480,absolute | increment | drop-first | negate,false,false,false,false,480,1920,278,404,
+73,186,Residual search,480,even | negate | sort,true,true,true,true,158,632,104,119,even | negate | sort
+73,187,Residual search,480,drop-first | double | increment | reverse,false,false,false,false,480,1920,280,374,
+73,188,Residual search,480,negate | drop-last | odd,true,true,true,true,210,840,106,150,drop-last | odd | negate
+73,189,Residual search,480,drop-last | unique | drop-first | increment,false,false,false,false,480,1920,255,336,
+73,190,Residual search,480,increment | negate | double,true,true,true,true,172,688,104,140,increment | negate | double
+73,191,Residual search,480,reverse | rotate | drop-first | drop-last,true,true,true,true,169,676,101,121,drop-last | drop-last | reverse
+73,192,Residual search,480,reverse | sort | increment,true,true,true,true,17,68,15,16,sort | increment
+73,193,Residual search,480,drop-last | absolute | drop-last | increment,false,false,false,false,480,1920,249,359,
+73,194,Residual search,480,increment | reverse | increment,true,true,true,true,161,644,107,137,reverse | increment | increment
+73,195,Residual search,480,drop-first | sort | drop-last | even,false,false,false,false,480,1920,219,328,
+73,196,Residual search,480,odd | unique | sort,true,true,false,false,14,56,13,12,odd | sort
+73,197,Residual search,480,increment | negate | drop-first | reverse,false,false,false,false,480,1920,282,365,
+73,198,Residual search,480,reverse | drop-last | drop-first,true,true,true,true,167,668,102,136,drop-last | reverse | drop-last
+73,199,Residual search,480,drop-first | increment | unique | absolute,false,false,false,false,480,1920,254,354,
+73,200,Residual search,480,double | drop-first | drop-first,true,true,true,true,160,640,102,135,drop-first | drop-first | double
+73,201,Residual search,480,even | even | reverse | unique,true,true,true,true,159,636,103,132,even | reverse | unique
+73,202,Residual search,480,rotate | sort | even,true,true,true,true,14,56,13,13,even | sort
+73,203,Residual search,480,drop-last | absolute | double | drop-last,false,false,false,false,480,1920,208,334,
+73,204,Residual search,480,odd | unique | odd,true,false,false,false,9,36,9,20,odd
+73,205,Residual search,480,sort | double | reverse | rotate,false,false,false,false,480,1920,269,392,
+73,206,Residual search,480,drop-last | odd | negate,true,true,true,true,198,792,107,188,drop-last | odd | negate
+73,207,Residual search,480,drop-last | absolute | double | increment,false,false,false,false,480,1920,269,392,
+73,208,Residual search,480,unique | drop-last | drop-first,true,true,true,true,167,668,107,144,unique | drop-first | drop-last
+73,209,Residual search,480,rotate | unique | absolute | reverse,false,false,false,false,480,1920,286,412,
+73,210,Residual search,480,even | even | even,true,true,true,true,8,32,8,8,even
+73,211,Residual search,480,drop-first | unique | drop-first | negate,false,false,false,false,480,1920,251,364,
+73,212,Residual search,480,unique | reverse | double,true,true,true,true,172,688,107,133,unique | reverse | double
+73,213,Residual search,480,reverse | reverse | odd | double,true,true,true,true,16,64,13,13,odd | double
+73,214,Residual search,480,odd | negate | increment,true,true,true,true,161,644,107,133,odd | negate | increment
+73,215,Residual search,480,rotate | reverse | odd | increment,false,false,false,false,480,1920,243,323,
+73,216,Residual search,480,increment | negate | negate,true,true,true,true,5,20,5,6,increment
+73,217,Residual search,480,rotate | absolute | double | drop-last,true,true,true,true,151,604,90,109,drop-first | double | absolute
+73,218,Residual search,480,unique | drop-first | double,true,true,true,true,184,736,105,139,unique | drop-first | double
+73,219,Residual search,480,reverse | drop-last | negate | increment,false,false,false,false,480,1920,290,400,
+73,220,Residual search,480,odd | reverse | drop-last,true,true,true,true,167,668,103,120,odd | reverse | drop-last
+73,221,Residual search,480,drop-first | drop-first | double | double,false,false,false,false,480,1920,216,318,
+73,222,Residual search,480,negate | absolute | double,true,true,true,true,19,76,18,17,double | absolute
+73,223,Residual search,480,odd | double | drop-first | sort,false,false,false,false,480,1920,213,296,
+73,224,Residual search,480,reverse | unique | negate,true,true,true,true,159,636,105,136,negate | reverse | unique
+73,225,Residual search,480,reverse | drop-last | absolute | drop-first,false,false,false,false,480,1920,271,432,
+73,226,Residual search,480,sort | drop-first | reverse,true,true,true,true,167,668,104,131,sort | reverse | drop-last
+73,227,Residual search,480,reverse | double | sort | even,true,true,true,true,16,64,14,13,sort | double
+73,228,Residual search,480,double | even | absolute,true,true,true,true,16,64,15,14,absolute | double
+73,229,Residual search,480,negate | negate | drop-first | negate,true,true,true,true,54,216,44,64,drop-first | negate
+73,230,Residual search,480,double | rotate | increment,true,true,true,true,161,644,105,129,rotate | double | increment
+73,231,Residual search,480,rotate | double | drop-first | negate,false,false,false,false,480,1920,260,385,
+73,232,Residual search,480,double | increment | reverse,true,true,true,true,161,644,104,119,reverse | double | increment
+73,233,Residual search,480,odd | unique | sort | negate,true,false,false,false,210,840,90,315,odd | sort | negate
+73,234,Residual search,480,increment | sort | unique,true,false,false,false,17,68,13,50,sort | increment
+73,235,Residual search,480,reverse | increment | absolute | even,false,false,false,false,480,1920,227,787,
+73,236,Residual search,480,even | even | absolute,true,true,true,true,19,76,17,17,even | absolute
+73,237,Residual search,480,drop-first | negate | drop-first | even,false,false,false,false,480,1920,221,430,
+73,238,Residual search,480,absolute | rotate | increment,true,true,true,true,161,644,106,182,absolute | rotate | increment
+73,239,Residual search,480,absolute | even | unique | double,false,false,false,false,480,1920,217,511,
+73,240,Residual search,480,negate | drop-last | unique,true,true,true,true,171,684,106,158,negate | drop-last | unique
+73,241,Residual search,480,even | reverse | rotate | reverse,false,false,false,false,480,1920,239,618,
+73,242,Residual search,480,rotate | increment | reverse,true,true,true,true,149,596,88,167,rotate | reverse | increment
+73,243,Residual search,480,drop-last | negate | reverse | drop-first,false,false,false,false,480,1920,271,545,
+73,244,Residual search,480,absolute | sort | drop-last,true,true,true,true,167,668,104,139,absolute | sort | drop-last
+73,245,Residual search,480,unique | drop-first | even | unique,true,false,false,false,44,176,39,47,drop-first | even
+73,246,Residual search,480,absolute | negate | negate,true,true,true,true,7,28,7,7,absolute
+73,247,Residual search,480,negate | unique | negate | drop-first,true,true,false,false,27,108,25,36,drop-first | unique
+73,248,Residual search,480,even | increment | increment,true,true,true,true,161,644,103,123,even | increment | increment
+73,249,Residual search,480,reverse | odd | drop-last | absolute,false,false,false,false,480,1920,215,324,
+73,250,Residual search,480,unique | even | reverse,true,false,false,false,13,52,12,12,even | reverse
+73,251,Residual search,480,reverse | double | negate | negate,true,true,true,true,16,64,13,14,reverse | double
+73,252,Residual search,480,double | rotate | even,true,true,true,true,16,64,15,14,rotate | double
+73,253,Residual search,480,absolute | sort | sort | even,true,true,true,true,158,632,106,138,even | absolute | sort
+73,254,Residual search,480,drop-last | absolute | absolute,true,true,true,true,23,92,21,20,absolute | drop-last
+73,255,Residual search,480,reverse | negate | odd | unique,false,false,false,false,480,1920,215,348,

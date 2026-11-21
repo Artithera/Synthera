@@ -1,0 +1,22 @@
+[package]
+name = "synthera"
+version = "0.2.0"
+edition = "2021"
+default-run = "synthera-studio"
+description = "Trainable sparse recurrent byte models with portable disk-backed weights"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "synthera"
+path = "src/main.rs"
+
+[[bin]]
+name = "synthera-studio"
+path = "src/studio.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
