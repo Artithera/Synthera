@@ -13,3 +13,5 @@ Maintain the following invariants:
 - Strict separation between implemented features, research proposals and empirical claims.
 
 On architecture changes, update docs and tests. Prefer end-to-end tests that initialize, train, checkpoint, load, evaluate and resume. Regression CI should compile and run tests on Linux and Windows. Finish all intended edits and commits before opening a PR or deliberately rerunning checks. Keep PRs focused and avoid generated model/data binaries and obsolete app code.
+
+Keep downloaded dataset content, caches and manifests out of Git. Keep reproducible source URLs, licenses, split integrity and checksums documented in `data/README.md`. Never train on validation or test splits.
