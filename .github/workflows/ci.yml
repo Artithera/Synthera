@@ -25,5 +25,7 @@ jobs:
         run: cargo check --locked --all-targets
       - name: Test all targets
         run: cargo test --locked --all-targets
+      - name: Test corpus downloader
+        run: python -m unittest discover -s tools -p test_*.py
       - name: Build release executable
         run: cargo build --release --locked

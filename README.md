@@ -2,7 +2,17 @@
 
 **Synthera is an experimental, general purpose foundation model substrate written in Rust.** It trains a causal next-byte distribution from arbitrary data using the **Sparse Electrochemical State Fabric (SESF)**, with learned recurrent electrical activity, slower chemical and proteinlike adaptation traces, neuromodulated update gates, and genuinely skipped computation for inactive groups.
 
-It is a **research implementation**, not an LLM-quality model, and efficiency or intelligence advantages over state-of-the-art architectures remain unproven. There are no pretrained weights, task specific symbolic modules, Python dependencies, or Transformer layers.
+It is a **research implementation**, not an LLM-quality model, and efficiency or intelligence advantages over state-of-the-art architectures remain unproven. There are no pretrained weights, task specific symbolic modules, mandatory Python dependencies in the Rust core, or Transformer layers.
+
+## Download real training datasets
+
+The optional standard-library Python tool downloads raw training text into `data/train/`, and preserves held-out splits in `data/validation/` and `data/test/`. Large corpora are excluded from Git.
+
+```bash
+python tools/download_corpus.py --datasets all
+```
+
+This acquires WikiText-103 Raw (~549 MB of extracted text) and TinyStories V2 GPT-4 (~2.23 GB training text). For a much quicker first CPU test, use `python tools/download_corpus.py --datasets wikitext2 --max-train-mib 8`. Read [data/README.md](data/README.md) for sources, licenses, download verification and usage. Never train on the entire `data/` folder: use `data/train/` only.
 
 ## Quick start
 
