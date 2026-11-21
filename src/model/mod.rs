@@ -19,7 +19,7 @@ pub enum Architecture{Pulse,Dense,Counts}
 #[derive(Clone,Copy,Debug)]
 pub struct Config{pub architecture:Architecture,pub width:usize,pub groups:usize,pub slots:u32,pub rate:f32,pub seed:u64}
 impl Default for Config{
-    fn default()->Self{Self{architecture:Architecture::Pulse,width:48,groups:3,slots:16384,rate:0.002,seed:42}}
+    fn default()->Self{Self{architecture:Architecture::Pulse,width:48,groups:3,slots:0,rate:0.002,seed:42}}
 }
 impl Config{
     pub fn validate(&self)->Result<()>{
@@ -70,7 +70,7 @@ impl Model{
     pub fn session(&self)->Session{Session::empty(self.config.width)}
     pub fn saved_session(&self)->Session{self.stream.clone()}
     pub fn reset_document(&mut self){self.stream=self.session();}
-    pub fn describe(&self)->String{format!("{:?} recurrent model  •  format 1\n{} cells  /  {} neural parameters  /  {} associative slots\n{} training bytes  /  {} optimizer steps  /  seed {}\nByte vocabulary 256  /  unroll {}  /  learning rate {}",self.config.architecture,self.config.width,self.parameters(),self.config.slots,self.trained,self.updates,self.config.seed,UNROLL,self.config.rate)}
+    pub fn describe(&self)->String{format!("{:?} recurrent model  •  format 2\n{} cells  /  {} neural parameters  /  {} associative slots\n{} training bytes  /  {} optimizer steps  /  seed {}\nByte vocabulary 256  /  unroll {}  /  learning rate {}",self.config.architecture,self.config.width,self.parameters(),self.config.slots,self.trained,self.updates,self.config.seed,UNROLL,self.config.rate)}
     /// A training call starts at the saved stream position. Call reset_document for an independent text.
     pub fn train(&mut self,input:impl Read)->Result<Metrics>{
         if !self.mutable||self.failed{return Err("Training requires a healthy writable model. Use Model::resume for an artifact.".into());}

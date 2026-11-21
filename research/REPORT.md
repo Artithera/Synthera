@@ -1,4 +1,4 @@
-# Synthera 0.1 research results
+> **Historical legacy experiments.** These benchmarks measure symbolic program synthesis, database memory, and the original specialized Studio. They are NOT foundation model performance results. Current foundation model documentation: [Architecture](../docs/ARCHITECTURE.md).\n\n# Synthera 0.1 research results
 
 On the i7-7700, adding backward search improved exact program induction from **482/768 to 641/768** at the same candidate budget. Adding a learned ranking policy to two-way search yielded **640/768**. The evidence favored two-way search as the default. The learned policy remains available for experiments and can continue updating from the user's demonstrations.
 
