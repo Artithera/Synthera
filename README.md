@@ -41,6 +41,18 @@ cargo run --release --bin synthera -- generate --model trained.synthera --prompt
 cargo run --release --bin synthera -- benchmark --train data/train --eval data/validation --epochs 1 --out benchmark.csv
 ```
 
+### Live training diagnostics
+
+CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
+
+Reports include training corpus file count and byte totals; model parameters, active groups, learning rate and chunk size; per-file, per-epoch and overall completion; training bits per byte (BPB), byte perplexity and next-byte accuracy; overall throughput, elapsed time and estimated remaining time; optimizer update count, mean/maximum gradient norm and the proportion of updates clipped at norm 1.0. BPB, perplexity and accuracy in these reports are **training metrics**, not held-out evaluation metrics.
+
+The default CLI log interval is five seconds, measured when each 1 KiB progress event arrives. Override it with `--log-seconds N`; use `--log-seconds 0` to report every 1 KiB. Epoch summaries always print, even on very small corpora. Studio reports progress about every five seconds and always logs each epoch.
+
+```bash
+cargo run --release --bin synthera -- train --model seed.synthera --data data/train --out trained.synthera --epochs 3 --lr 0.04 --log-seconds 5
+```
+
 Checkpoints save the complete weights, router, configuration and training-byte count in a single `.synthera` file. Lazy inference loads bounded groups into memory on demand; training still loads the full weights. Checkpoints are never overwritten. Byte-level CPU training on gigabytes of text can be very slow. The benchmarking mode compares sparse and all-group execution at equal parameter count and measures held-out bits per byte, accuracy and throughput; it is not an external Transformer baseline.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for mechanisms and limitations, and [AGENTS.md](AGENTS.md) for zero-dependency repository rules.
