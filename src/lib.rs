@@ -2,6 +2,8 @@
 //! No attention backbone, task scripts, or external runtime dependencies.
 
 pub mod corpus;
+pub mod hash;
+pub mod net;
 pub mod format;
 pub mod model;
 pub mod train;
