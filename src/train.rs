@@ -262,7 +262,7 @@ pub fn evaluate<P: Predictor>(model: &mut P, path: &Path) -> Result<Metrics> {
     Ok(metrics)
 }
 
-pub fn sample(probabilities: &[f32; VOCAB], temperature: f32, rng: &mut crate::model::Rng) -> u8 {
+pub(crate) fn sample(probabilities: &[f32; VOCAB], temperature: f32, rng: &mut crate::model::Rng) -> u8 {
     if temperature <= 0.0 {
         return probabilities.iter().enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u8;
