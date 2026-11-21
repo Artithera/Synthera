@@ -1,90 +1,77 @@
 # Synthera
 
-**Synthera is an experimental, general purpose foundation model substrate written in Rust.** It trains a causal next-byte distribution from arbitrary data using the **Sparse Electrochemical State Fabric (SESF)**, with learned recurrent electrical activity, slower chemical and proteinlike adaptation traces, neuromodulated update gates, and genuinely skipped computation for inactive groups.
+**Synthera is an experimental, trainable, general purpose recurrent foundation model substrate, written entirely in Rust.** The Sparse Electrochemical State Fabric (SESF) learns continuous electrical, chemical and proteinlike state dynamics using causal next-byte prediction, hard sparse group activation, and truncated backpropagation. Inactive groups skip their expensive computations. Models save as a single portable `.synthera` file.
 
-It is a **research implementation**, not an LLM-quality model, and efficiency or intelligence advantages over state-of-the-art architectures remain unproven. There are no pretrained weights, task specific symbolic modules, mandatory Python dependencies in the Rust core, or Transformer layers.
+Synthera is currently an **experimental CPU research system**, not a frontier LLM. Neither general assistant quality nor superiority over Transformers has been established.
 
-## Download real training datasets
+## Synthera Studio: native desktop GUI
 
-The optional standard-library Python tool downloads raw training text into `data/train/`, and preserves held-out splits in `data/validation/` and `data/test/`. Large corpora are excluded from Git.
-
-```bash
-python tools/download_corpus.py --datasets all
-```
-
-This acquires WikiText-103 Raw (~549 MB of extracted text) and TinyStories V2 GPT-4 (~2.23 GB training text). For a much quicker first CPU test, use `python tools/download_corpus.py --datasets wikitext2 --max-train-mib 8`. Read [data/README.md](data/README.md) for sources, licenses, download verification and usage. Never train on the entire `data/` folder: use `data/train/` only.
-
-## Quick start
-
-Install stable Rust, then:
+Build using stable Rust and launch the desktop interface:
 
 ```bash
-cargo test --all-targets
 cargo build --release
-cargo run --release -- init --out seed.synthera
-cargo run --release -- train --model seed.synthera --data examples/train.txt --out trained.synthera --epochs 10
-cargo run --release -- eval --model trained.synthera --data examples/validation.txt
-cargo run --release -- generate --model trained.synthera --prompt "The" --bytes 128 --temperature 0.8
-cargo run --release -- inspect --model trained.synthera
+./target/release/synthera-gui
 ```
 
-Replace the example files with a large, nonoverlapping training and held-out corpus. The example exists only to demonstrate that the pipeline runs. An initial small model cannot produce fluent text; realistic quality requires substantially more training data, compute, experiments and improved optimization.
+Windows Git Bash also supports `./target/release/synthera-gui.exe`. Alternatively, `cargo run --release` opens the GUI directly. The CLI remains available with `--bin synthera`. The GUI is a native dark-themed **Rust-only** desktop application built with egui/eframe. It runs work on background Rust threads, not Python or spawned command-line programs.
 
-Train on a directory to recursively stream all files in lexicographic order. File boundaries reset recurrent state. Input is raw bytes, so no external tokenizer is required. The output `.synthera` file stores **all trainable parameters, router, config, training byte count and format integrity checksum**. It supports independent loading for inference, evaluation and continued training. It does not save an in-progress document's hidden state, so training resumes at document boundaries rather than at a byte-exact interrupted position. Output files never overwrite existing checkpoints.
+<details>
+<summary>GUI workflows</summary>
 
-## Training controls
+- **Datasets:** choose WikiText-103 Raw, TinyStories V2 GPT-4, both, or compact WikiText-2; optionally cap training bytes per source.
+- **Models:** initialize and inspect self-contained SESF checkpoints; set groups, active groups, width, chunk length and seed.
+- **Training:** train or continue a checkpoint using input/output paths; shows byte-level progress and supports cooperative cancellation.
+- **Evaluation:** calculate held-out bits per byte, next-byte accuracy and throughput using bounded lazy loading.
+- **Benchmarks:** compare sparse vs all-groups execution, report metrics and save CSV.
+- **Generation:** enter a prompt, sample from a loaded model and inspect generated text.
+</details>
+
+The GUI has editable file/folder paths. Files and datasets are stored **locally** and never uploaded to a service.
+
+## Corpus downloads without Python
+
+Open the **Datasets** tab and press *Download selected corpus*, or use the Rust CLI:
 
 ```bash
-cargo run --release -- init --out initial.synthera --groups 8 --active 2 --width 32 --chunk 32 --seed 73
-cargo run --release -- train --model initial.synthera --data ./corpus/train --out epoch1.synthera --epochs 3 --lr 0.04
-cargo run --release -- train --model epoch1.synthera --data ./corpus/train --out epoch2.synthera --epochs 3 --lr 0.02
+cargo run --release --bin synthera -- corpus --dataset all --data data
 ```
 
-* `--groups`: number of stored recurrent groups. Default **8**.
-* `--active`: groups actually executed per chunk. Default **2**.
-* `--width`: state channels per group. Default **32**.
-* `--chunk`: routing interval and truncated backpropagation horizon, in bytes. Default **32**.
-* `--seed`: deterministic initial weights. Default **73**.
-* `--lr`: clipped minibatch SGD learning rate, default **0.04**.
-
-Training uses **FP32**, teacher-forced causal next-byte cross entropy and exact truncated backpropagation through the three recurrent traces and the shared relay. Hard top-k assignment is nondifferentiable, but the selected groups' router gain is learned. Neuromodulation is based on causally observed prediction surprise, not future tokens. No autograd framework is required.
-
-## Benchmark
+Default corpus sizes are large (~541 MB WikiText-103 training and ~2.23 GB TinyStories training). For an initial quick experiment on CPU, download only 16 MiB **per training source**:
 
 ```bash
-cargo run --release -- benchmark --train ./corpus/train --eval ./corpus/heldout --groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --out benchmark.csv
+cargo run --release --bin synthera -- corpus --dataset all --data data --max-train-mib 16
 ```
 
-This automatically trains two models from the same seed and trainable parameter count:
+This preserves the full provider validation/test data. Downloads are streamed, resumable, SHA256 checked for published WikiText archives, and saved under `data/train`, `data/validation`, and `data/test` with a JSON manifest. Downloads are ignored by Git. See [data/README.md](data/README.md) for licenses and source provenance.
 
-1. `sesf_sparse`: 2 of 8 group blocks active per chunk, with cold groups skipped.
-2. `sesf_all_groups`: all 8 groups active, dense-execution control for the same computation graph family.
+## CLI for automated experiments
 
-It measures training/evaluation wall time, bytes per second, held-out bits per byte (BPB), next-byte accuracy, number of parameters, active fraction, and Linux process peak RSS when available. Both variants train on the same files and epochs, not matched FLOPs. These are **internal ablations**, not evidence of superiority over Transformers, Mamba, RWKV, or other external baselines. Measure energy and matched-quality performance separately before making broader claims.
-
-## Portable model and memory budget
+The existing CLI remains available and requires no GUI session:
 
 ```bash
-cargo run --release -- eval --model trained.synthera --data ./corpus/heldout --cache-groups 2
+cargo run --release --bin synthera -- init --out seed.synthera
+cargo run --release --bin synthera -- train --model seed.synthera --data data/train --out trained.synthera --epochs 1
+cargo run --release --bin synthera -- eval --model trained.synthera --data data/validation
+cargo run --release --bin synthera -- generate --model trained.synthera --prompt "Once upon a time" --bytes 128 --temperature 0.8
+cargo run --release --bin synthera -- inspect --model trained.synthera
+cargo run --release --bin synthera -- benchmark --train data/train --eval data/validation --epochs 1 --out benchmark.csv
 ```
 
-The v3 binary `.synthera` file includes independently seekable per-group FP32 weights and a checksum. **Lazy inference** holds the small router, 256-byte output bias, fixed-size recurrent state and only the requested number of active group blocks in RAM. Inactive blocks are read on demand with an LRU cache. Thus stored model size may exceed resident parameter memory. Training still loads all trainable groups plus gradients into RAM. Disk I/O on group switches can reduce throughput. No memory mapping, quantization, GPU kernel, large-scale batching, or long-term associative memory bank is implemented yet.
+To compile just the small core/CLI without desktop dependencies:
 
-A model is a reusable conditional next-byte predictor, not a hardcoded question answering application. The architecture intentionally avoids growing attention KV caches; recurrent state is bounded for a fixed model. Model file format v3 is incompatible with the retired v2 Pulse/SQLite checkpoints by design. Git history preserves the previous implementation.
-
-## Rust API
-
-```rust
-use std::path::Path;
-use synthera::model::{LazyModel, START};
-
-fn main() -> synthera::Result<()> {
-    let mut model = LazyModel::load(Path::new("trained.synthera"), 2)?;
-    let mut state = model.session();
-    let probabilities = model.predict(&mut state, START)?;
-    println!("P('A') = {}", probabilities[b'A' as usize]);
-    Ok(())
-}
+```bash
+cargo build --release --no-default-features --bin synthera
+cargo test --no-default-features
 ```
 
-See [Architecture](docs/ARCHITECTURE.md) for equations, routing semantics, backward graph, storage format, measurement protocol and current limitations. See [AGENTS.md](AGENTS.md) for contribution rules.
+The Rust downloader remains available in this headless configuration.
+
+## Architecture and experimental constraints
+
+The default `groups=8, active=2, width=32, chunk=32` selects two groups per 32-byte interval. Learned recurrent state spans fast electrical activity, slower chemical adaptation, proteinlike retention and a shared low-bandwidth relay. Surprise derived from *already observed* targets modulates update gates. Hard top-k routing is only partially differentiable. Training uses FP32, simple clipped SGD and manually differentiated truncated backpropagation through time.
+
+Inference via `LazyModel` keeps only a bounded number of group parameter blocks in RAM, reading others from independently seekable checkpoint blocks on demand. The model's recurrent state remains bounded; training still loads all model weights. No production-grade GPU kernel, quantization, tokenizer beyond bytes, or proven advantage at matched model quality exists yet.
+
+The `.synthera` v3 format is **not** compatible with earlier Pulse/SQLite checkpoints. It stores trainable parameters, router, configuration and total trained byte count. Train and held-out data must be nonoverlapping; never train on the whole `data/` directory. Training continuation restarts at document boundaries, not exact interrupted input offsets. Saving never overwrites an existing checkpoint.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for mathematical details, [AGENTS.md](AGENTS.md) for contributor rules, and [data/README.md](data/README.md) for reproducible corpora.

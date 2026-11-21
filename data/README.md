@@ -1,34 +1,30 @@
-# Synthera datasets
+# Public training corpora
 
-Large corpora are downloaded **locally** into this folder, not committed to Git. Python 3.9+ with standard library is sufficient. From the repository root:
+The **Synthera Studio** GUI has a Datasets screen for downloading these corpora. All dataset acquisition is implemented in Rust, using the `synthera corpus` command and the Rust standard/HTTP/ZIP libraries. **No Python, shell downloader, paid plan or external data service is needed.**
 
-```bash
-python tools/download_corpus.py --datasets wikitext103
-python tools/download_corpus.py --datasets all
-```
-
-`all` installs WikiText-103 Raw (~549 MB of extracted text, ~541 MB training data) and TinyStories V2 GPT-4 (~2.23 GB training text). WikiText-103 requires a ~192 MB compressed archive. TinyStories validation is ~22.5 MB. Source descriptions and sizes are documented in the respective dataset cards.
-
-To validate a small model on your CPU without running through gigabytes of bytes, start with a limited training sample:
+From the repository root, after installing a recent stable Rust toolchain:
 
 ```bash
-python tools/download_corpus.py --datasets wikitext2 --max-train-mib 8
+cargo run --release --bin synthera -- corpus --dataset wikitext103 --data data
+cargo run --release --bin synthera -- corpus --dataset all --data data
 ```
 
-For both larger datasets capped to 16 MiB of training text **each**, while keeping the provider's untouched held-out validation splits:
+The `--dataset` value is one of `wikitext2`, `wikitext103`, `tinystories` or `all`. `all` acquires WikiText-103 and TinyStories.
+
+For a quick small training subset, with the source provider's complete validation/test split:
 
 ```bash
-python tools/download_corpus.py --datasets all --max-train-mib 16
+cargo run --release --bin synthera -- corpus --dataset all --data data --max-train-mib 16
 ```
 
-Run again with a different cap or without `--max-train-mib` to obtain the full training sets. The downloader supports retrying/resuming HTTP transfers with partial files, uses HTTPS, validates the published WikiText archive SHA256, writes provenance and SHA256 into `manifest.json`, and refuses to mix training/validation/test splits. No external Python packages or paid services are needed.
+Remove `--max-train-mib` to get the full training data. Roughly **2.8 GB of extracted training text** is available (WikiText-103 ~541 MB; TinyStories ~2.23 GB). ZIP archives have additional temporary space requirements. The downloadable WikiText-103 ZIP is ~192 MB compressed. Because each byte is an autoregressive step on the current CPU backbone, large-corpus training can be very slow.
 
-## Directory layout
+## On-disk layout
 
 ```text
 data/
-  README.md               Git-tracked instructions
-  manifest.json           local download metadata (ignored)
+  README.md             versioned documentation only
+  manifest.json         local source URLs, license, split, byte count and SHA256
   train/
     wikitext103.txt
     tinystories-v2.txt
@@ -39,25 +35,18 @@ data/
     wikitext103.txt
 ```
 
-For the smaller dataset, `wikitext2.txt` appears in the same split directories. The files are UTF-8 text, consumed as raw bytes by Synthera. The model needs no tokenizer assets.
+WikiText-2, if selected, has its own `wikitext2.txt` files in the same three split directories. Files are raw text consumed as bytes; there is no tokenizer dependency.
 
-## Sources, licensing, provenance
+Partial downloads are retained as `.part` files for resumption; downloaded WikiText ZIPs are checked against their published SHA256 digests. Completed text files are checked against the local manifest on repeated runs. TinyStories' SHA256 is recorded upon download but is **not checked against a provider-published checksum**. Downloads are streamed rather than held in memory. Archives are removed after successful extraction.
 
-| Dataset | Source | License |
+Never train with `--data data` because it contains validation and test files. Instead train with `--data data/train` and evaluate with `--data data/validation`.
+
+## Data provenance / licenses
+
+| Corpus | Canonical source | Reported dataset terms |
 |---|---|---|
-| **WikiText-103 Raw v1** | [Salesforce dataset card](https://huggingface.co/datasets/Salesforce/wikitext), [original archive](https://s3.amazonaws.com/research.metamind.io/wikitext/wikitext-103-raw-v1.zip) | CC BY-SA 4.0 |
-| **TinyStories V2 GPT-4** | [Original dataset from roneneldan](https://huggingface.co/datasets/roneneldan/TinyStories), pinned to revision `f54c09fd23315a6f9c86f9dc80f725de7d8f9c64` | CDLA Sharing 1.0 |
-| **WikiText-2 Raw v1** | [Salesforce dataset card](https://huggingface.co/datasets/Salesforce/wikitext), [original archive](https://s3.amazonaws.com/research.metamind.io/wikitext/wikitext-2-raw-v1.zip) | CC BY-SA 4.0 |
+| WikiText-103 Raw v1 | [Salesforce WikiText](https://huggingface.co/datasets/Salesforce/wikitext) / [archive](https://s3.amazonaws.com/research.metamind.io/wikitext/wikitext-103-raw-v1.zip) | CC BY-SA 4.0 |
+| WikiText-2 Raw v1 | [Salesforce WikiText](https://huggingface.co/datasets/Salesforce/wikitext) / [archive](https://s3.amazonaws.com/research.metamind.io/wikitext/wikitext-2-raw-v1.zip) | CC BY-SA 4.0 |
+| TinyStories V2 GPT-4 | [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories), pinned at revision `f54c09fd23315a6f9c86f9dc80f725de7d8f9c64` | CDLA Sharing 1.0 |
 
-TinyStories is a synthetic narrative corpus, not a substitute for diverse natural text. WikiText-2 substantially overlaps with WikiText-103; avoid mixing WikiText-2 splits into WikiText-103 experiments and claiming independent benchmarks. Follow the providers' attribution and sharealike terms when redistributing data or derivatives. A training checkpoint does not automatically inherit every data license obligation in the same way as redistribution of the raw text; review the relevant terms.
-
-## Train and benchmark
-
-```bash
-cargo run --release -- init --out seed.synthera
-cargo run --release -- train --model seed.synthera --data data/train --out trained.synthera --epochs 1
-cargo run --release -- eval --model trained.synthera --data data/validation
-cargo run --release -- benchmark --train data/train --eval data/validation --epochs 1 --out benchmark.csv
-```
-
-**Never** use `--data data` as your training path: it contains validation/test files and would contaminate evaluation. CPU training on the full multi-gigabyte byte-level corpus will be extremely slow. Start with a limited first experiment.
+WikiText-2 and WikiText-103 overlap. Do not merge both into a supposedly independent benchmark. TinyStories is a synthetic text dataset, not general web language coverage. Respect original licensing and attribution requirements if redistributing corpus data.

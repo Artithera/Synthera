@@ -1,6 +1,7 @@
 //! Synthera: sparse electrochemical state fabric research platform.
 //! No attention backbone, task scripts, or external runtime dependencies.
 
+pub mod corpus;
 pub mod format;
 pub mod model;
 pub mod train;
