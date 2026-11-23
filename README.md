@@ -56,3 +56,7 @@ cargo run --release --bin synthera -- train --model seed.synthera --data data/tr
 Checkpoints save the complete weights, router, configuration and training-byte count in a single `.synthera` file. Lazy inference loads bounded groups into memory on demand; training still loads the full weights. Checkpoints are never overwritten. Byte-level CPU training on gigabytes of text can be very slow. The benchmarking mode compares sparse and all-group execution at equal parameter count and measures held-out bits per byte, accuracy and throughput; it is not an external Transformer baseline.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for mechanisms and limitations, and [AGENTS.md](AGENTS.md) for zero-dependency repository rules.
+
+## Bounded GitHub research
+
+The dependency-free `synthera-research` Rust CLI and a dedicated [GitHub Actions research workflow](.github/workflows/research.yml) run resource bounded, deterministic experiments comparing sparse routing, all-group execution and a data diversity sampling heuristic. Each experiment saves best and latest portable `.synthera` checkpoints plus heldout metrics and validated resume metadata. See [docs/RESEARCH.md](docs/RESEARCH.md) for methodology, restrictions and future work. **This is research infrastructure, not a trained foundation model or demonstrated Transformer replacement.**
