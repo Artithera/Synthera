@@ -1,14 +1,14 @@
 name: Synthera bounded research
 on:
   push:
-    branches: [research/sesf-training]
+    branches: [main, research/sesf-training]
     paths: [".github/workflows/research.yml", "src/bin/synthera-research.rs", "docs/RESEARCH.md"]
   workflow_dispatch:
     inputs:
       max_steps:
         description: "Maximum 1 KiB segments per experiment"
         required: false
-        default: "20"
+        default: "auto"
       budget_seconds:
         description: "Wall clock cap per experiment"
         required: false
@@ -17,6 +17,10 @@ on:
         description: "Optional prior run ID to resume from"
         required: false
         default: ""
+      restart:
+        description: "Ignore previous checkpoints and start a new experiment"
+        type: boolean
+        default: false
   schedule:
     - cron: "19 6 * * 1"
 permissions:
@@ -50,19 +54,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build research binary
         run: cargo build --locked --release --bin synthera-research
-      - name: Restore prior checkpoint
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: synthera-research-${{ matrix.variant }}
-          run-id: ${{ inputs.resume_run_id }}
-          github-token: ${{ github.token }}
-          path: previous
+      - name: Restore latest available checkpoint
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VARIANT: ${{ matrix.variant }}
+          RESUME_RUN_ID: ${{ inputs.resume_run_id || '' }}
+          RESTART: ${{ inputs.restart || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "$RESTART" == "true" ]]; then exit 0; fi
+          run_id="$RESUME_RUN_ID"
+          if [[ -z "$run_id" ]]; then
+            run_id=$(gh run list --workflow research.yml --limit 20 --json databaseId,status --jq '[.[] | select(.status == "completed")][0].databaseId // empty' || true)
+          fi
+          if [[ -n "$run_id" ]]; then
+            gh run download "$run_id" --name "synthera-research-$VARIANT" --dir previous || echo "No compatible previous artifact; starting fresh"
+          fi
       - name: Train and evaluate bounded experiments
         shell: bash
         env:
           VARIANT: ${{ matrix.variant }}
-          MAX_STEPS: ${{ inputs.max_steps || '20' }}
+          MAX_STEPS: ${{ inputs.max_steps || 'auto' }}
           BUDGET_SECONDS: ${{ inputs.budget_seconds || '600' }}
         run: |
           set -euo pipefail
@@ -73,6 +86,21 @@ jobs:
             all-uniform) active=4 ;;
           esac
           extra=()
+          prior=0
+          if [[ -f previous/progress.txt ]]; then
+            prior=$(sed -n 's/^steps=//p' previous/progress.txt)
+          fi
+          target="$MAX_STEPS"
+          if [[ "$target" == "auto" ]]; then
+            target=$((prior + 256))
+            if (( target > 1024 )); then target=1024; fi
+          fi
+          if (( prior >= 1024 && target <= prior )); then
+            mkdir -p "results/$VARIANT"
+            cp previous/{checkpoint.synthera,best.synthera,progress.txt,metrics.csv,summary.txt} "results/$VARIANT/"
+            echo "Four corpus passes complete; no training scheduled." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [[ -f previous/progress.txt ]]; then
             extra=(--resume-dir previous)
           fi
@@ -81,7 +109,7 @@ jobs:
             --out "results/$VARIANT" --mode "$mode" \
             --groups 4 --active "$active" --width 16 --chunk 16 --seed 73 \
             --segment-bytes 1024 --train-bytes 262144 --heldout-bytes 8192 \
-            --max-steps "$MAX_STEPS" --budget-seconds "$BUDGET_SECONDS" \
+            --max-steps "$target" --budget-seconds "$BUDGET_SECONDS" \
             --eval-every 5 --lr 0.04 "${extra[@]}"
           cat "results/$VARIANT/summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload metrics, checkpoints and resume state
@@ -96,4 +124,4 @@ jobs:
             results/${{ matrix.variant }}/metrics.csv
             results/${{ matrix.variant }}/summary.txt
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14

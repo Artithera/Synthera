@@ -98,8 +98,8 @@ fn execute(args: &[String]) -> Result<()> {
     let settings = format!("research-v1/{cfg:?}/{mode}/{train_bytes}/{heldout_bytes}/{segment_bytes}/{lr}");
     let signature = fingerprint(&bytes[..total], &settings);
     let order = ordering(&bytes[..train_bytes], segment_bytes, mode, cfg.seed)?;
-    if max_steps > order.len() {
-        return Err(format!("{max_steps} steps exceed {} available segments", order.len()).into());
+    if max_steps > order.len().saturating_mul(4) {
+        return Err(format!("{max_steps} steps exceed four corpus passes ({} segments)", order.len()).into());
     }
     let previous = flag(args, "--resume-dir").map(PathBuf::from);
     let (mut model, start_step, mut best_bpb) = if let Some(dir) = &previous {
@@ -144,7 +144,8 @@ fn execute(args: &[String]) -> Result<()> {
     let mut rate = 0.0;
     println!("EXPERIMENT START mode={mode} active={}/{} prior_steps={start_step} max_steps={max_steps} budget_s={budget_seconds} corpus_sha256={}",
         cfg.active, cfg.groups, fingerprint(&bytes[..total], ""));
-    for (index, &seg) in order.iter().enumerate().take(max_steps).skip(start_step) {
+    for index in start_step..max_steps {
+        let seg = order[index % order.len()];
         if index > start_step && started.elapsed().as_secs() >= budget_seconds { break; }
         let offset = seg * segment_bytes;
         fs::write(&scratch, &bytes[offset..offset + segment_bytes])?;
@@ -227,8 +228,8 @@ mod tests {
             execute(&args).unwrap();
         };
         run("first", 2, None);
-        run("continued", 4, Some("first"));
-        run("full", 4, None);
+        run("continued", 18, Some("first"));
+        run("full", 18, None);
         assert_eq!(
             fs::read(root.join("continued/checkpoint.synthera")).unwrap(),
             fs::read(root.join("full/checkpoint.synthera")).unwrap(),
