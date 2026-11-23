@@ -12,3 +12,6 @@
 - Verify benchmarks with held-out datasets, measure BPB/accuracy/throughput rather than claiming superior architecture based on intuition.
 - Test SHA256 vectors, manifest read/write, and end-to-end train/save/load/eval/resume.
 - Finish grouped code changes and commits **before** opening a PR or rerunning CI; keep Windows and Linux Rust validation and no generated model/corpus binaries in Git.
+- Research runs use strict compute and spending limits, fixed seeds, heldout evaluation and short artifact retention. This is a private repository with limited included Actions minutes.
+- Complete and commit grouped changes before opening PRs, triggering or rerunning checks, or initiating research training.
+- Never claim a research hypothesis (sparse recurrence, byte diversity, biological analogy) is a validated advantage without matched benchmarks.
