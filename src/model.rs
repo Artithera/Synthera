@@ -164,6 +164,7 @@ pub(crate) struct CellTrace {
     pub new_v: Vec<f32>,
     pub new_c: Vec<f32>,
     pub activation: Vec<f32>,
+    activation_slope: Option<Vec<f32>>,
     pub gate: Vec<f32>,
     pub rc: Vec<f32>,
     pub rp: Vec<f32>,
@@ -280,7 +281,8 @@ impl Model {
                 }
                 let electric = signal * cell.gain * scale;
                 // Local eligibility only: no backpropagation through time.
-                let drive = electric * cell.gate[j] * (1.0 - cell.activation[j].powi(2));
+                let drive = electric * cell.gate[j] * cell.activation_slope.as_ref()
+                    .map_or_else(|| 1.0 - cell.activation[j].powi(2), |s| s[j]);
                 let neighbor = cell.old_v[(j + width - 1) % width];
                 local_step(&mut group.embed[input as usize * width + j], lr, drive);
                 local_step(&mut group.electrical[j], lr, drive * cell.old_v[j]);
@@ -414,6 +416,7 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
         let mut new_v = vec![0.0; width];
         let mut new_c = vec![0.0; width];
         let mut activation = vec![0.0; width];
+        let mut activation_slope = session.plasticity.as_ref().map(|_| vec![0.0; width]);
         let mut gate = vec![0.0; width];
         let mut rc = vec![0.0; width];
         let mut rp = vec![0.0; width];
@@ -429,6 +432,9 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
                 + (b.lateral[j] + fast_lateral) * neighbor
                 + b.relay[j] * old_bus[j];
             activation[j] = (drive * (1.0 + excitability)).tanh();
+            if let Some(slope) = &mut activation_slope {
+                slope[j] = (1.0 - activation[j].powi(2)) * (1.0 + excitability);
+            }
             gate[j] = sigmoid(b.gate[j] + 0.12 * old_p[j] + 0.20 * session.surprise);
             rc[j] = sigmoid(b.chemical_decay[j]);
             rp[j] = sigmoid(b.protein_decay[j]);
@@ -450,7 +456,7 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
                 .map(|(w, v)| w * v).sum::<f32>();
         }
         cells.push(CellTrace {
-            index: g, old_v, old_c, old_p, new_v, new_c, activation, gate, rc, rp, gain,
+            index: g, old_v, old_c, old_p, new_v, new_c, activation, activation_slope, gate, rc, rp, gain,
         });
     }
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -464,6 +470,27 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
 #[cfg(test)]
 mod plasticity_tests {
     use super::*;
+
+    #[test]
+    fn adaptive_activation_slope_matches_finite_difference() {
+        let cfg = Config { groups: 1, active: 1, width: 4, chunk: 1, seed: 73 };
+        let model = Model::new(cfg).unwrap();
+        for excitability in [-0.2_f32, 0.0, 0.2] {
+            let mut session = model.session();
+            session.enable_plasticity();
+            session.plasticity.as_mut().unwrap().excitability.fill(excitability);
+            let trace = model.trace(&mut session, START, b'a');
+            let cell = &trace.cells[0];
+            let epsilon = 0.001_f32;
+            for j in 0..model.config.width {
+                let drive = model.groups[cell.index].embed[START as usize * model.config.width + j];
+                let plus = ((drive + epsilon) * (1.0 + excitability)).tanh();
+                let minus = ((drive - epsilon) * (1.0 + excitability)).tanh();
+                let numerical = (plus - minus) / (2.0 * epsilon);
+                assert!((cell.activation_slope.as_ref().unwrap()[j] - numerical).abs() < 0.0002);
+            }
+        }
+    }
 
     #[test]
     fn autonomous_traces_are_bounded_and_session_local() {
