@@ -9,3 +9,13 @@
 # Downloaded text corpora and provenance are local, not version controlled.
 /data/*
 !/data/README.md
+
+# Local credentials, private keys and transient downloads.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.part

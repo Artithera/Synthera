@@ -39,19 +39,19 @@ jobs:
       matrix:
         variant: [sparse-uniform, sparse-novelty, all-uniform]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Checkout pinned Tiny Shakespeare corpus
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: karpathy/char-rnn
           ref: 6f9487a6fe5b420b7ca9afb0d7c078e37c1d1b4e
           path: external-corpus
           sparse-checkout: data/tinyshakespeare/input.txt
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build research binary
         run: cargo build --locked --release --bin synthera-research
       - name: Restore latest available checkpoint
@@ -65,6 +65,10 @@ jobs:
           set -euo pipefail
           if [[ "$RESTART" == "true" ]]; then exit 0; fi
           run_id="$RESUME_RUN_ID"
+          if [[ -n "$run_id" && ! "$run_id" =~ ^[1-9][0-9]{0,18}$ ]]; then
+            echo "Invalid resume run ID" >&2
+            exit 1
+          fi
           if [[ -z "$run_id" ]]; then
             run_id=$(gh run list --workflow research.yml --limit 20 --json databaseId,status --jq '[.[] | select(.status == "completed")][0].databaseId // empty' || true)
           fi
@@ -90,7 +94,22 @@ jobs:
           if [[ -f previous/progress.txt ]]; then
             prior=$(sed -n 's/^steps=//p' previous/progress.txt)
           fi
+          # Never evaluate untrusted artifact or dispatch text as Bash arithmetic.
+          if [[ ! "$prior" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( prior > 1024 )); then
+            echo "Invalid checkpoint step count" >&2
+            exit 1
+          fi
           target="$MAX_STEPS"
+          if [[ "$target" != "auto" ]]; then
+            if [[ ! "$target" =~ ^[1-9][0-9]{0,3}$ ]] || (( target > 1024 )); then
+              echo "max_steps must be auto or an integer from 1 to 1024" >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "$BUDGET_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || (( BUDGET_SECONDS > 600 )); then
+            echo "budget_seconds must be an integer from 1 to 600" >&2
+            exit 1
+          fi
           if [[ "$target" == "auto" ]]; then
             target=$((prior + 256))
             if (( target > 1024 )); then target=1024; fi
@@ -114,7 +133,7 @@ jobs:
           cat "results/$VARIANT/summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload metrics, checkpoints and resume state
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: synthera-research-${{ matrix.variant }}
           path: |
