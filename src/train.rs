@@ -150,18 +150,25 @@ impl OptimizerTotals {
 
 pub fn corpus_files(path: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    fn visit(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-        if path.is_file() {
-            files.push(path.to_owned());
-        } else if path.is_dir() {
-            let mut children = fs::read_dir(path)?.map(|e| e.map(|v| v.path()))
+    // An iterative walk avoids stack exhaustion on deeply nested corpora.
+    // Reject symbolic links rather than reading files outside the chosen tree.
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        let kind = fs::symlink_metadata(&path)?.file_type();
+        if kind.is_symlink() {
+            return Err(format!("symbolic links are not supported in corpora: {}", path.display()).into());
+        }
+        if kind.is_file() {
+            files.push(path);
+        } else if kind.is_dir() {
+            let mut children = fs::read_dir(&path)?.map(|e| e.map(|v| v.path()))
                 .collect::<std::io::Result<Vec<_>>>()?;
             children.sort();
-            for child in children { visit(&child, files)?; }
-        } else { return Err(format!("corpus path does not exist: {}", path.display()).into()); }
-        Ok(())
+            pending.extend(children.into_iter().rev());
+        } else {
+            return Err(format!("unsupported corpus file type: {}", path.display()).into());
+        }
     }
-    visit(path, &mut files)?;
     if files.is_empty() { return Err("corpus contains no files".into()); }
     Ok(files)
 }
@@ -521,3 +528,23 @@ pub fn estimated_peak_rss_bytes() -> Option<u64> {
 }
 
 pub fn active_fraction(cfg: &Config) -> f64 { cfg.active as f64 / cfg.groups as f64 }
+
+#[cfg(all(test, unix))]
+mod corpus_security_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_symlinked_corpus_entries() {
+        let root = std::env::temp_dir().join(format!("synthera-corpus-symlink-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let result = (|| -> Result<()> {
+            fs::write(root.join("sample.txt"), b"data")?;
+            assert_eq!(corpus_files(&root)?.len(), 1);
+            std::os::unix::fs::symlink(&root, root.join("loop"))?;
+            assert!(corpus_files(&root).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+}
