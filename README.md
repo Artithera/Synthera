@@ -60,3 +60,18 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for mechanisms and limitations,
 ## Bounded GitHub research
 
 The dependency-free `synthera-research` Rust CLI and a dedicated [GitHub Actions research workflow](.github/workflows/research.yml) run resource bounded, deterministic experiments comparing sparse routing, all-group execution and a data diversity sampling heuristic. Each experiment saves best and latest portable `.synthera` checkpoints plus heldout metrics and validated resume metadata. See [docs/RESEARCH.md](docs/RESEARCH.md) for methodology, restrictions and future work. **This is research infrastructure, not a trained foundation model or demonstrated Transformer replacement.**
+
+## Intrinsic plasticity and continual learning
+
+Synthera now has two opt-in adaptive paths, without external crates or a new checkpoint format:
+
+```bash
+cargo run --release --bin synthera -- adapt --model trained.synthera --data data/train --out adapted.synthera --lr 0.01
+cargo run --release --bin synthera -- generate --model adapted.synthera --prompt "Once upon a time" --adaptive
+```
+
+- **Fast plasticity:** each neuron tracks its recent activity, adjusts its excitability to counter sustained inactivity or saturation, and maintains a decaying, bounded local lateral synapse trace. Surprise modulates its learning rate. Only routed neurons update. The additional session memory is 12 bytes per neuron, with no additional checkpoint parameters. The traces reset with a new session.
+- **Persistent online learning:** `Model::adapt_step` predicts an observed byte before updating the active neurons' input, output, recurrent, relay and gate weights with a bounded local error/eligibility rule. It needs no backward time window or external optimizer. A streaming `adapt` command saves the resulting weights in a new portable checkpoint. Router and decay weights remain fixed in this mode.
+- **Adaptive inference:** `Session::enable_plasticity` works with both eager and lazy prediction; `generate --adaptive` exposes it without modifying stored weights. Sampled tokens are not supervised labels. The ordinary trainer, generation and held-out evaluator remain unchanged by default to preserve comparison with the existing baseline.
+
+Online learning metrics are prequential training metrics, not evidence of generalization. The rule approximates immediate credit assignment; it is not exact recurrent backpropagation, structural rewiring, memory replay, or a demonstrated improvement. Evaluate a separate held-out corpus before and after adaptation and retain the original checkpoint to detect forgetting.

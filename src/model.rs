@@ -94,6 +94,32 @@ pub struct Model {
     pub(crate) groups: Vec<Group>,
 }
 
+/// Fast, session-local plasticity: three bounded scalars per neuron.
+#[derive(Clone, Debug)]
+struct Plasticity {
+    activity: Vec<f32>,
+    excitability: Vec<f32>,
+    lateral: Vec<f32>,
+}
+
+impl Plasticity {
+    fn new(units: usize) -> Self {
+        Self { activity: vec![0.0; units], excitability: vec![0.0; units],
+            lateral: vec![0.0; units] }
+    }
+
+    fn update(&mut self, i: usize, pre: f32, post: f32, surprise: f32) {
+        // Slow activity homeostasis and a bounded, decaying Hebbian trace.
+        let energy = post * post;
+        self.activity[i] += 0.01 * (energy - self.activity[i]);
+        self.excitability[i] = (0.999 * self.excitability[i]
+            + 0.002 * (0.1 - self.activity[i])).clamp(-0.2, 0.2);
+        // Surprise gates plasticity; sustained activity reduces its gain.
+        let eta = 0.02 * (1.0 + surprise.clamp(0.0, 3.0)) / (1.0 + self.activity[i]);
+        self.lateral[i] = (0.995 * self.lateral[i] + eta * pre * post).clamp(-0.25, 0.25);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub(crate) v: Vec<f32>,
@@ -103,6 +129,7 @@ pub struct Session {
     pub(crate) selected: Vec<usize>,
     pub(crate) ticks: u64,
     pub(crate) surprise: f32,
+    plasticity: Option<Plasticity>,
 }
 
 impl Session {
@@ -111,7 +138,14 @@ impl Session {
         Self {
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
             bus: vec![0.0; config.width], selected: Vec::new(),
-            ticks: 0, surprise: 0.0,
+            ticks: 0, surprise: 0.0, plasticity: None,
+        }
+    }
+
+    /// Enable autonomous fast adaptation. Resetting the session discards these traces.
+    pub fn enable_plasticity(&mut self) {
+        if self.plasticity.is_none() {
+            self.plasticity = Some(Plasticity::new(self.v.len()));
         }
     }
 
@@ -214,6 +248,59 @@ impl Model {
                |i| &self.groups[i]).probabilities
     }
 
+    /// Predict before learning from an externally observed byte. Only routed
+    /// neurons and their synapses are updated; no backward time window is kept.
+    /// The permanent parameters can be saved in an ordinary v3 checkpoint.
+    pub fn adapt_step(&mut self, session: &mut Session, input: u16, observed: u8,
+                      lr: f32) -> Result<[f32; VOCAB]> {
+        if !(lr.is_finite() && lr > 0.0 && lr <= 0.1) {
+            return Err("online learning rate must be in (0, 0.1]".into());
+        }
+        if input as usize >= INPUTS || session.v.len() != self.config.groups * self.config.width
+            || session.bus.len() != self.config.width {
+            return Err("invalid online input or session dimensions".into());
+        }
+        let count = self.trained_bytes.checked_add(1).ok_or("training byte count overflow")?;
+        session.enable_plasticity();
+        let trace = self.trace(session, input, observed);
+        let mut error = trace.probabilities;
+        error[observed as usize] -= 1.0;
+        let width = self.config.width;
+        let scale = ((self.config.active * width) as f32).sqrt().recip();
+        // Negative cross entropy gradient at the readout. Each neuron receives
+        // its own teaching signal through its existing readout synapses.
+        for cell in &trace.cells {
+            let group = &mut self.groups[cell.index];
+            for j in 0..width {
+                let mut signal = 0.0;
+                for (y, &delta) in error.iter().enumerate() {
+                    let k = y * width + j;
+                    signal += delta * group.head[k];
+                    local_step(&mut group.head[k], lr, delta * cell.gain * scale * cell.new_v[j]);
+                }
+                let electric = signal * cell.gain * scale;
+                // Local eligibility only: no backpropagation through time.
+                let drive = electric * cell.gate[j] * (1.0 - cell.activation[j].powi(2));
+                let neighbor = cell.old_v[(j + width - 1) % width];
+                local_step(&mut group.embed[input as usize * width + j], lr, drive);
+                local_step(&mut group.electrical[j], lr, drive * cell.old_v[j]);
+                local_step(&mut group.chemical[j], lr, drive * cell.old_c[j]);
+                local_step(&mut group.protein[j], lr, drive * cell.old_p[j]);
+                local_step(&mut group.lateral[j], lr, drive * neighbor);
+                local_step(&mut group.relay[j], lr, drive * trace.old_bus[j]);
+                let gate = cell.gate[j];
+                local_step(&mut group.gate[j], lr, electric *
+                    (cell.activation[j] - cell.old_v[j]) * gate * (1.0 - gate));
+            }
+        }
+        for (bias, delta) in self.bias.iter_mut().zip(error) {
+            local_step(bias, lr, delta);
+        }
+        session.observe(&trace.probabilities, observed);
+        self.trained_bytes = count;
+        Ok(trace.probabilities)
+    }
+
     pub(crate) fn trace(&self, session: &mut Session, input: u16, target: u8) -> Trace {
         route(&self.config, &self.router, session, input);
         let mut trace = evolve(&self.config, &self.router, &self.bias, session, input,
@@ -288,6 +375,13 @@ impl LazyModel {
     }
 }
 
+// Bound the per-observation change without abruptly clipping pre-trained weights.
+fn local_step(weight: &mut f32, lr: f32, gradient: f32) {
+    if gradient.is_finite() {
+        *weight -= lr * gradient.clamp(-1.0, 1.0);
+    }
+}
+
 fn route(config: &Config, router: &[f32], session: &mut Session, input: u16) {
     assert!((input as usize) < INPUTS, "input must be a byte or START token");
     if session.ticks % config.chunk as u64 != 0 { return; }
@@ -325,13 +419,16 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
         let mut rp = vec![0.0; width];
         for j in 0..width {
             let neighbor = old_v[(j + width - 1) % width];
+            let i = begin + j;
+            let (excitability, fast_lateral) = session.plasticity.as_ref()
+                .map_or((0.0, 0.0), |p| (p.excitability[i], p.lateral[i]));
             let drive = b.embed[input as usize * width + j]
                 + b.electrical[j] * old_v[j]
                 + b.chemical[j] * old_c[j]
                 + b.protein[j] * old_p[j]
-                + b.lateral[j] * neighbor
+                + (b.lateral[j] + fast_lateral) * neighbor
                 + b.relay[j] * old_bus[j];
-            activation[j] = drive.tanh();
+            activation[j] = (drive * (1.0 + excitability)).tanh();
             gate[j] = sigmoid(b.gate[j] + 0.12 * old_p[j] + 0.20 * session.surprise);
             rc[j] = sigmoid(b.chemical_decay[j]);
             rp[j] = sigmoid(b.protein_decay[j]);
@@ -342,6 +439,9 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
             session.c[begin + j] = new_c[j];
             session.p[begin + j] = new_p;
             session.bus[j] += new_v[j] / config.active as f32;
+            if let Some(p) = &mut session.plasticity {
+                p.update(i, neighbor, new_v[j], session.surprise);
+            }
         }
         let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]);
         for (y, logit) in logits.iter_mut().enumerate() {
@@ -359,4 +459,49 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
     for v in &mut logits { *v /= total; }
     session.ticks += 1;
     Trace { input, target: 0, cells, old_bus, probabilities: logits }
+}
+
+#[cfg(test)]
+mod plasticity_tests {
+    use super::*;
+
+    #[test]
+    fn autonomous_traces_are_bounded_and_session_local() {
+        let cfg = Config { groups: 2, active: 1, width: 4, chunk: 1, seed: 73 };
+        let model = Model::new(cfg).unwrap();
+        let mut a = model.session();
+        let b = model.session();
+        a.enable_plasticity();
+        for _ in 0..1000 {
+            let p = model.predict(&mut a, b'a' as u16);
+            assert!(p.iter().all(|x| x.is_finite()));
+            a.observe(&p, b'a');
+        }
+        let p = a.plasticity.as_ref().unwrap();
+        assert!(p.excitability.iter().any(|x| x.abs() > 0.0));
+        assert!(p.excitability.iter().all(|x| x.abs() <= 0.2));
+        assert!(p.lateral.iter().all(|x| x.abs() <= 0.25));
+        assert!(b.plasticity.is_none());
+    }
+
+    #[test]
+    fn local_learning_updates_neurons_without_a_training_window() {
+        let cfg = Config { groups: 2, active: 1, width: 4, chunk: 1, seed: 73 };
+        let mut model = Model::new(cfg).unwrap();
+        let initial = model.clone();
+        let mut session = model.session();
+        let first = model.adapt_step(&mut session, b'a' as u16, b'b', 0.05).unwrap();
+        let mut last = first;
+        for _ in 0..255 {
+            last = model.adapt_step(&mut session, b'a' as u16, b'b', 0.05).unwrap();
+        }
+        assert!(last[b'b' as usize] > first[b'b' as usize]);
+        assert_eq!(model.trained_bytes, 256);
+        assert!(model.groups.iter().zip(&initial.groups).any(|(a,b)| a.embed != b.embed));
+        assert!(model.groups.iter().zip(&initial.groups).any(|(a,b)| a.head != b.head));
+        assert_eq!(model.router, initial.router);
+        let before = model.trained_bytes;
+        assert!(model.adapt_step(&mut session, START, 0, f32::NAN).is_err());
+        assert_eq!(model.trained_bytes, before);
+    }
 }

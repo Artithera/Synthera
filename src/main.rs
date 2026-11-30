@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use synthera::model::{Config, LazyModel, Model};
 use synthera::corpus::{DownloadOptions, prepare};
-use synthera::train::{active_fraction, estimated_peak_rss_bytes, evaluate, generate, train_with_events, Metrics, TrainingEvent};
+use synthera::train::{active_fraction, estimated_peak_rss_bytes, adapt, evaluate, generate_with_plasticity, train_with_events, Metrics, TrainingEvent};
 use synthera::Result;
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -80,8 +80,9 @@ fn help() {
 Usage:
   synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73]
   synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
+  synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01]
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2]
-  synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42]
+  synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
   synthera inspect --model trained.synthera
   synthera corpus --dataset all [--data data --max-train-mib 16]
   synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv]
@@ -125,6 +126,15 @@ fn run(args: &[String]) -> Result<()> {
             println!("saved={} trained_bytes={} parameters={}",
                      out.display(), model.trained_bytes, model.config.parameter_count());
         }
+        "adapt" => {
+            let mut model = Model::load(Path::new(required(args, "--model")?))?;
+            let out = Path::new(required(args, "--out")?);
+            let stats = adapt(&mut model, Path::new(required(args, "--data")?),
+                number(args, "--lr", 0.01)?)?;
+            model.save(out)?;
+            report("online/prequential", &stats);
+            println!("saved={} trained_bytes={}", out.display(), model.trained_bytes);
+        }
         "eval" => {
             let path = Path::new(required(args, "--model")?);
             let probe = LazyModel::load(path, 1)?;
@@ -140,9 +150,10 @@ fn run(args: &[String]) -> Result<()> {
             let probe = LazyModel::load(path, 1)?;
             let mut model = LazyModel::load(path, probe.config.active)?;
             let prompt = option(args, "--prompt").unwrap_or("");
-            let output = generate(
+            let output = generate_with_plasticity(
                 &mut model, prompt.as_bytes(), number(args, "--bytes", 128)?,
                 number(args, "--temperature", 0.9)?, number(args, "--seed", 42)?,
+                args.iter().any(|arg| arg == "--adaptive"),
             )?;
             print!("{}{}", prompt, String::from_utf8_lossy(&output));
             println!();
