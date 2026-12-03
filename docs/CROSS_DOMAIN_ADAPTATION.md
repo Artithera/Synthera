@@ -325,3 +325,44 @@ Calibration uses bytes starting at offset 327,680. These do not intersect
 the adaptation excerpt or either test excerpt. The executable rejects
 reusing the same resolved path, but the caller must also ensure that
 different files do not copy or overlap the same corpus bytes.
+
+## Does retained session state help on real text?
+
+Compare the same frozen checkpoints with their normal continuous sessions
+and with full session resets after every 1, 32, or 256 scored bytes.
+A reset discards session state but still supplies the preceding observed
+byte as input. Model weights and checkpoint files are unchanged; the
+ordinary causal observation step runs within each session.
+
+This tests whether the existing session helps, not whether a separately
+trained context-free model would do better. Resets also restart routing
+cadence and surprise, so the measured difference is not attributable
+solely to a particular recurrent state variable or to memory at a
+specific distance. The periodic arms are not sliding windows.
+
+Build with `cargo build --locked --release --example context_reset`.
+After the replay experiment, point `R` at that executable and run:
+
+```bash
+for seed in 73 101 199; do
+  "$R" "$seed/pass-12.synthera" target-holdout.txt target-fresh.txt \
+    source-holdout.txt source-fresh.txt
+done
+```
+
+The output row `reset_every=0` means no resets within a file.
+
+| Session reset | Shakespeare original | Shakespeare additional | Austen original | Austen additional |
+| --- | ---: | ---: | ---: | ---: |
+| Never within file | 4.63941 | 4.75362 | 3.63591 | 3.54741 |
+| Every byte | 4.73510 | 4.88318 | 4.04734 | 3.95031 |
+| Every 32 bytes | 4.61182 | 4.70705 | 3.74206 | 3.64096 |
+| Every 256 bytes | 4.60109 | 4.70112 | 3.68406 | 3.57950 |
+
+All entries are mean BPB across the same three seeds. Continuous sessions
+beat the previous-byte-only reset by about 0.40 BPB on both Austen excerpts,
+and won against both periodic resets in every seed on both excerpts.
+Continuous sessions did not give the lowest mean Shakespeare loss. Longer
+retention therefore helped on the adaptation domain here, but it was not
+uniformly beneficial across domains. The separately fitted first-order
+reference still had lower Austen BPB than the continuous model.
