@@ -298,20 +298,24 @@ impl Model {
         };
         // Negative cross entropy gradient at the readout. Each neuron receives
         // its own teaching signal through its existing readout synapses.
+        let mut signals = if update_recurrence {
+            vec![0.0; width]
+        } else {
+            Vec::new()
+        };
         for cell in cells {
             let group = &mut self.groups[cell.index];
-            for j in 0..width {
-                let mut signal = 0.0;
-                for (y, &delta) in error.iter().enumerate() {
-                    let k = y * width + j;
-                    if update_recurrence {
-                        signal += delta * group.head[k];
-                    }
-                    local_step(&mut group.head[k], lr, delta * cell.gain * scale * cell.new_v[j]);
-                }
-                if !update_recurrence {
-                    continue;
-                }
+            signals.fill(0.0);
+            update_readout_rows(
+                &mut group.head,
+                &cell.new_v,
+                &error,
+                cell.gain,
+                scale,
+                lr,
+                &mut signals,
+            );
+            for (j, &signal) in signals.iter().enumerate() {
                 let electric = signal * cell.gain * scale;
                 // Local eligibility only: no backpropagation through time.
                 let drive = electric * cell.gate[j] * cell.activation_slope.as_ref()
@@ -417,6 +421,33 @@ fn local_step(weight: &mut f32, lr: f32, gradient: f32) {
     }
 }
 
+// The head is stored as [output byte][neuron]. Keep reads and writes
+// contiguous while accumulating each neuron's signal in the same byte order.
+fn update_readout_rows(
+    head: &mut [f32],
+    activations: &[f32],
+    error: &[f32; VOCAB],
+    gain: f32,
+    scale: f32,
+    lr: f32,
+    signals: &mut [f32],
+) {
+    for (row, &delta) in head.chunks_exact_mut(activations.len()).zip(error) {
+        let gradient = delta * gain * scale;
+        if signals.is_empty() {
+            for (weight, &activity) in row.iter_mut().zip(activations) {
+                local_step(weight, lr, gradient * activity);
+            }
+        } else {
+            for ((weight, &activity), signal) in row.iter_mut().zip(activations).zip(&mut *signals)
+            {
+                *signal += delta * *weight;
+                local_step(weight, lr, gradient * activity);
+            }
+        }
+    }
+}
+
 fn route(config: &Config, router: &[f32], session: &mut Session, input: u16) {
     assert!((input as usize) < INPUTS, "input must be a byte or START token");
     if session.ticks % config.chunk as u64 != 0 { return; }
@@ -503,6 +534,49 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
 #[cfg(test)]
 mod plasticity_tests {
     use super::*;
+
+    #[test]
+    fn contiguous_readout_matches_neuron_first_update_bit_for_bit() {
+        for width in [1, 7, 32] {
+            let head: Vec<_> = (0..VOCAB * width)
+                .map(|i| (i % 31) as f32 / 17.0 - 0.9)
+                .collect();
+            let activations: Vec<_> = (0..width).map(|i| (i % 7) as f32 / 4.0 - 0.8).collect();
+            let error: [f32; VOCAB] = std::array::from_fn(|i| (i % 11) as f32 / 7.0 - 0.5);
+            let (gain, scale, lr) = (1.13, 0.17, 0.01);
+            let mut expected = head.clone();
+            let mut expected_signals = vec![0.0; width];
+            for j in 0..width {
+                for (byte, &delta) in error.iter().enumerate() {
+                    let weight = &mut expected[byte * width + j];
+                    expected_signals[j] += delta * *weight;
+                    local_step(weight, lr, delta * gain * scale * activations[j]);
+                }
+            }
+
+            let mut full = head.clone();
+            let mut signals = vec![0.0; width];
+            update_readout_rows(
+                &mut full,
+                &activations,
+                &error,
+                gain,
+                scale,
+                lr,
+                &mut signals,
+            );
+            let mut readout = head;
+            update_readout_rows(&mut readout, &activations, &error, gain, scale, lr, &mut []);
+            for (full, (readout, expected)) in full.iter().zip(readout.iter().zip(expected.iter()))
+            {
+                assert_eq!(full.to_bits(), expected.to_bits());
+                assert_eq!(readout.to_bits(), expected.to_bits());
+            }
+            for (actual, expected) in signals.iter().zip(expected_signals.iter()) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn adaptive_activation_slope_matches_finite_difference() {
