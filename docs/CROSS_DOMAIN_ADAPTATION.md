@@ -366,3 +366,39 @@ Continuous sessions did not give the lowest mean Shakespeare loss. Longer
 retention therefore helped on the adaptation domain here, but it was not
 uniformly beneficial across domains. The separately fitted first-order
 reference still had lower Austen BPB than the continuous model.
+
+## Does the replay result repeat on a different author?
+
+Repeat the same width-8 replay protocol with Arthur Conan Doyle's
+[The Adventures of Sherlock Holmes](https://www.gutenberg.org/ebooks/1661)
+in place of Austen. The Shakespeare source, seeds, byte budgets, offsets,
+learning rates and checkpoint schedule are unchanged. No Doyle results
+were used to choose a setting or checkpoint.
+
+| Doyle passes | Shakespeare original | Shakespeare additional | Doyle original | Doyle additional |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 5.12603 | 5.24711 | 4.99313 | 4.94735 |
+| 1 | 4.98198 | 5.14488 | 4.55853 | 4.52264 |
+| 4 | 4.58474 | 4.72196 | 3.85706 | 3.77865 |
+| 12 | 4.48431 | 4.57307 | 3.58885 | 3.54960 |
+| First-order byte reference | 3.83097 | 3.99684 | 3.57988 | 3.54489 |
+
+Values are mean held-out bits per byte across three seeds, except the
+deterministic reference. Twelve passes again nearly closed the loss gap
+on both target excerpts but did not beat the baseline on average.
+Top-1 accuracy favored the recurrent model: 31.14% and 30.89%, versus
+28.33% and 27.92% for the baseline. The original Shakespeare passages
+also improved from pass 0 in all three seeds. This is replication on a
+second English literary target, not evidence across languages or tasks.
+The reference counts the target excerpt once; the recurrent model
+processes it twelve times, so compute and byte exposures are not matched.
+
+Reproduce in a **new** experiment directory. Save the pinned raw
+[GITenberg 1661.txt](https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/d490ffde92286c2c15c9f2bf793840e0c4b0b8c6/1661.txt)
+as `doyle` without newline conversion. SHA-256:
+`2a0ce5568625a304f54fbb6bfdeeadf527a1437254b5f0e06b5a9e233d4784a2`.
+Use the six `dd` commands from the width experiment, replacing
+`if=austen` with `if=doyle`. Keep the resulting file names, then run the
+replay commands unchanged. For each of the four held-out files, run
+`"$B" "$held_out" source-train.txt target-adapt.txt` with the first-order
+example binary from above.
