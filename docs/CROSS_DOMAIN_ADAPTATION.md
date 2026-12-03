@@ -231,3 +231,60 @@ for width in 8 32; do
   done
 done
 ```
+
+## Does replaying the same adaptation text close the gap?
+
+Train the width-8 pilot on Shakespeare as above. Then make up to twelve
+passes over exactly the same 64 KiB Austen excerpt, saving a new portable
+checkpoint and resetting the session at each pass. Only persistent model
+weights carry forward. Held-out evaluation uses the same four extracts and
+is frozen. No replayed bytes appear in any of the four extracts.
+
+| Austen passes | Shakespeare original | Shakespeare additional | Austen original | Austen additional |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 5.12603 | 5.24711 | 5.01346 | 4.91759 |
+| 1 | 5.03333 | 5.18548 | 4.60206 | 4.49644 |
+| 4 | 4.67002 | 4.79652 | 3.95306 | 3.78341 |
+| 12 | 4.63941 | 4.75362 | 3.63591 | 3.54741 |
+| First-order byte reference | 3.83735 | 4.04572 | 3.54270 | 3.51938 |
+
+The table shows mean held-out BPB across three model seeds (the reference is
+deterministic). Twelve passes closed most of the loss gap on both Austen
+extracts but did not beat the first-order reference. They did beat its top-1
+accuracy: 30.2% and 31.1% versus 27.4% and 27.8%. These metrics can differ:
+getting more top choices right does not imply assigning more probability to
+all the observed bytes. Shakespeare loss at pass 12 was better than before
+adaptation for every seed on both extracts, though one seed worsened from
+pass 4 to 12. That does not rule out forgetting elsewhere.
+
+The models see the same unique training bytes as the reference, not the same
+compute or number of byte exposures. The recurrent model processes 768 KiB
+of Austen across its twelve passes; the reference counts the 64 KiB once.
+This is not a general recommendation to replay training data twelve times.
+
+In a fresh experiment directory, prepare the six split files using the
+`dd` commands in the width experiment, and point `S` to the same CLI:
+
+```bash
+set -e
+for seed in 73 101 199; do
+  mkdir "$seed"
+  "$S" init --groups 2 --active 1 --width 8 --chunk 32 --seed "$seed" \
+    --out "$seed/init.synthera"
+  "$S" train --model "$seed/init.synthera" --data source-train.txt --epochs 1 \
+    --lr 0.04 --out "$seed/pass-0.synthera" > "$seed/train.log"
+  for pass in {0..12}; do
+    checkpoint="$seed/pass-$pass.synthera"
+    if (( pass > 0 )); then
+      "$S" adapt --model "$seed/pass-$((pass - 1)).synthera" --data target-adapt.txt \
+        --lr 0.01 --out "$checkpoint" > "$seed/pass-$pass.adapt"
+    fi
+    case "$pass" in
+      0|1|4|12)
+        for split in source-holdout source-fresh target-holdout target-fresh; do
+          "$S" eval --model "$checkpoint" --data "$split.txt" > "$seed/pass-$pass.$split"
+        done ;;
+    esac
+  done
+done
+```
