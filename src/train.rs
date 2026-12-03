@@ -469,9 +469,24 @@ pub fn evaluate<P: Predictor>(model: &mut P, path: &Path) -> Result<Metrics> {
     evaluate_with_progress(model, path, |_, _| Ok(()))
 }
 
+/// Score each byte before observing it, with session-local plasticity enabled.
+/// Persistent weights are unchanged and plastic state resets at each file boundary.
+pub fn evaluate_session_plasticity<P: Predictor>(model: &mut P, path: &Path) -> Result<Metrics> {
+    evaluate_sessions(model, path, true, |_, _| Ok(()))
+}
+
 /// Held-out evaluation with a cooperative cancellation/progress callback.
 pub fn evaluate_with_progress<P: Predictor>(
     model: &mut P, path: &Path,
+    progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Metrics> {
+    evaluate_sessions(model, path, false, progress)
+}
+
+fn evaluate_sessions<P: Predictor>(
+    model: &mut P,
+    path: &Path,
+    plasticity: bool,
     mut progress: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<Metrics> {
     let files = corpus_files(path)?;
@@ -485,6 +500,9 @@ pub fn evaluate_with_progress<P: Predictor>(
     for path in files {
         let mut reader = BufReader::new(File::open(path)?);
         let mut session = model.new_session();
+        if plasticity {
+            session.enable_plasticity();
+        }
         let mut input = START;
         let mut buffer = [0u8; 65536];
         loop {
