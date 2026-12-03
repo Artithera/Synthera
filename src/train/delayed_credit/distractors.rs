@@ -18,11 +18,18 @@ fn filler(rng: &mut u64, size: usize, alphabet: &[u8]) -> Vec<u8> {
 }
 
 fn score(model: &Model, patterns: &[Vec<u8>]) -> (f64, f64) {
+    score_with_plasticity(model, patterns, false)
+}
+
+fn score_with_plasticity(model: &Model, patterns: &[Vec<u8>], adaptive: bool) -> (f64, f64) {
     let [mut bits, mut correct] = [0.0, 0.0];
     for distractors in patterns {
         // Every distractor sequence is reused unchanged for both possible cues.
         for cue in 0..=1 {
             let mut state = model.session();
+            if adaptive {
+                state.enable_plasticity();
+            }
             let mut input = START;
             for seen in std::iter::once(b'A' + cue)
                 .chain(distractors.iter().copied())
@@ -160,6 +167,37 @@ fn delayed_distractor_curriculum_report() {
                 ] {
                     let (bits, accuracy) = score(checkpoint, &patterns);
                     println!("{seed},{lag},{arm},{family},{PATTERNS},{bits:.6},{accuracy:.6}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "bounded frozen plasticity ablation; run explicitly in release mode"]
+fn delayed_plasticity_report() {
+    println!("seed,filler_bytes,filler,plasticity,conditional_reply_bits,reply_accuracy");
+    for seed in [73, 101, 199] {
+        let mut checkpoint = model(seed);
+        train_lag(&mut checkpoint, 2, &cue_order(seed, TRIALS));
+        train_with_filler(
+            &mut checkpoint,
+            &cue_order(seed + 200_000, TRIALS),
+            WITH_CUES,
+            seed + 700_000,
+        );
+
+        for size in [32, 128, 512] {
+            for (family, alphabet) in [("mixed", WITH_CUES), ("all-cues", b"ABAB")] {
+                let mut rng = seed + 1_100_000 + size as u64;
+                let patterns: Vec<_> = (0..PATTERNS)
+                    .map(|_| filler(&mut rng, size, alphabet))
+                    .collect();
+                // Same frozen checkpoint, initial state, and stream in both
+                // arms. No gradient steps and no persistent parameter changes.
+                for adaptive in [false, true] {
+                    let (bits, accuracy) = score_with_plasticity(&checkpoint, &patterns, adaptive);
+                    println!("{seed},{size},{family},{adaptive},{bits:.6},{accuracy:.6}");
                 }
             }
         }
