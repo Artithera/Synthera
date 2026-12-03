@@ -177,3 +177,57 @@ for seed in 73 101 199; do
   done
 done
 ```
+
+## Does a wider state help at the same data budget?
+
+Repeat the full-local arm at widths 8 and 32, keeping two groups (one active),
+32-byte training chunks, three seeds, learning rates, and byte ranges fixed.
+Both widths see 128 KiB of Shakespeare in the ordinary trainer and then
+64 KiB of Austen through local updates. The same four held-out extracts
+are scored with frozen weights and without session plasticity.
+
+| Width | Parameters | Saved bytes | Shakespeare original | Shakespeare additional | Austen original | Austen additional |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 9,106 | 36,476 | 5.03333 | 5.18548 | 4.60206 | 4.49644 |
+| 32 | 34,114 | 136,508 | 5.04987 | 5.20111 | 4.63551 | 4.53469 |
+
+Losses are mean bits per byte after adaptation. The wider model did not
+narrow the gap to the first-order baseline on the original Austen excerpt
+(3.54270 BPB). Top-1 accuracy was identical at the displayed precision for all
+four extracts. On this Linux CPU, median adaptation throughput over the three
+runs was 166 kB/s at width 8 and 88 kB/s at width 32.
+
+This compares widths under the same short training schedule, not at matched
+compute or after convergence. Training rates were not tuned for either width.
+In particular, these results are not evidence that greater capacity cannot
+help with more data or a different schedule. They do not support spending
+more memory on width alone for this short pilot.
+
+Use the same pinned inputs and binary variable `S` in a fresh directory:
+
+```bash
+set -e
+dd if=shakespeare of=source-train.txt bs=16384 count=8
+dd if=austen of=target-adapt.txt bs=16384 skip=4 count=4
+dd if=shakespeare of=source-holdout.txt bs=16384 skip=60 count=1
+dd if=shakespeare of=source-fresh.txt bs=16384 skip=42 count=1
+dd if=austen of=target-holdout.txt bs=16384 skip=12 count=1
+dd if=austen of=target-fresh.txt bs=16384 skip=28 count=1
+for width in 8 32; do
+  for seed in 73 101 199; do
+    d="$width-$seed"
+    mkdir "$d"
+    "$S" init --groups 2 --active 1 --width "$width" --chunk 32 \
+      --seed "$seed" --out "$d/init.synthera" > "$d/init.log"
+    "$S" train --model "$d/init.synthera" --data source-train.txt --epochs 1 \
+      --lr 0.04 --out "$d/base.synthera" > "$d/train.log"
+    "$S" adapt --model "$d/base.synthera" --data target-adapt.txt \
+      --lr 0.01 --out "$d/full.synthera" > "$d/adapt.log"
+    for mode in base full; do
+      for split in source-holdout source-fresh target-holdout target-fresh; do
+        "$S" eval --model "$d/$mode.synthera" --data "$split.txt" > "$d/$mode.$split"
+      done
+    done
+  done
+done
+```
