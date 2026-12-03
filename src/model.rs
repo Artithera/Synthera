@@ -89,6 +89,7 @@ impl Group {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OnlineUpdate {
     All,
+    ReadoutOnly,
     BiasOnly,
 }
 
@@ -265,7 +266,8 @@ impl Model {
     }
 
     /// Streaming control with the same prediction and fast traces as `adapt_step`.
-    /// `BiasOnly` leaves neuron weights and the router fixed.
+    /// `ReadoutOnly` updates the output projection and bias, leaving recurrent
+    /// weights and the router fixed. `BiasOnly` also freezes the projection.
     pub fn adapt_step_with_update(
         &mut self,
         session: &mut Session,
@@ -288,9 +290,10 @@ impl Model {
         error[observed as usize] -= 1.0;
         let width = self.config.width;
         let scale = ((self.config.active * width) as f32).sqrt().recip();
-        // Keep the forward trace identical in both conditions; only the update differs.
+        let update_recurrence = update == OnlineUpdate::All;
+        // Keep the forward trace identical in all modes; only the update differs.
         let cells = match update {
-            OnlineUpdate::All => trace.cells.as_slice(),
+            OnlineUpdate::All | OnlineUpdate::ReadoutOnly => trace.cells.as_slice(),
             OnlineUpdate::BiasOnly => &[],
         };
         // Negative cross entropy gradient at the readout. Each neuron receives
@@ -301,8 +304,13 @@ impl Model {
                 let mut signal = 0.0;
                 for (y, &delta) in error.iter().enumerate() {
                     let k = y * width + j;
-                    signal += delta * group.head[k];
+                    if update_recurrence {
+                        signal += delta * group.head[k];
+                    }
                     local_step(&mut group.head[k], lr, delta * cell.gain * scale * cell.new_v[j]);
+                }
+                if !update_recurrence {
+                    continue;
                 }
                 let electric = signal * cell.gain * scale;
                 // Local eligibility only: no backpropagation through time.
@@ -565,6 +573,46 @@ mod plasticity_tests {
         assert!(session.plasticity.is_some());
         for (adapted, original) in model.groups.iter().zip(&initial.groups) {
             assert_eq!(adapted.arrays(), original.arrays());
+        }
+    }
+
+    #[test]
+    fn readout_only_matches_full_projection_update_without_touching_recurrence() {
+        let initial = Model::new(Config {
+            groups: 2,
+            active: 1,
+            width: 4,
+            chunk: 1,
+            seed: 73,
+        })
+        .unwrap();
+        let mut full = initial.clone();
+        let mut readout = initial.clone();
+        let mut full_session = initial.session();
+        let mut readout_session = initial.session();
+
+        let all = full.adapt_step(&mut full_session, START, b'a', 0.04).unwrap();
+        let partial = readout
+            .adapt_step_with_update(&mut readout_session, START, b'a', 0.04, OnlineUpdate::ReadoutOnly)
+            .unwrap();
+        assert_eq!(all, partial);
+        assert_eq!(full.bias, readout.bias);
+        assert_ne!(initial.bias, readout.bias);
+        assert_eq!(initial.router, readout.router);
+        assert_eq!(readout.trained_bytes, 1);
+        assert!(initial
+            .groups
+            .iter()
+            .zip(&readout.groups)
+            .any(|(a, b)| a.head != b.head));
+        for ((original, updated), all) in
+            initial.groups.iter().zip(&readout.groups).zip(&full.groups)
+        {
+            assert_eq!(updated.head, all.head);
+            let [original_embed, _, original_recurrence @ ..] = original.arrays();
+            let [updated_embed, _, updated_recurrence @ ..] = updated.arrays();
+            assert_eq!(original_embed, updated_embed);
+            assert_eq!(original_recurrence, updated_recurrence);
         }
     }
 

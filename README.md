@@ -61,13 +61,15 @@ To test whether neuron-weight updates help beyond a simpler control, run
 `synthera adapt` twice from the same checkpoint with the same `--data` and
 `--lr`, using a different `--out` for each. Add `--bias-only` to the control
 run. It keeps the session-local plasticity and prediction path identical but
-learns only the 256 output biases. Both modes report scores before observing
+learns only the 256 output biases. Use `--readout-only` in a separate run to
+update both the output projection and biases while leaving the recurrent
+weights fixed. All modes report scores before observing
 each target byte; don't evaluate the written checkpoints on that same stream
 and call it held out.
 
 The synthetic transition-shift benchmark changes what byte tends to follow the
 previous one while keeping overall byte counts exactly balanced. It compares
-the three Synthera update modes from the same warmed state, plus a simple
+the four Synthera update modes from the same warmed state, plus a simple
 two-probability Markov control. All score each prediction before observing the
 target, and none is told when the shift happens.
 

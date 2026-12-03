@@ -131,6 +131,7 @@ fn main() -> Result<()> {
             for (mode, update) in [
                 ("session-only", None),
                 ("bias-only", Some(OnlineUpdate::BiasOnly)),
+                ("readout-only", Some(OnlineUpdate::ReadoutOnly)),
                 ("full", Some(OnlineUpdate::All)),
             ] {
                 let (first, last) = score(
