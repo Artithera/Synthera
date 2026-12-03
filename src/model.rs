@@ -85,6 +85,13 @@ impl Group {
     }
 }
 
+/// Select which weights a streaming observation may update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnlineUpdate {
+    All,
+    BiasOnly,
+}
+
 #[derive(Clone)]
 pub struct Model {
     pub config: Config,
@@ -254,6 +261,19 @@ impl Model {
     /// The permanent parameters can be saved in an ordinary v3 checkpoint.
     pub fn adapt_step(&mut self, session: &mut Session, input: u16, observed: u8,
                       lr: f32) -> Result<[f32; VOCAB]> {
+        self.adapt_step_with_update(session, input, observed, lr, OnlineUpdate::All)
+    }
+
+    /// Streaming control with the same prediction and fast traces as `adapt_step`.
+    /// `BiasOnly` leaves neuron weights and the router fixed.
+    pub fn adapt_step_with_update(
+        &mut self,
+        session: &mut Session,
+        input: u16,
+        observed: u8,
+        lr: f32,
+        update: OnlineUpdate,
+    ) -> Result<[f32; VOCAB]> {
         if !(lr.is_finite() && lr > 0.0 && lr <= 0.1) {
             return Err("online learning rate must be in (0, 0.1]".into());
         }
@@ -268,9 +288,14 @@ impl Model {
         error[observed as usize] -= 1.0;
         let width = self.config.width;
         let scale = ((self.config.active * width) as f32).sqrt().recip();
+        // Keep the forward trace identical in both conditions; only the update differs.
+        let cells = match update {
+            OnlineUpdate::All => trace.cells.as_slice(),
+            OnlineUpdate::BiasOnly => &[],
+        };
         // Negative cross entropy gradient at the readout. Each neuron receives
         // its own teaching signal through its existing readout synapses.
-        for cell in &trace.cells {
+        for cell in cells {
             let group = &mut self.groups[cell.index];
             for j in 0..width {
                 let mut signal = 0.0;
@@ -509,6 +534,38 @@ mod plasticity_tests {
         assert!(p.excitability.iter().all(|x| x.abs() <= 0.2));
         assert!(p.lateral.iter().all(|x| x.abs() <= 0.25));
         assert!(b.plasticity.is_none());
+    }
+
+    #[test]
+    fn bias_only_adaptation_changes_no_neuron_or_router_weights() {
+        let cfg = Config {
+            groups: 2,
+            active: 1,
+            width: 4,
+            chunk: 1,
+            seed: 73,
+        };
+        let initial = Model::new(cfg).unwrap();
+        let mut model = initial.clone();
+        let mut session = model.session();
+        let mut reference = initial.session();
+        reference.enable_plasticity();
+        let expected_first = initial.predict(&mut reference, START);
+        for (index, &observed) in b"abracadabra".iter().enumerate() {
+            let probabilities = model
+                .adapt_step_with_update(&mut session, START, observed, 0.01, OnlineUpdate::BiasOnly)
+                .unwrap();
+            if index == 0 {
+                assert_eq!(probabilities, expected_first);
+            }
+        }
+        assert_ne!(model.bias, initial.bias);
+        assert_eq!(model.router, initial.router);
+        assert_eq!(model.trained_bytes, 11);
+        assert!(session.plasticity.is_some());
+        for (adapted, original) in model.groups.iter().zip(&initial.groups) {
+            assert_eq!(adapted.arrays(), original.arrays());
+        }
     }
 
     #[test]

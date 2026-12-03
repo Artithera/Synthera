@@ -57,6 +57,14 @@ in both runs. Compare bits per byte, accuracy, and evaluation throughput.
 This tests transient plasticity, not the persistent weight updates from
 `synthera adapt`.
 
+To test whether neuron-weight updates help beyond a simpler control, run
+`synthera adapt` twice from the same checkpoint with the same `--data` and
+`--lr`, using a different `--out` for each. Add `--bias-only` to the control
+run. It keeps the session-local plasticity and prediction path identical but
+learns only the 256 output biases. Both modes report scores before observing
+each target byte; don't evaluate the written checkpoints on that same stream
+and call it held out.
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
