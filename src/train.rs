@@ -420,6 +420,32 @@ pub fn train_with_events(
     Ok(metrics)
 }
 
+/// Streaming online learning. Predictions are scored before each observed byte
+/// changes the model, and fast traces are reset at each file boundary.
+pub fn adapt(model: &mut Model, path: &Path, lr: f32) -> Result<Metrics> {
+    let files = corpus_files(path)?;
+    let start = Instant::now();
+    let mut metrics = Metrics::default();
+    for file in files {
+        let mut reader = BufReader::new(File::open(file)?);
+        let mut session = model.session();
+        let mut input = START;
+        let mut buffer = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 { break; }
+            for &target in &buffer[..n] {
+                let probabilities = model.adapt_step(&mut session, input, target, lr)?;
+                metrics.record(&probabilities, target);
+                input = target as u16;
+            }
+        }
+    }
+    if metrics.bytes == 0 { return Err("corpus contains zero bytes".into()); }
+    metrics.elapsed = start.elapsed();
+    Ok(metrics)
+}
+
 pub trait Predictor {
     fn new_session(&self) -> Session;
     fn next(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]>;
@@ -500,10 +526,20 @@ pub(crate) fn sample(probabilities: &[f32; VOCAB], temperature: f32, rng: &mut c
 pub fn generate(model: &mut LazyModel, prompt: &[u8], length: usize, temperature: f32, seed: u64)
     -> Result<Vec<u8>>
 {
+    generate_with_plasticity(model, prompt, length, temperature, seed, false)
+}
+
+/// Optional session-local adaptation during generation. No permanent weights
+/// are modified, and sampled bytes are not used as supervised targets.
+pub fn generate_with_plasticity(model: &mut LazyModel, prompt: &[u8], length: usize,
+                                temperature: f32, seed: u64, plasticity: bool)
+    -> Result<Vec<u8>>
+{
     if !temperature.is_finite() || temperature < 0.0 || temperature > 10.0 {
         return Err("temperature must be between 0 and 10".into());
     }
     let mut session = model.session();
+    if plasticity { session.enable_plasticity(); }
     let mut next = model.predict(&mut session, START)?;
     for &byte in prompt {
         session.observe(&next, byte);
