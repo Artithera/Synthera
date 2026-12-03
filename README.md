@@ -65,6 +65,21 @@ learns only the 256 output biases. Both modes report scores before observing
 each target byte; don't evaluate the written checkpoints on that same stream
 and call it held out.
 
+The synthetic transition-shift benchmark changes what byte tends to follow the
+previous one while keeping overall byte counts exactly balanced. It compares
+the three Synthera update modes from the same warmed state, plus a simple
+two-probability Markov control. All score each prediction before observing the
+target, and none is told when the shift happens.
+
+```bash
+cargo run --locked --release --example transition_shift
+```
+
+The CSV covers both shift directions and shows bits per byte in the last 1,024
+bytes before the shift and the first and last 1,024 bytes after it. A predictor
+that assigns 50% to each of the two known bytes scores exactly 1 bit per byte.
+This is a short-range synthetic check, not a language modeling result.
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
