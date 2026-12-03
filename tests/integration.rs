@@ -169,3 +169,49 @@ fn training_callbacks_keep_four_kib_cancellation() {
     assert_eq!(model.trained_bytes, 4096);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn session_plasticity_eval_scores_before_observe_and_resets_between_files() {
+    use synthera::train::{evaluate_session_plasticity, Metrics};
+
+    let root = workspace("session-plasticity-eval");
+    let corpus = root.join("validation");
+    fs::create_dir(&corpus).unwrap();
+    let data = b"held-out bytes with repeated held-out bytes";
+    fs::write(corpus.join("a.txt"), data).unwrap();
+    fs::write(corpus.join("b.txt"), data).unwrap();
+
+    let checkpoint = root.join("seed.synthera");
+    Model::new(small_config()).unwrap().save(&checkpoint).unwrap();
+    let mut model = LazyModel::load(&checkpoint, 2).unwrap();
+    let frozen_before = evaluate(&mut model, &corpus).unwrap();
+    let adaptive = evaluate_session_plasticity(&mut model, &corpus).unwrap();
+    let frozen_after = evaluate(&mut model, &corpus).unwrap();
+
+    let mut expected = Metrics::default();
+    for _ in 0..2 {
+        let mut session = model.session();
+        session.enable_plasticity();
+        let mut input = START;
+        for &byte in data {
+            let probabilities = model.predict(&mut session, input).unwrap();
+            expected.record(&probabilities, byte);
+            session.observe(&probabilities, byte);
+            input = u16::from(byte);
+        }
+    }
+    assert_eq!(adaptive.bytes, (data.len() * 2) as u64);
+    assert_eq!(
+        adaptive.negative_log_likelihood,
+        expected.negative_log_likelihood
+    );
+    assert_ne!(
+        adaptive.negative_log_likelihood,
+        frozen_before.negative_log_likelihood
+    );
+    assert_eq!(
+        frozen_after.negative_log_likelihood,
+        frozen_before.negative_log_likelihood
+    );
+    fs::remove_dir_all(root).unwrap();
+}

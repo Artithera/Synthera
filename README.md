@@ -41,6 +41,22 @@ cargo run --release --bin synthera -- generate --model trained.synthera --prompt
 cargo run --release --bin synthera -- benchmark --train data/train --eval data/validation --epochs 1 --out benchmark.csv
 ```
 
+### Session-local plasticity comparison
+
+Run both modes on the same checkpoint and validation files:
+
+```bash
+cargo run --release --bin synthera -- eval --model experiments/first/checkpoint.synthera --data experiments/first/validation.txt
+cargo run --release --bin synthera -- eval --model experiments/first/checkpoint.synthera --data experiments/first/validation.txt --adaptive
+```
+
+The only switch is session-local plasticity. The evaluator scores each byte
+before revealing it to the session, resets all session state at each file
+boundary, and never updates persistent weights. Use identical file boundaries
+in both runs. Compare bits per byte, accuracy, and evaluation throughput.
+This tests transient plasticity, not the persistent weight updates from
+`synthera adapt`.
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.

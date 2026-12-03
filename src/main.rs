@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use synthera::model::{Config, LazyModel, Model};
 use synthera::corpus::{DownloadOptions, prepare};
-use synthera::train::{active_fraction, estimated_peak_rss_bytes, adapt, evaluate, generate_with_plasticity, train_with_events, Metrics, TrainingEvent};
+use synthera::train::{
+    active_fraction, adapt, estimated_peak_rss_bytes, evaluate, evaluate_session_plasticity,
+    generate_with_plasticity, train_with_events, Metrics, TrainingEvent,
+};
 use synthera::Result;
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -81,7 +84,7 @@ Usage:
   synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73]
   synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
   synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01]
-  synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2]
+  synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2] [--adaptive]
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
   synthera inspect --model trained.synthera
   synthera corpus --dataset all [--data data --max-train-mib 16]
@@ -140,8 +143,14 @@ fn run(args: &[String]) -> Result<()> {
             let probe = LazyModel::load(path, 1)?;
             let cache: usize = number(args, "--cache-groups", probe.config.active)?;
             let mut model = LazyModel::load(path, cache)?;
-            let stats = evaluate(&mut model, Path::new(required(args, "--data")?))?;
-            report("heldout", &stats);
+            let data = Path::new(required(args, "--data")?);
+            if args.iter().any(|arg| arg == "--adaptive") {
+                let stats = evaluate_session_plasticity(&mut model, data)?;
+                report("heldout/session-plasticity", &stats);
+            } else {
+                let stats = evaluate(&mut model, data)?;
+                report("heldout", &stats);
+            }
             println!("resident_groups={} of {} model_bytes={}",
                      model.resident_groups(), model.config.groups, model.file_bytes);
         }
