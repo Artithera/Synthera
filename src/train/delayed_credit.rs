@@ -175,3 +175,6 @@ fn delayed_curriculum_report() {
         }
     }
 }
+
+#[path = "delayed_credit/distractors.rs"]
+mod distractors;

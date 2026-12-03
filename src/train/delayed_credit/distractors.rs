@@ -1,0 +1,110 @@
+use super::{cue_order, model, train_lag, Model, START, TRIALS};
+
+const PATTERNS: usize = 64;
+const PUNCTUATION: &[u8; 4] = b".,;~";
+const WITH_CUES: &[u8; 4] = b".,AB";
+
+fn next(rng: &mut u64) -> u64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    *rng
+}
+
+fn filler(rng: &mut u64, size: usize, alphabet: &[u8]) -> Vec<u8> {
+    (0..size)
+        .map(|_| alphabet[(next(rng) % alphabet.len() as u64) as usize])
+        .collect()
+}
+
+fn score(model: &Model, patterns: &[Vec<u8>]) -> (f64, f64) {
+    let [mut bits, mut correct] = [0.0, 0.0];
+    for distractors in patterns {
+        // Every distractor sequence is reused unchanged for both possible cues.
+        for cue in 0..=1 {
+            let mut state = model.session();
+            let mut input = START;
+            for seen in std::iter::once(b'A' + cue)
+                .chain(distractors.iter().copied())
+                .chain([b'?'])
+            {
+                let prediction = model.predict(&mut state, input);
+                state.observe(&prediction, seen);
+                input = u16::from(seen);
+            }
+            let prediction = model.predict(&mut state, input);
+            let actual = f64::from(prediction[usize::from(b'0' + cue)]);
+            let other = f64::from(prediction[usize::from(b'1' - cue)]);
+            let total = actual + other;
+            let p = if total > 0.0 { actual / total } else { 0.5 };
+            bits -= p.max(1e-30).log2();
+            correct += match actual.total_cmp(&other) {
+                std::cmp::Ordering::Greater => 1.0,
+                std::cmp::Ordering::Equal => 0.5,
+                std::cmp::Ordering::Less => 0.0,
+            };
+        }
+    }
+    let count = (2 * patterns.len()) as f64;
+    (bits / count, correct / count)
+}
+
+#[test]
+fn frozen_dot_probe_reproduces_the_fixed_filler_evaluator() {
+    let model = model(73);
+    for lag in [2, 5, 17] {
+        let expected = super::eval(&model, lag);
+        assert_eq!(score(&model, &[vec![b'.'; lag - 2]]), expected);
+    }
+}
+
+#[test]
+fn mixed_filler_is_seeded_and_stays_within_its_alphabet() {
+    let a = filler(&mut 73, 64, PUNCTUATION);
+    let b = filler(&mut 73, 64, PUNCTUATION);
+    let c = filler(&mut 73, 64, WITH_CUES);
+    assert_eq!(a, b);
+    assert!(PUNCTUATION.iter().all(|x| a.contains(x)));
+    for (&punct, &cue) in a.iter().zip(&c) {
+        assert_eq!(
+            PUNCTUATION.iter().position(|&x| x == punct),
+            WITH_CUES.iter().position(|&x| x == cue)
+        );
+    }
+}
+
+#[test]
+#[ignore = "bounded frozen distractor probe; run explicitly in release mode"]
+fn delayed_distractor_report() {
+    println!("seed,lag,filler_family,pattern_draws,conditional_reply_bits,reply_accuracy");
+    for seed in [73, 101, 199] {
+        let mut model = model(seed);
+        train_lag(&mut model, 2, &cue_order(seed, TRIALS));
+        for lag in [5, 17, 33] {
+            let size = lag - 2;
+            let dots = [vec![b'.'; size]];
+            let repeat: Vec<_> = PUNCTUATION.iter().map(|&p| vec![p; size]).collect();
+            let sample = |alphabet: &[u8]| -> Vec<_> {
+                // Use matched random choices in the two mixed families.
+                let mut rng = 100_000 + seed + lag as u64;
+                (0..PATTERNS)
+                    .map(|_| filler(&mut rng, size, alphabet))
+                    .collect()
+            };
+            let punctuation = sample(PUNCTUATION);
+            let cues = sample(WITH_CUES);
+            for (name, patterns) in [
+                ("dots", dots.as_slice()),
+                ("other-repeats", &repeat[1..]),
+                ("mixed-punctuation", punctuation.as_slice()),
+                ("cue-interference", cues.as_slice()),
+            ] {
+                let (bits, accuracy) = score(&model, patterns);
+                println!(
+                    "{seed},{lag},{name},{},{bits:.6},{accuracy:.6}",
+                    patterns.len()
+                );
+            }
+        }
+    }
+}

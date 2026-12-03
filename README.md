@@ -120,6 +120,16 @@ target-delay recall before the switch and whether short-delay recall persists.
 cargo test --locked --release --lib delayed_curriculum_report -- --ignored --nocapture
 ```
 
+The frozen distractor report checks whether short-gap training transfers
+when the filler changes. It compares repeated dots, other repeated punctuation,
+mixed punctuation, and distractors that can contain the cue symbols themselves.
+Each filler sequence is scored for both cues, with the original cue (the first
+byte) defining the answer and no evaluation-time training.
+
+```bash
+cargo test --locked --release --lib delayed_distractor_report -- --ignored --nocapture
+```
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
