@@ -118,3 +118,62 @@ deterministic, and this comparison matches input byte budgets and file splits,
 not model capacity, memory, or optimization. Its dense table alone takes
 514 KiB. This result sets a reference for this small pilot, not a conclusion
 about larger recurrent models.
+
+## Equal-byte check: local updates versus ordinary training
+
+Starting from the same Shakespeare checkpoints, continue once over the same
+64 KiB Austen file. Compare the full online update to the ordinary truncated
+backpropagation-through-time (BPTT) trainer at 0.01 (the online rate) and 0.04
+(the ordinary trainer's default). Evaluate two disjoint held-out excerpts per
+book, using the original split and one additional 16 KiB excerpt per book.
+
+| Austen continuation | Shakespeare original | Austen original | Shakespeare additional | Austen additional |
+| --- | ---: | ---: | ---: | ---: |
+| None | 5.12603 | 5.01346 | 5.24711 | 4.91759 |
+| BPTT, learning rate 0.01 | 5.09577 | 4.93999 | 5.21968 | 4.83948 |
+| BPTT, learning rate 0.04 | 5.04997 | 4.80790 | 5.18069 | 4.70353 |
+| Full local update, learning rate 0.01 | 5.03333 | 4.60206 | 5.18548 | 4.49644 |
+
+Cells are mean BPB across the three seeds. The local update beat both tested
+BPTT settings for every seed on both Austen excerpts. Compared with BPTT
+at 0.04, the advantage was about 0.21 BPB on each Austen excerpt. The
+Shakespeare results were close and did not consistently favor either
+method. On one Linux CPU environment, training-only timers reported roughly
+168–171 kB/s for local updates and 127–140 kB/s across the BPTT runs; these
+short samples are not a general performance benchmark.
+
+This compares training strategies at the same data budget, not the same
+update budget: local adaptation updates after each of 65,536 bytes and enables
+session plasticity, whereas the ordinary trainer takes 2,048 averaged
+updates using 32-byte chunks with plasticity off. All evaluation is frozen
+with plasticity off. The comparison neither isolates temporal credit nor
+rules out better BPTT settings. The first-order baseline above still beats
+both strategies on the original Austen excerpt.
+
+After running the initial pilot, reuse its files and checkpoints with the
+same CLI variable `S`:
+
+```bash
+set -e
+for seed in 73 101 199; do
+  for lr in 0.01 0.04; do
+    "$S" train --model "$seed/base.synthera" --data target-adapt.txt \
+      --out "$seed/bptt-$lr.synthera" --epochs 1 --lr "$lr" \
+      > "$seed/bptt-$lr.train"
+    for corpus in source target; do
+      "$S" eval --model "$seed/bptt-$lr.synthera" \
+        --data "$corpus-holdout.txt" > "$seed/bptt-$lr.$corpus"
+    done
+  done
+done
+dd if=shakespeare of=source-fresh.txt bs=16384 skip=42 count=1
+dd if=austen of=target-fresh.txt bs=16384 skip=28 count=1
+for seed in 73 101 199; do
+  for mode in base full bptt-0.01 bptt-0.04; do
+    for corpus in source target; do
+      "$S" eval --model "$seed/$mode.synthera" \
+        --data "$corpus-fresh.txt" > "$seed/$mode.$corpus-fresh"
+    done
+  done
+done
+```
