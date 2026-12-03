@@ -84,3 +84,37 @@ done
 Summarize the `heldout:` rows, not the prequential adaptation scores.
 Do not use the held-out ranges for training, adaptation, or selecting
 hyperparameters.
+
+## First-order byte reference
+
+Fit a simple table of next-byte counts given the preceding byte, plus a
+separate start-of-file row. Each row is smoothed with 16 pseudo-observations
+distributed according to the add-one-smoothed training unigram. It never
+updates on held-out bytes. For the continuation arms it pools counts from both
+training files without counting an artificial transition across their boundary.
+
+From the repository, build with
+`cargo build --locked --release --example byte_bigram`. Use the experiment
+directory and files above, with `B` set to that executable:
+
+```bash
+for held_out in source-holdout.txt target-holdout.txt; do
+  "$B" "$held_out" source-train.txt
+  "$B" "$held_out" source-train.txt source-adapt.txt
+  "$B" "$held_out" source-train.txt target-adapt.txt
+done
+```
+
+| Bytes used to fit the reference | Shakespeare BPB | Austen BPB |
+| --- | ---: | ---: |
+| Shakespeare train only, 128 KiB | 3.82106 | 4.38188 |
+| Shakespeare train + Shakespeare continuation, 192 KiB | 3.74039 | 4.40113 |
+| Shakespeare train + Austen continuation, 192 KiB | 3.83735 | 3.54270 |
+
+On this split and model configuration the first-order reference with the same
+two training excerpts beats the full recurrent update on held-out Austen:
+3.54 vs. 4.60 BPB and 27.37% vs. 15.59% top-1 accuracy. The reference is
+deterministic, and this comparison matches input byte budgets and file splits,
+not model capacity, memory, or optimization. Its dense table alone takes
+514 KiB. This result sets a reference for this small pilot, not a conclusion
+about larger recurrent models.
