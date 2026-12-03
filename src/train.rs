@@ -6,7 +6,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::model::{Config, Group, LazyModel, Model, Session, Trace, VOCAB, START};
+use crate::model::{Config, Group, LazyModel, Model, OnlineUpdate, Session, Trace, VOCAB, START};
 use crate::Result;
 
 #[derive(Clone, Default, Debug)]
@@ -423,6 +423,16 @@ pub fn train_with_events(
 /// Streaming online learning. Predictions are scored before each observed byte
 /// changes the model, and fast traces are reset at each file boundary.
 pub fn adapt(model: &mut Model, path: &Path, lr: f32) -> Result<Metrics> {
+    adapt_with_update(model, path, lr, OnlineUpdate::All)
+}
+
+/// Streaming evaluation with a specified weight update rule.
+pub fn adapt_with_update(
+    model: &mut Model,
+    path: &Path,
+    lr: f32,
+    update: OnlineUpdate,
+) -> Result<Metrics> {
     let files = corpus_files(path)?;
     let start = Instant::now();
     let mut metrics = Metrics::default();
@@ -435,7 +445,7 @@ pub fn adapt(model: &mut Model, path: &Path, lr: f32) -> Result<Metrics> {
             let n = reader.read(&mut buffer)?;
             if n == 0 { break; }
             for &target in &buffer[..n] {
-                let probabilities = model.adapt_step(&mut session, input, target, lr)?;
+                let probabilities = model.adapt_step_with_update(&mut session, input, target, lr, update)?;
                 metrics.record(&probabilities, target);
                 input = target as u16;
             }
