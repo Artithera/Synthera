@@ -108,3 +108,60 @@ fn delayed_distractor_report() {
         }
     }
 }
+
+/// Continue training the production sequence objective on short random fillers.
+fn train_with_filler(model: &mut Model, cues: &[u8], alphabet: &[u8], mut rng: u64) {
+    for &cue in cues {
+        let distractors = filler(&mut rng, 3, alphabet);
+        let mut session = model.session();
+        let mut input = START;
+        let window: Vec<_> = std::iter::once(b'A' + cue)
+            .chain(distractors)
+            .chain([b'?', b'0' + cue])
+            .map(|target| {
+                let trace = model.trace(&mut session, input, target);
+                session.observe(&trace.probabilities, target);
+                input = u16::from(target);
+                trace
+            })
+            .collect();
+        super::update_with_temporal_credit::<true>(model, &window, super::LR).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "bounded short distractor curriculum; run explicitly in release mode"]
+fn delayed_distractor_curriculum_report() {
+    println!(
+        "seed,lag,continuation,test_filler,pattern_draws,conditional_reply_bits,reply_accuracy"
+    );
+    for seed in [73, 101, 199] {
+        let mut initial = model(seed);
+        train_lag(&mut initial, 2, &cue_order(seed, TRIALS));
+        let cues = cue_order(seed + 200_000, TRIALS);
+        let mut punctuation = initial.clone();
+        let mut competing = initial.clone();
+        // Same cue order, lengths, updates, and random indices. Only two
+        // symbols in the continuation alphabet differ between the arms.
+        train_with_filler(&mut punctuation, &cues, PUNCTUATION, seed + 700_000);
+        train_with_filler(&mut competing, &cues, WITH_CUES, seed + 700_000);
+        for lag in [5, 17, 33] {
+            for (family, alphabet) in [("punctuation", PUNCTUATION), ("with-cues", WITH_CUES)] {
+                // At lag 5, fresh draws share the finite support of training.
+                // Longer sequences are strictly outside the training lengths.
+                let mut rng = seed + 900_000 + lag as u64;
+                let patterns: Vec<_> = (0..PATTERNS)
+                    .map(|_| filler(&mut rng, lag - 2, alphabet))
+                    .collect();
+                for (arm, checkpoint) in [
+                    ("none", &initial),
+                    ("punctuation", &punctuation),
+                    ("with-cues", &competing),
+                ] {
+                    let (bits, accuracy) = score(checkpoint, &patterns);
+                    println!("{seed},{lag},{arm},{family},{PATTERNS},{bits:.6},{accuracy:.6}");
+                }
+            }
+        }
+    }
+}
