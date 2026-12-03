@@ -83,7 +83,7 @@ fn help() {
 Usage:
   synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73]
   synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
-  synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01] [--bias-only]
+  synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01] [--bias-only|--readout-only]
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2] [--adaptive]
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
   synthera inspect --model trained.synthera
@@ -132,10 +132,13 @@ fn run(args: &[String]) -> Result<()> {
         "adapt" => {
             let mut model = Model::load(Path::new(required(args, "--model")?))?;
             let out = Path::new(required(args, "--out")?);
-            let (update, label) = if args.iter().any(|arg| arg == "--bias-only") {
-                (OnlineUpdate::BiasOnly, "online/prequential-bias-only")
-            } else {
-                (OnlineUpdate::All, "online/prequential")
+            let bias_only = args.iter().any(|arg| arg == "--bias-only");
+            let readout_only = args.iter().any(|arg| arg == "--readout-only");
+            let (update, label) = match (bias_only, readout_only) {
+                (true, true) => return Err("choose either --bias-only or --readout-only".into()),
+                (true, false) => (OnlineUpdate::BiasOnly, "online/prequential-bias-only"),
+                (false, true) => (OnlineUpdate::ReadoutOnly, "online/prequential-readout-only"),
+                (false, false) => (OnlineUpdate::All, "online/prequential"),
             };
             let stats = adapt_with_update(
                 &mut model,
