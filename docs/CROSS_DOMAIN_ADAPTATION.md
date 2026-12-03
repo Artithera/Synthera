@@ -115,9 +115,9 @@ On this split and model configuration the first-order reference with the same
 two training excerpts beats the full recurrent update on held-out Austen:
 3.54 vs. 4.60 BPB and 27.37% vs. 15.59% top-1 accuracy. The reference is
 deterministic, and this comparison matches input byte budgets and file splits,
-not model capacity, memory, or optimization. Its dense table alone takes
-514 KiB. This result sets a reference for this small pilot, not a conclusion
-about larger recurrent models.
+not model capacity, memory, or optimization. The original dense count table
+used 514 KiB; see the compact replacement below. This result sets a reference
+for this small pilot, not a conclusion about larger recurrent models.
 
 ## Equal-byte check: local updates versus ordinary training
 
@@ -444,3 +444,18 @@ done
 
 The command rejects repeated calibration or test paths across splits.
 Callers must also ensure byte ranges do not overlap across distinct files.
+
+### Count-table memory
+
+The example now stores only observed transitions in each row, switching
+a row to dense counts if it sees more than 128 distinct next bytes.
+The counts, probabilities, and smoothing are unchanged. On these inputs,
+the count table's retained heap storage fell from 526,336 bytes to 32,920
+bytes (Shakespeare + Austen) and 33,240 bytes (Shakespeare + Doyle).
+The standalone scores, blend weights and blended scores matched the
+original table on both excerpts per author in a before/after check.
+
+The output field `table_heap_bytes` counts reserved row storage including
+spare vector capacity. It excludes fixed-size totals, allocator overhead,
+temporary buffers and the recurrent model. This is an allocation-size
+comparison, not peak process memory or a throughput claim.
