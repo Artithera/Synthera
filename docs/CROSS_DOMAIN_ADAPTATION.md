@@ -288,3 +288,40 @@ for seed in 73 101 199; do
   done
 done
 ```
+
+## Can calibration explain the remaining loss gap?
+
+Fit a single temperature per checkpoint on a separate 16 KiB Austen
+calibration extract. Temperature only rescales the output probabilities;
+the recurrent state receives the original predictions and the checkpoint
+is not modified. It cannot change the top-1 choice. The example selects the
+lowest calibration BPB in a fixed grid of 0.60, 0.75, 0.90, 1.00, 1.10,
+1.25, 1.50, 1.75, and 2.00, preferring the neutral setting on ties. It does
+not try temperatures on the test extracts before selecting one.
+
+Before any Austen adaptation, all three seeds selected 0.90, improving
+held-out loss by mean 0.056 and 0.066 BPB on the two Austen extracts.
+After twelve passes, all three selected 1.00, leaving both test results
+unchanged. The tested global rescaling does not explain away the remaining
+gap to the first-order reference. This is one calibration split and a
+coarse grid, not proof of perfect calibration or a test of context-specific
+calibration.
+
+Build with `cargo build --locked --release --example calibrate_bytes`.
+After the replay experiment, set `C` to the example binary and run in the
+experiment directory:
+
+```bash
+dd if=austen of=target-calibration.txt bs=16384 skip=20 count=1
+for seed in 73 101 199; do
+  for pass in 0 12; do
+    "$C" "$seed/pass-$pass.synthera" target-calibration.txt \
+      target-holdout.txt target-fresh.txt
+  done
+done
+```
+
+Calibration uses bytes starting at offset 327,680. These do not intersect
+the adaptation excerpt or either test excerpt. The executable rejects
+reusing the same resolved path, but the caller must also ensure that
+different files do not copy or overlap the same corpus bytes.
