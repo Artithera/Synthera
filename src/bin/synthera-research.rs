@@ -3,6 +3,9 @@
 use std::{collections::{HashMap, HashSet}, env, fs, fs::OpenOptions, io::Write, path::{Path, PathBuf}, time::Instant};
 use synthera::{hash::Sha256, model::{Config, Model}, train::{estimated_peak_rss_bytes, evaluate, train}, Result};
 
+#[path = "research/unigram.rs"]
+mod unigram;
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2).find(|a| a[0] == name).map(|a| a[1].as_str())
 }
@@ -95,6 +98,10 @@ fn execute(args: &[String]) -> Result<()> {
     if bytes.len() < total {
         return Err(format!("source has {} bytes but requires {total}", bytes.len()).into());
     }
+    let unigram_bpb = unigram::validation_bpb(
+        &bytes[..train_bytes],
+        &bytes[train_bytes..train_bytes + heldout_bytes],
+    );
     let settings = format!("research-v1/{cfg:?}/{mode}/{train_bytes}/{heldout_bytes}/{segment_bytes}/{lr}");
     let signature = fingerprint(&bytes[..total], &settings);
     let order = ordering(&bytes[..train_bytes], segment_bytes, mode, cfg.seed)?;
@@ -178,7 +185,7 @@ fn execute(args: &[String]) -> Result<()> {
     fs::write(out.join("progress.txt"), format!(
         "signature={signature}\nsteps={completed}\nbest_validation_bpb={best_bpb:.10}\nmode={mode}\ntrained_bytes={}\n", model.trained_bytes))?;
     let summary = format!(
-        "SESF experiment\nmode={mode}\ngroups={}\nactive={}\nparameters={}\nsteps={completed}/{max_steps}\ntrained_bytes={}\nbest_validation_bpb={best_bpb:.7}\nlast_step_bytes_per_second={rate:.2}\nwall_seconds={:.2}\npeak_process_rss_bytes={}\n",
+        "SESF experiment\nmode={mode}\ngroups={}\nactive={}\nparameters={}\nsteps={completed}/{max_steps}\ntrained_bytes={}\nbest_validation_bpb={best_bpb:.7}\nuniform_validation_bpb=8.0000000\nunigram_validation_bpb={unigram_bpb:.7}\nlast_step_bytes_per_second={rate:.2}\nwall_seconds={:.2}\npeak_process_rss_bytes={}\n",
         cfg.groups, cfg.active, cfg.parameter_count(), model.trained_bytes,
         started.elapsed().as_secs_f64(), estimated_peak_rss_bytes().unwrap_or(0));
     fs::write(out.join("summary.txt"), &summary)?;
@@ -234,6 +241,19 @@ mod tests {
             fs::read(root.join("continued/checkpoint.synthera")).unwrap(),
             fs::read(root.join("full/checkpoint.synthera")).unwrap(),
         );
+        let first = fs::read_to_string(root.join("first/summary.txt")).unwrap();
+        let full = fs::read_to_string(root.join("full/summary.txt")).unwrap();
+        assert!(first
+            .lines()
+            .any(|line| line == "uniform_validation_bpb=8.0000000"));
+        let unigram_line = |summary: &str| {
+            summary
+                .lines()
+                .find(|line| line.starts_with("unigram_validation_bpb="))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(unigram_line(&first), unigram_line(&full));
         fs::remove_dir_all(root).unwrap();
     }
 }

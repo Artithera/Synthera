@@ -32,6 +32,15 @@ cargo run --release --bin synthera-research -- --source path/to/input.txt --out 
 
 In GitHub Actions, `workflow_dispatch` accepts an optional `resume_run_id`, `max_steps` override and a restart flag. By default, subsequent workflow runs automatically retrieve the latest completed artifact and train 256 additional steps, stopping at four corpus passes. If the artifact has expired, a new experiment starts. Artifacts expire after fourteen days. The repository is **private**, so hosted runner usage draws from finite included GitHub Actions minutes; it is not unlimited free computing. No paid GPU or external AI service is used.
 
+## Context-free validation references
+
+Each fresh or resumed run writes two reference losses to `summary.txt`: a uniform
+byte model (8 BPB) and an add-one-smoothed unigram model. The unigram fits byte
+counts on the full training split once and scores the same validation bytes as
+SESF. Neither reference reads the sealed test split. The unigram sees all
+training bytes even in early SESF runs, so it is a simple context-free reference,
+not a compute- or training-step-matched comparison.
+
 ## What these tests do and do not establish
 
 - Compare heldout bits per byte, byte accuracy, throughput, process peak RSS and elapsed seconds. Higher speed without better validation is not necessarily better learning.
