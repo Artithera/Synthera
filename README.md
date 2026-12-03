@@ -66,6 +66,8 @@ update both the output projection and biases while leaving the recurrent
 weights fixed. All modes report scores before observing
 each target byte; don't evaluate the written checkpoints on that same stream
 and call it held out.
+See [the Shakespeare-to-Austen pilot](docs/CROSS_DOMAIN_ADAPTATION.md) for a
+reproducible held-out comparison with a same-source continuation control.
 
 The synthetic transition-shift benchmark changes what byte tends to follow the
 previous one while keeping overall byte counts exactly balanced. It compares
