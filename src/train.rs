@@ -176,6 +176,16 @@ pub fn corpus_files(path: &Path) -> Result<Vec<PathBuf>> {
 /// Actual supervised truncated backpropagation through electrical, chemical,
 /// protein and shared relay state. Hard top-k assignment and surprise are stop-gradient.
 fn update(model: &mut Model, window: &[Trace], learning_rate: f32) -> Option<f64> {
+    update_with_temporal_credit::<true>(model, window, learning_rate)
+}
+
+// Keeping this a const parameter leaves the production update specialized to
+// BPTT. The false specialization is used by the matched research control.
+fn update_with_temporal_credit<const THROUGH_TIME: bool>(
+    model: &mut Model,
+    window: &[Trace],
+    learning_rate: f32,
+) -> Option<f64> {
     if window.is_empty() { return None; }
     let cfg = &model.config;
     let width = cfg.width;
@@ -191,6 +201,14 @@ fn update(model: &mut Model, window: &[Trace], learning_rate: f32) -> Option<f64
     let mut dbus = vec![0.0f32; width];
 
     for step in window.iter().rev() {
+        if !THROUGH_TIME {
+            // Detach incoming state gradients, not forward state, local
+            // derivatives, loss normalization, or optimizer updates.
+            dv.fill(0.0);
+            dc.fill(0.0);
+            dp.fill(0.0);
+            dbus.fill(0.0);
+        }
         let mut dlogits = step.probabilities;
         dlogits[step.target as usize] -= 1.0;
         for (g, delta) in gb.iter_mut().zip(dlogits) { *g += delta; }
@@ -612,3 +630,7 @@ mod corpus_security_tests {
         result.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "train/delayed_credit.rs"]
+mod delayed_credit;

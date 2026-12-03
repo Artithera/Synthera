@@ -95,6 +95,21 @@ measure of language modeling ability.
 cargo run --locked --release --example delayed_cue
 ```
 
+To check whether temporal credit affects delayed-cue learning, run the matched
+gradient ablation below. Both arms run the same forward model, use the same
+balanced trials, and take one normalized optimizer step per entire trial.
+The control detaches incoming recurrent-state and relay gradients between
+bytes without clearing the forward state. Evaluation is frozen and scores
+both possible cues under the original rule, not after a rule reversal.
+
+```bash
+cargo test --locked --release --lib delayed_credit_report -- --ignored --nocapture
+```
+
+The report is opt-in, uses no files or downloaded data, and produces conditional
+reply bits and accuracy at three fixed training counts. The data are synthetic
+and there are only two possible input trials per lag.
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
