@@ -116,15 +116,31 @@ pub(crate) fn read_group(file: &mut File, config: &Config, start: u64, index: us
     let offset = start + (index as u64) * (Group::floats(config.width) as u64) * 4;
     file.seek(SeekFrom::Start(offset))?;
     let mut group = Group::zero(config.width);
+    // Read bounded blocks instead of issuing one file read per weight.
+    let mut buffer = [0u8; 8192];
     for array in group.arrays_mut() {
-        for x in array {
-            let mut bytes = [0u8; 4];
-            file.read_exact(&mut bytes)?;
-            *x = f32::from_le_bytes(bytes);
-            if !x.is_finite() { return Err("nonfinite group weight in checkpoint".into()); }
-        }
+        read_group_array(file, array, &mut buffer)?;
     }
     Ok(group)
+}
+
+fn read_group_array(
+    reader: &mut impl Read,
+    weights: &mut [f32],
+    buffer: &mut [u8; 8192],
+) -> Result<()> {
+    for chunk in weights.chunks_mut(buffer.len() / 4) {
+        let bytes = &mut buffer[..chunk.len() * 4];
+        reader.read_exact(bytes)?;
+        for (x, bytes) in chunk.iter_mut().zip(bytes.chunks_exact(4)) {
+            let value = f32::from_le_bytes(bytes.try_into().expect("four bytes per weight"));
+            if !value.is_finite() {
+                return Err("nonfinite group weight in checkpoint".into());
+            }
+            *x = value;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
@@ -162,4 +178,40 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     drop(file);
     let _ = fs::remove_file(tmp);
     result
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_reads_preserve_bits_and_do_not_consume_the_next_array() {
+        let mut buffer = [0; 8192];
+        let expected: Vec<_> = (0..buffer.len() / 4 + 2)
+            .map(|i| if i % 2 == 0 { -0.0 } else { i as f32 / 3.0 })
+            .collect();
+        let mut bytes = Vec::new();
+        for x in &expected {
+            bytes.extend(x.to_le_bytes());
+        }
+        bytes.push(91);
+        let mut read = bytes.as_slice();
+        let mut decoded = vec![0.0; expected.len()];
+        read_group_array(&mut read, &mut decoded, &mut buffer).unwrap();
+        assert_eq!(read, &[91]);
+        for (a, b) in decoded.iter().zip(&expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn chunked_reads_reject_truncation_and_nonfinite_weights() {
+        let mut buffer = [0; 8192];
+        let mut weights = [0.0, 0.0];
+        let mut truncated = &0.0_f32.to_le_bytes()[..];
+        assert!(read_group_array(&mut truncated, &mut weights, &mut buffer).is_err());
+        let mut invalid = &f32::INFINITY.to_le_bytes()[..];
+        assert!(read_group_array(&mut invalid, &mut weights[..1], &mut buffer).is_err());
+    }
 }
