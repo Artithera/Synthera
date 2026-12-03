@@ -63,9 +63,9 @@ fn eval(model: &Model, lag: usize) -> (f64, f64) {
     (loss / 2.0, correct / 2.0)
 }
 
-fn cue_order(mut rng: u64) -> Vec<u8> {
-    let mut order = Vec::with_capacity(TRIALS);
-    for _ in 0..TRIALS / 256 {
+fn cue_order(mut rng: u64, trials: usize) -> Vec<u8> {
+    let mut order = Vec::with_capacity(trials);
+    for _ in 0..trials / 256 {
         let mut block = [0; 256];
         block[128..].fill(1);
         for i in (1..block.len()).rev() {
@@ -131,10 +131,47 @@ fn delayed_credit_report() {
         "seed,cue_to_reply_byte_steps,mode,training_trials,conditional_reply_bits,reply_accuracy"
     );
     for seed in [73, 101, 199] {
-        let order = cue_order(seed);
+        let order = cue_order(seed, TRIALS);
         for lag in [1, 2, 5, 17, 33] {
             report::<false>(seed, lag, &order);
             report::<true>(seed, lag, &order);
+        }
+    }
+}
+
+fn train_lag(model: &mut Model, lag: usize, cues: &[u8]) {
+    for &cue in cues {
+        let window = traces(model, cue, lag);
+        update_with_temporal_credit::<true>(model, &window, LR).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "bounded curriculum comparison; run explicitly in release mode"]
+fn delayed_curriculum_report() {
+    println!(
+        "seed,target_lag,arm,training_trials,target_bits,target_accuracy,lag2_bits,lag2_accuracy"
+    );
+    for seed in [73, 101, 199] {
+        let order = cue_order(seed, 2 * TRIALS);
+        let (warm, continuation) = order.split_at(TRIALS);
+        let mut short = model(seed);
+        train_lag(&mut short, 2, warm);
+        for lag in [5, 17] {
+            let mut fixed = model(seed);
+            train_lag(&mut fixed, lag, warm);
+            for (arm, mut model) in [("fixed", fixed), ("short-first", short.clone())] {
+                for (after, count) in [(false, TRIALS), (true, 2 * TRIALS)] {
+                    if after {
+                        train_lag(&mut model, lag, continuation);
+                    }
+                    let (bits, accuracy) = eval(&model, lag);
+                    let (short_bits, short_accuracy) = eval(&model, 2);
+                    println!(
+                        "{seed},{lag},{arm},{count},{bits:.6},{accuracy:.6},{short_bits:.6},{short_accuracy:.6}"
+                    );
+                }
+            }
         }
     }
 }

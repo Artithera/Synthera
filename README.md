@@ -110,6 +110,16 @@ The report is opt-in, uses no files or downloaded data, and produces conditional
 reply bits and accuracy at three fixed training counts. The data are synthetic
 and there are only two possible input trials per lag.
 
+The short-first curriculum report compares training at the target delay from
+scratch with training on a one-byte gap first, then switching to the target
+delay (five or seventeen byte steps). Both runs take the same number of
+optimizer updates, not the same number of processed bytes. It also reports
+target-delay recall before the switch and whether short-delay recall persists.
+
+```bash
+cargo test --locked --release --lib delayed_curriculum_report -- --ignored --nocapture
+```
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
