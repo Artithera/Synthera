@@ -82,6 +82,19 @@ bytes before the shift and the first and last 1,024 bytes after it. A predictor
 that assigns 50% to each of the two known bytes scores exactly 1 bit per byte.
 This is a short-range synthetic check, not a language modeling result.
 
+The delayed-cue probe tests whether the model retains a binary cue across
+repeated filler bytes and then adapts when the answer mapping reverses. It also
+runs an immediate-reply control with no intervening byte. Trials start fresh
+for session state; the online modes retain their learned weights.
+The CSV reports conditional loss and accuracy over the two possible reply
+bytes only, before each answer is given to the model. Guessing uniformly
+scores 1 bit per reply and 50% accuracy. This is a memory diagnostic, not a
+measure of language modeling ability.
+
+```bash
+cargo run --locked --release --example delayed_cue
+```
+
 ### Live training diagnostics
 
 CLI training and benchmarking now print a start summary, periodic progress reports, a summary after **every epoch**, and a completion summary. Studio displays the same information in its Activity console while keeping its progress bar and cancellation behavior.
