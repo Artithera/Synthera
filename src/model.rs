@@ -449,16 +449,42 @@ fn update_readout_rows(
 }
 
 fn route(config: &Config, router: &[f32], session: &mut Session, input: u16) {
-    assert!((input as usize) < INPUTS, "input must be a byte or START token");
-    if session.ticks % config.chunk as u64 != 0 { return; }
-    let mut ranks: Vec<(usize, f32)> = (0..config.groups).map(|g| {
+    assert!(
+        (input as usize) < INPUTS,
+        "input must be a byte or START token"
+    );
+    if session.ticks % config.chunk as u64 != 0 {
+        return;
+    }
+    let scores = (0..config.groups).map(|g| {
         let offset = g * config.width;
-        let energy = session.v[offset..offset + config.width].iter()
-            .map(|v| v.abs()).sum::<f32>() / config.width as f32;
-        (g, router[input as usize * config.groups + g] + 0.08 * energy)
-    }).collect();
-    ranks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    session.selected = ranks.iter().take(config.active).map(|(i, _)| *i).collect();
+        let energy = session.v[offset..offset + config.width]
+            .iter()
+            .map(|v| v.abs())
+            .sum::<f32>()
+            / config.width as f32;
+        (
+            g,
+            router[input as usize * config.groups + g] + 0.08 * energy,
+        )
+    });
+    let order =
+        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    session.selected.clear();
+    if config.active == 1 {
+        let (best, _) = scores.min_by(order).expect("validated at least one group");
+        session.selected.push(best);
+        return;
+    }
+    let mut ranks: Vec<_> = scores.collect();
+    if config.active < ranks.len() {
+        ranks.select_nth_unstable_by(config.active, order);
+        ranks.truncate(config.active);
+    }
+    // Preserve the exact processing order, including lower IDs on ties:
+    // reordering active groups could change floating-point accumulation.
+    ranks.sort_unstable_by(order);
+    session.selected.extend(ranks.into_iter().map(|(i, _)| i));
 }
 
 fn evolve<'a, F: Fn(usize) -> &'a Group>(
@@ -534,6 +560,53 @@ fn evolve<'a, F: Fn(usize) -> &'a Group>(
 #[cfg(test)]
 mod plasticity_tests {
     use super::*;
+
+    #[test]
+    fn sparse_dispatch_matches_full_sort_order() {
+        for group_count in [1, 2, 17, 256] {
+            for active in [1, 2.min(group_count), group_count] {
+                let config = Config {
+                    groups: group_count,
+                    active,
+                    width: 3,
+                    chunk: 4,
+                    seed: 73,
+                };
+                let mut state = Session::new(&config);
+                let mut router = vec![0.0; INPUTS * group_count];
+                for (i, weight) in router.iter_mut().enumerate() {
+                    *weight = ((i * 11) % 29) as f32 * 0.007;
+                }
+                for (i, voltage) in state.v.iter_mut().enumerate() {
+                    *voltage = (i % 9) as f32 * -0.125;
+                }
+
+                for input in [START, u16::from(b'a'), u16::from(b'b')] {
+                    let mut expected: Vec<_> = (0..group_count)
+                        .map(|g| {
+                            let v = &state.v[g * 3..g * 3 + 3];
+                            let energy = v.iter().map(|x| x.abs()).sum::<f32>() / 3.0;
+                            (g, router[input as usize * group_count + g] + 0.08 * energy)
+                        })
+                        .collect();
+                    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let expected: Vec<_> = expected[..active].iter().map(|x| x.0).collect();
+                    route(&config, &router, &mut state, input);
+                    assert_eq!(state.selected, expected);
+
+                    state.ticks += 1;
+                    route(&config, &router, &mut state, u16::from(b'z'));
+                    assert_eq!(state.selected, expected);
+                    state.ticks += 3;
+                }
+
+                router.fill(0.0);
+                state.v.fill(0.0);
+                route(&config, &router, &mut state, START);
+                assert_eq!(state.selected, (0..active).collect::<Vec<_>>());
+            }
+        }
+    }
 
     #[test]
     fn contiguous_readout_matches_neuron_first_update_bit_for_bit() {
