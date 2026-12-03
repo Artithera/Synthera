@@ -1,7 +1,7 @@
 //! Frozen first-order byte baseline. Fit only on explicit training files.
 
 use std::{env, fs::File, io::Read, path::PathBuf};
-use synthera::Result;
+use synthera::{LazyModel, Result};
 
 const BYTES: usize = 256;
 const START: usize = BYTES;
@@ -30,6 +30,7 @@ impl Bigram {
             self.rows[previous] += 1;
             self.bytes[byte] += 1;
             self.total += 1;
+            Ok(())
         })
     }
 
@@ -53,6 +54,7 @@ impl Bigram {
             bytes += 1;
             bits -= self.probability(previous, byte).log2();
             hits += u64::from(best[previous] == byte);
+            Ok(())
         })?;
         if bytes == 0 {
             return Err("held-out input is empty".into());
@@ -61,7 +63,7 @@ impl Bigram {
     }
 }
 
-fn visit(mut stream: impl Read, mut step: impl FnMut(usize, usize)) -> Result<()> {
+fn visit(mut stream: impl Read, mut step: impl FnMut(usize, usize) -> Result<()>) -> Result<()> {
     let mut previous = START;
     let mut buffer = [0u8; 8192];
     loop {
@@ -74,28 +76,115 @@ fn visit(mut stream: impl Read, mut step: impl FnMut(usize, usize)) -> Result<()
         }
         for &byte in &buffer[..n] {
             let byte = usize::from(byte);
-            step(previous, byte);
+            step(previous, byte)?;
             previous = byte;
         }
     }
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let usage = "usage: byte_bigram <held-out-file> <training-file> [more training files]";
-    let mut args = env::args_os().skip(1).map(PathBuf::from);
-    let held_out = args.next().ok_or(usage)?.canonicalize()?;
+fn fit_files(
+    inputs: impl Iterator<Item = PathBuf>,
+    excluded: &[&std::path::Path],
+) -> Result<Bigram> {
     let mut model = Bigram::new();
-    for input in args {
+    for input in inputs {
         let input = input.canonicalize()?;
-        if input == held_out {
-            return Err("held-out path must not be in the training inputs".into());
+        if excluded.iter().any(|path| *path == input) {
+            return Err("calibration or held-out path must not be in the training inputs".into());
         }
         model.fit(File::open(input)?)?;
     }
     if model.total == 0 {
         return Err("training inputs are empty or missing".into());
     }
+    Ok(model)
+}
+
+const BLEND_GRID: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+
+fn mix_probability(first_order: f64, recurrent: f64, recurrent_weight: f64) -> f64 {
+    (1.0 - recurrent_weight) * first_order + recurrent_weight * recurrent
+}
+
+fn score_mixture<const N: usize>(
+    first_order: &Bigram,
+    recurrent: &mut LazyModel,
+    stream: impl Read,
+    weights: [f64; N],
+) -> Result<(u64, [f64; N])> {
+    let mut state = recurrent.session();
+    let mut loss = [0.0; N];
+    let mut bytes = 0u64;
+    visit(stream, |previous, target| {
+        let raw = recurrent.predict(&mut state, previous as u16)?;
+        let p = f64::from(raw[target]);
+        if !p.is_finite() || p < 0.0 {
+            return Err("model returned an invalid probability".into());
+        }
+        let q = first_order.probability(previous, target);
+        for (sum, weight) in loss.iter_mut().zip(weights) {
+            *sum -= mix_probability(q, p, weight).max(1e-30).log2();
+        }
+        // The blend is an output-only comparator. It does not change the model state.
+        state.observe(&raw, target as u8);
+        bytes += 1;
+        Ok(())
+    })?;
+    if bytes == 0 {
+        return Err("calibration or test input is empty".into());
+    }
+    Ok((bytes, loss.map(|loss| loss / bytes as f64)))
+}
+
+fn blend_weight(bpb: [f64; BLEND_GRID.len()]) -> f64 {
+    BLEND_GRID
+        .into_iter()
+        .zip(bpb)
+        .min_by(|(wa, a), (wb, b)| a.total_cmp(b).then_with(|| wa.total_cmp(wb)))
+        .expect("blend grid is not empty")
+        .0
+}
+
+fn run_mixture(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let usage = "usage: byte_bigram --mix <model.synthera> <calibration-file> <test-file> <training-file> [...]";
+    let checkpoint = args.next().ok_or(usage)?;
+    let calibration = args.next().ok_or(usage)?.canonicalize()?;
+    let test = args.next().ok_or(usage)?.canonicalize()?;
+    if test == calibration {
+        return Err("test path must not also be used for calibration".into());
+    }
+    let first_order = fit_files(args, &[&calibration, &test])?;
+    let probe = LazyModel::load(&checkpoint, 1)?;
+    let mut recurrent = LazyModel::load(&checkpoint, probe.config.active)?;
+    let (calibration_bytes, cal_bpb) = score_mixture(
+        &first_order,
+        &mut recurrent,
+        File::open(calibration)?,
+        BLEND_GRID,
+    )?;
+    let selected = blend_weight(cal_bpb);
+    let (test_bytes, [first_order_bpb, recurrent_bpb, blend_bpb]) = score_mixture(
+        &first_order,
+        &mut recurrent,
+        File::open(test)?,
+        [0.0, 1.0, selected],
+    )?;
+    println!(
+        "calibration_bytes={calibration_bytes} test_bytes={test_bytes} recurrent_weight={selected:.1} first_order_bpb={first_order_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6}"
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let usage = "usage: byte_bigram <held-out-file> <training-file> [more training files]";
+    let mut args = env::args_os().skip(1).map(PathBuf::from);
+    let first = args.next().ok_or(usage)?;
+    if first.as_os_str() == "--mix" {
+        return run_mixture(args);
+    }
+    let held_out = first.canonicalize()?;
+    let model = fit_files(args, &[&held_out])?;
     let (bytes, bpb, accuracy) = model.evaluate(File::open(held_out)?)?;
     println!(
         "first-order held-out: train_bytes={} bytes={bytes} bpb={bpb:.5} next_byte_accuracy={accuracy:.4}",
@@ -107,6 +196,17 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_endpoints_are_the_original_probabilities_and_grid_uses_only_given_losses() {
+        assert_eq!(mix_probability(0.1, 0.7, 0.0), 0.1);
+        assert_eq!(mix_probability(0.1, 0.7, 1.0), 0.7);
+        assert!((mix_probability(0.1, 0.7, 0.5) - 0.4).abs() < 1e-12);
+        let mut bpb = [3.0; BLEND_GRID.len()];
+        assert_eq!(blend_weight(bpb), 0.0);
+        bpb[7] = 2.9;
+        assert_eq!(blend_weight(bpb), 0.7);
+    }
 
     #[test]
     fn rows_normalize_and_unseen_context_uses_smoothed_unigram() {

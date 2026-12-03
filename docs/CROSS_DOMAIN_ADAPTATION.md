@@ -402,3 +402,45 @@ Use the six `dd` commands from the width experiment, replacing
 replay commands unchanged. For each of the four held-out files, run
 `"$B" "$held_out" source-train.txt target-adapt.txt` with the first-order
 example binary from above.
+
+## Are the first-order and recurrent predictions complementary?
+
+Test an output-only mixture of the previous-byte baseline and the
+12-pass recurrent checkpoint. For each author and seed, choose a recurrent
+weight from 0.0 to 1.0 in 0.1 increments using only the separate calibration
+excerpt at offset 327,680. The resulting probability is the weighted
+arithmetic mean of the two probabilities, not the mean of their losses.
+Both component models are frozen on calibration and test, and Synthera's
+session sees its own raw predictions, not the blended probabilities.
+
+| Held-out excerpt | First-order BPB | Recurrent BPB | Blended BPB |
+| --- | ---: | ---: | ---: |
+| Austen original | 3.54270 | 3.63591 | 3.48448 |
+| Austen additional | 3.51938 | 3.54741 | 3.44543 |
+| Doyle original | 3.57988 | 3.58885 | 3.50355 |
+| Doyle additional | 3.54489 | 3.54960 | 3.46748 |
+
+Results average the same three seeds. The blend beat both components on
+both excerpts for every seed and author. Calibration chose 40% recurrent
+weight for all Austen seeds and 50%, 50%, and 20% on Doyle. This suggests
+different useful information in the two predictors on these splits.
+It does not show the recurrent model alone beat the count table. The
+blend keeps both predictors in memory and incurs their combined cost.
+It is opt-in research tooling, not a model-format or default change.
+
+Build with `cargo build --locked --release --example byte_bigram`.
+In each author's existing replay directory, point `B` at that executable
+and set `INPUT` to the raw target text file (`austen` or `doyle`):
+
+```bash
+dd if="$INPUT" of=target-calibration.txt bs=16384 skip=20 count=1
+for seed in 73 101 199; do
+  for test in target-holdout.txt target-fresh.txt; do
+    "$B" --mix "$seed/pass-12.synthera" target-calibration.txt "$test" \
+      source-train.txt target-adapt.txt
+  done
+done
+```
+
+The command rejects repeated calibration or test paths across splits.
+Callers must also ensure byte ranges do not overlap across distinct files.
