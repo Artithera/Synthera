@@ -344,3 +344,54 @@ done
 Check `order2_bpb`, `blend_bpb` and `fixed_005_bpb`. The 0% endpoint
 matched standalone order-2 scores to all six printed decimals in all
 24 runs.
+
+## Does the order-2 blend gain require neural session history?
+
+Almost none of the measured gain did. Reset the frozen Synthera
+session before each prediction but still supply the previous byte.
+The two count caches retain their ordinary history. Both blends
+selected 3% neural weight using the same independent calibration
+stream, with a separate fit of the weight for each variant and seed.
+
+| 16 KiB excerpt | Order 2 | + full neural session | + previous-byte-only neural |
+| --- | ---: | ---: | ---: |
+| Austen block 12 | 3.301884 | 3.247137 | 3.247318 |
+| Austen block 28 | 3.250394 | 3.203220 | 3.203400 |
+| Doyle block 12 | 3.367460 | 3.305761 | 3.305800 |
+| Doyle block 28 | 3.312753 | 3.271473 | 3.271765 |
+| Darwin block 5 | 3.174152 | 3.137987 | 3.138265 |
+| Darwin block 9 | 3.140427 | 3.103348 | 3.103635 |
+| Du Bois block 5 | 3.331552 | 3.279759 | 3.279979 |
+| Du Bois block 9 | 3.328522 | 3.280554 | 3.280850 |
+
+Blend columns average seeds 73, 101 and 199. Resetting retained
+99.5% of the mean improvement over counts alone (0.047017 versus
+0.047238 BPB). The per-run difference, reset minus full, ranged from
+−0.000022 to +0.000873 BPB. The full blend won 17 comparisons, the
+reset blend won six, and one tied at the reported precision. The
+count-only endpoint was unchanged, and both neural-only endpoints
+matched the standalone `context_reset` example at six decimals in
+all 24 cases.
+
+This isolates whether retained **neural session** context is needed
+for the gain in this mixture, not whether the complete predictor has
+memory: the count baseline still adapts, and resetting restarts
+neural routing as well as the hidden states. The remaining gain can
+come from the learned one-byte-conditional probabilities; this does
+not establish that simpler static smoothing can reproduce it. These
+are the same short historical-English excerpts and frozen small
+checkpoints as the original blend, not a general test of recurrent
+memory or a runtime benchmark.
+
+Using the same input files, binaries and checkpoints as above, rerun
+both arms with separate calibration:
+
+```bash
+for f in *.order2-test; do
+  for seed in 73 101 199; do
+    for mode in --mix-recent-order2 --mix-recent-order2-reset; do
+      "$B" "$mode" "$seed/base.synthera" austen-20.cal "$f" source.txt
+    done
+  done
+done
+```

@@ -367,7 +367,7 @@ const PAIR_BLEND_GRID: [f64; 26] = [
 enum CountMode {
     Frozen,
     Recent,
-    RecentPairs,
+    RecentPairs { reset_neural: bool },
 }
 
 fn mix_probability(first_order: f64, recurrent: f64, recurrent_weight: f64) -> f64 {
@@ -383,10 +383,17 @@ fn score_mixture<const N: usize>(
 ) -> Result<(u64, [f64; N])> {
     let mut state = recurrent.session();
     let mut cache = (!matches!(mode, CountMode::Frozen)).then(|| RecentCounts::new(CACHE_WINDOW));
-    let mut pairs = matches!(mode, CountMode::RecentPairs).then(|| RecentPairs::new(CACHE_WINDOW));
+    let mut pairs =
+        matches!(mode, CountMode::RecentPairs { .. }).then(|| RecentPairs::new(CACHE_WINDOW));
+    let reset_neural = matches!(mode, CountMode::RecentPairs { reset_neural: true });
     let mut loss = [0.0; N];
     let mut bytes = 0u64;
     visit(stream, |previous, target| {
+        if reset_neural && bytes != 0 {
+            // Keep the previous byte as explicit input. Reset only the neural
+            // session, not either count cache or the underlying checkpoint.
+            state = recurrent.session();
+        }
         let raw = recurrent.predict(&mut state, previous as u16)?;
         let p = f64::from(raw[target]);
         if !p.is_finite() || p < 0.0 {
@@ -500,7 +507,7 @@ fn calibrate<const N: usize>(
 }
 
 fn run_mixture(mut args: impl Iterator<Item = PathBuf>, mode: CountMode) -> Result<()> {
-    let usage = "usage: byte_bigram [--mix|--mix-recent|--mix-recent-order2] <model.synthera> <calibration-file> <test-file> <training-file> [...]";
+    let usage = "usage: byte_bigram [--mix|--mix-recent|--mix-recent-order2|--mix-recent-order2-reset] <model.synthera> <calibration-file> <test-file> <training-file> [...]";
     let checkpoint = args.next().ok_or(usage)?;
     let calibration = args.next().ok_or(usage)?.canonicalize()?;
     let test = args.next().ok_or(usage)?.canonicalize()?;
@@ -522,7 +529,7 @@ fn run_mixture(mut args: impl Iterator<Item = PathBuf>, mode: CountMode) -> Resu
             RECENT_BLEND_GRID,
             mode,
         )?,
-        CountMode::RecentPairs => calibrate(
+        CountMode::RecentPairs { .. } => calibrate(
             &first_order,
             &mut recurrent,
             calibration,
@@ -544,9 +551,14 @@ fn run_mixture(mut args: impl Iterator<Item = PathBuf>, mode: CountMode) -> Resu
             );
             return Ok(());
         }
-        CountMode::RecentPairs => {
+        CountMode::RecentPairs { reset_neural } => {
+            let tag = if reset_neural {
+                " neural_context=previous_byte"
+            } else {
+                ""
+            };
             println!(
-                "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recurrent_weight={selected:.3} order2_bpb={counts_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6} fixed_005_bpb={fixed_005_bpb:.6}"
+                "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recurrent_weight={selected:.3} order2_bpb={counts_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6} fixed_005_bpb={fixed_005_bpb:.6}{tag}"
             );
             return Ok(());
         }
@@ -570,7 +582,15 @@ fn main() -> Result<()> {
         return run_mixture(args, CountMode::Recent);
     }
     if first.as_os_str() == "--mix-recent-order2" {
-        return run_mixture(args, CountMode::RecentPairs);
+        return run_mixture(
+            args,
+            CountMode::RecentPairs {
+                reset_neural: false,
+            },
+        );
+    }
+    if first.as_os_str() == "--mix-recent-order2-reset" {
+        return run_mixture(args, CountMode::RecentPairs { reset_neural: true });
     }
     if first.as_os_str() == "--mix-counts" {
         return run_count_blends(args);
@@ -625,13 +645,33 @@ mod tests {
                 &mut lazy,
                 stream,
                 [0.0, 1.0, 0.05],
-                CountMode::RecentPairs,
+                CountMode::RecentPairs {
+                    reset_neural: false,
+                },
             )
             .unwrap();
             assert_eq!(count_endpoint, counts);
             assert_eq!(neural_endpoint, neural);
             assert!(blended.is_finite());
         }
+        let (_, [count_endpoint, reset_endpoint]) = score_mixture(
+            &frozen,
+            &mut lazy,
+            stream,
+            [0.0, 1.0],
+            CountMode::RecentPairs { reset_neural: true },
+        )
+        .unwrap();
+        let mut expected = 0.0;
+        visit(stream, |previous, target| {
+            let mut fresh = lazy.session();
+            let p = lazy.predict(&mut fresh, previous as u16)?;
+            expected -= f64::from(p[target]).max(1e-30).log2();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count_endpoint, counts);
+        assert_eq!(reset_endpoint, expected / stream.len() as f64);
         drop(lazy);
         std::fs::remove_file(path).unwrap();
     }
