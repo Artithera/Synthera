@@ -581,3 +581,94 @@ For the width controls, initialize with `--groups 2 --active 1
 measure row setup separately, open the frozen model, then time one
 fresh session, prediction and boxed f32 row per distinct input
 (including the file-start marker); exclude opening the checkpoint.
+
+## Does the neural edge survive matched in-domain priors?
+
+Not on these four Rust parser excerpts. With the same amount of
+parser source available to every predictor, **the frozen unigram
+blend beat the previous-byte neural blend in all 12 paired runs**.
+The unigram lead on the three-seed means was 0.0066–0.0089 BPB. Both
+still improved on bare order 2. The book-fitted neural blend had
+beaten the book-fitted static blend on these same test bytes, but
+even bare parser-fitted order 2 beat that book-fitted neural blend
+on all four excerpts.
+
+| Test excerpt | Parser order 2 | Parser + unigram | Parser + bigram | Parser + neural | Book + unigram | Book + neural |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Expression block 1 | 2.453524 | 2.422577 | 2.438524 | 2.431463 | 2.630226 | 2.578710 |
+| Expression block 3 | 2.265117 | 2.229986 | 2.239528 | 2.236557 | 2.455827 | 2.390646 |
+| Type block 0 | 2.657078 | 2.617803 | 2.634075 | 2.625655 | 2.881754 | 2.816899 |
+| Type block 1 | 2.640931 | 2.608430 | 2.616220 | 2.615614 | 2.871159 | 2.806331 |
+
+Unigram is the best static blend in both arms; neural values are
+three-seed means. Independent calibration coincidentally chose
+the same weights for both arms: 4% unigram, 10% bigram and 3%
+neural on every seed. These comparisons match data budgets, not
+model capacity or compute.
+
+Match the amount of offline data exactly: all 130,905 raw bytes
+of `item.rs` for the parser arm, versus the first 130,905 bytes
+of Shakespeare for the book arm. Both the frozen count priors and
+the three neural checkpoints get the corresponding fit file. The
+parser arm calibrates on the first 16 KiB of `stmt.rs`; the book
+arm uses Austen block 20. Test neither on a training or calibration
+file. Both score before observing each target, preserve their
+separate online count histories within the test, and use a
+previous-byte-only neural predictor. Seeds and hyperparameters
+are unchanged from the earlier experiment.
+
+Use the expression parser file pinned above and these files from the
+same Rust commit. Keep the raw bytes:
+
+- [Item parser](https://raw.githubusercontent.com/rust-lang/rust/4d91de4e48198da2e33413efdcd9cd2cc0c46688/compiler/rustc_parse/src/parser/item.rs), saved as `rust-item`.
+  SHA-256: `11adee287753b4247b0d07761286ee5ce05ce4d04686782459264e99e97606a9`.
+- [Statement parser](https://raw.githubusercontent.com/rust-lang/rust/4d91de4e48198da2e33413efdcd9cd2cc0c46688/compiler/rustc_parse/src/parser/stmt.rs), saved as `rust-stmt`.
+  SHA-256: `a12550346a25e3e15900fc35cad5db83cb5f91506ba4806a7095a6da3dcbb2a2`.
+- [Type parser](https://raw.githubusercontent.com/rust-lang/rust/4d91de4e48198da2e33413efdcd9cd2cc0c46688/compiler/rustc_parse/src/parser/ty.rs), saved as `rust-ty`.
+  SHA-256: `32d176cefb04b70cea417f0dc5852f50ff89796dd94325e6457f459c4ea4400a`.
+
+This is a same-crate transfer with two held-out files, not a broad
+comparison across programming languages or a test of full neural
+state. The neural predictor does not learn from the test stream.
+The order-2 count predictor still learns online in both mixtures.
+
+With `S` and `B` set to the absolute release binary paths, run in
+a fresh scratch directory:
+
+```bash
+set -e
+cp rust-item rust-fit
+test "$(wc -c < rust-fit)" -eq 130905
+head -c 130905 shakespeare > book-fit
+head -c 16384 rust-stmt > rust-cal
+dd if=austen of=book-cal bs=16384 skip=20 count=1
+for fit in rust book; do
+  for seed in 73 101 199; do
+    dir="$fit-$seed"
+    mkdir "$dir"
+    "$S" init --groups 2 --active 1 --width 8 --chunk 32 --seed "$seed" \
+      --out "$dir/init.synthera"
+    "$S" train --model "$dir/init.synthera" --data "$fit-fit" \
+      --out "$dir/base.synthera" --epochs 1 --lr 0.04
+  done
+done
+for corpus in expr ty; do
+  case "$corpus" in expr) blocks='1 3' ;; ty) blocks='0 1' ;; esac
+  for block in $blocks; do
+    f="$corpus-$block.parser-test"
+    dd if="rust-$corpus" of="$f" bs=16384 skip="$block" count=1
+    test "$(wc -c < "$f")" -eq 16384
+    for fit in rust book; do
+      "$B" --recent-order2 "$f" "$fit-fit"
+      "$B" --mix-order2-counts "$fit-cal" "$f" "$fit-fit"
+      for seed in 73 101 199; do
+        "$B" --mix-recent-order2-reset "$fit-$seed/base.synthera" \
+          "$fit-cal" "$f" "$fit-fit"
+      done
+    done
+  done
+done
+```
+
+Both mixture commands matched the standalone order-2 endpoint to
+six printed decimals in every run.
