@@ -360,6 +360,49 @@ impl Model {
         Ok(probabilities)
     }
 
+    // Separate streaming kernel: full adaptation does not enter this method
+    // or the bounded projection loop.
+    pub(crate) fn adapt_stream_readout_step(
+        &mut self,
+        session: &mut Session,
+        input: u16,
+        observed: u8,
+        lr: f32,
+    ) -> Result<[f32; VOCAB]> {
+        if !(lr.is_finite() && lr > 0.0 && lr <= 0.1) {
+            return Err("online learning rate must be in (0, 0.1]".into());
+        }
+        // The stream owns this session and only passes byte values or START.
+        let count = self
+            .trained_bytes
+            .checked_add(1)
+            .ok_or("training byte count overflow")?;
+        session.enable_plasticity();
+        let probabilities = self.predict(session, input);
+        let mut error = probabilities;
+        error[observed as usize] -= 1.0;
+        let width = self.config.width;
+        let scale = ((self.config.active * width) as f32).sqrt().recip();
+        let row = &self.router[input as usize * self.config.groups..][..self.config.groups];
+        for &g in &session.selected {
+            let start = g * width;
+            update_bounded_projection(
+                &mut self.groups[g].head,
+                &session.v[start..start + width],
+                &error,
+                2.0 * sigmoid(row[g]),
+                scale,
+                lr,
+            );
+        }
+        for (bias, delta) in self.bias.iter_mut().zip(error) {
+            local_step(bias, lr, delta);
+        }
+        session.observe(&probabilities, observed);
+        self.trained_bytes = count;
+        Ok(probabilities)
+    }
+
     pub(crate) fn trace(&self, session: &mut Session, input: u16, target: u8) -> Trace {
         route(&self.config, &self.router, session, input);
         let mut trace = evolve::<true, _>(
@@ -475,6 +518,31 @@ fn update_readout_rows(
             for ((weight, &activity), signal) in row.iter_mut().zip(activations).zip(&mut *signals)
             {
                 *signal += delta * *weight;
+                local_step(weight, lr, gradient * activity);
+            }
+        }
+    }
+}
+
+fn update_bounded_projection(
+    head: &mut [f32],
+    activations: &[f32],
+    error: &[f32; VOCAB],
+    gain: f32,
+    scale: f32,
+    lr: f32,
+) {
+    let bounded_activity = activations.iter().all(|v| v.abs() <= 1.0);
+    for (row, &delta) in head.chunks_exact_mut(activations.len()).zip(error) {
+        let gradient = delta * gain * scale;
+        if bounded_activity && gradient.abs() <= 1.0 {
+            // Finite factors bounded by one cannot produce a nonfinite or
+            // out-of-range product. Keep the original multiplication order.
+            for (weight, &activity) in row.iter_mut().zip(activations) {
+                *weight -= lr * (gradient * activity);
+            }
+        } else {
+            for (weight, &activity) in row.iter_mut().zip(activations) {
                 local_step(weight, lr, gradient * activity);
             }
         }
@@ -916,6 +984,63 @@ mod plasticity_tests {
         assert!(session.plasticity.is_some());
         for (adapted, original) in model.groups.iter().zip(&initial.groups) {
             assert_eq!(adapted.arrays(), original.arrays());
+        }
+    }
+
+    #[test]
+    fn streaming_readout_matches_original_at_every_step() {
+        let config = Config {
+            groups: 4,
+            active: 2,
+            width: 7,
+            chunk: 3,
+            seed: 73,
+        };
+        let mut reference = Model::new(config.clone()).unwrap();
+        let mut candidate = Model::new(config).unwrap();
+        let mut a = reference.session();
+        let mut b = candidate.session();
+        let mut input = START;
+        for target in (0..=u8::MAX).rev() {
+            let old = reference
+                .adapt_step_with_update(&mut a, input, target, 0.01, OnlineUpdate::ReadoutOnly)
+                .unwrap();
+            let new = candidate
+                .adapt_stream_readout_step(&mut b, input, target, 0.01)
+                .unwrap();
+            assert_eq!(old.map(f32::to_bits), new.map(f32::to_bits));
+            assert_eq!(
+                reference.bias.map(f32::to_bits),
+                candidate.bias.map(f32::to_bits)
+            );
+            input = target as u16;
+        }
+        assert_eq!(candidate.trained_bytes, reference.trained_bytes);
+        for (group_a, group_b) in reference.groups.iter().zip(&candidate.groups) {
+            assert!(group_a
+                .head
+                .iter()
+                .zip(&group_b.head)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    fn bounded_projection_matches_clipped_and_nonfinite_rows() {
+        let errors = [0.0, -0.0, 1.0, -1.0, 2.0, f32::INFINITY, f32::NAN];
+        let error = std::array::from_fn(|i| errors[i % errors.len()]);
+        for voltages in [
+            [1.0, -1.0, -0.0, 0.5],
+            [1.05, f32::INFINITY, f32::NAN, -2.0],
+        ] {
+            let mut candidate = vec![0.125; VOCAB * voltages.len()];
+            let mut reference = candidate.clone();
+            update_readout_rows(&mut reference, &voltages, &error, 1.0, 1.0, 0.03, &mut []);
+            update_bounded_projection(&mut candidate, &voltages, &error, 1.0, 1.0, 0.03);
+            assert!(candidate
+                .iter()
+                .zip(reference)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
         }
     }
 
