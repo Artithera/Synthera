@@ -747,3 +747,58 @@ Read neural `bpb`, count `order2_bpb` and
 from rounding the neural reports. Do not start a fresh predictor
 on the tail; doing so would discard learned context. Adapted
 checkpoints are scratch outputs and are not reused or committed.
+
+## Do local updates help inside the two-byte blend?
+
+A little. On the same matched parser benchmark, allowing the
+stateful neural component to adapt improved on a frozen stateful
+component in all 12 paired runs. The gain was 0.0014–0.0035 BPB at
+the same 3% neural weight, and 0.0020–0.0045 BPB when weights were
+selected independently on the calibration stream. The simpler
+unigram blend still beat every adapting neural blend in this test,
+by 0.0018–0.0045 BPB on the four excerpt means.
+
+| 16 KiB parser excerpt | Order 2 | + frozen neural | + adapting neural | + frozen unigram |
+| --- | ---: | ---: | ---: | ---: |
+| Expression block 1 | 2.453524 | 2.429739 | 2.427043 | 2.422577 |
+| Expression block 3 | 2.265117 | 2.234416 | 2.232198 | 2.229986 |
+| Type block 0 | 2.657078 | 2.623729 | 2.619651 | 2.617803 |
+| Type block 1 | 2.640931 | 2.614160 | 2.611783 | 2.608430 |
+
+Neural columns average seeds 73, 101 and 199. Unlike the earlier
+previous-byte-only comparator, both neural paths keep their
+sessions between predictions. The adapting path uses full
+`adapt_step` updates at learning rate 0.01, including its transient
+traces, and blends the **pre-update** probability with the same
+order-2 count probability used by the frozen path. No mixed
+probabilities feed back into either learner. The two scans start
+independently from the same checkpoint and empty caches: only the
+selected scalar blend weights transfer from calibration to test.
+The statement parser calibration selected 3% frozen neural and
+4% adapting neural on all three seeds, with the same 26-point grid.
+
+This measures the built-in online adaptation procedure as a whole,
+not the contribution of transient traces or any one weight update.
+It is a loss comparison on four short, previously studied excerpts,
+not a compute-matched test or evidence of transfer to larger
+models or other domains.
+
+Build with `cargo build --locked --release --bin synthera --example byte_bigram`.
+Reuse the same matched parser fit, calibration, checkpoints and test
+files from above:
+
+```bash
+for f in *.parser-test; do
+  "$B" --mix-order2-counts rust-cal "$f" rust-fit
+  for seed in 73 101 199; do
+    "$B" --mix-recent-order2-online "rust-$seed/base.synthera" rust-cal "$f" rust-fit
+  done
+done
+```
+
+Use `frozen_blend_bpb` and `online_blend_bpb` for the independently
+selected weights, and the `fixed_003_bpb` fields for the matched
+3% comparison. The count-only and frozen-arm reports matched
+the standalone comparators to all printed decimals. The neural-only
+online score matched the standalone `adapt` report within 0.000006
+BPB, the combined rounding precision of the two reports.

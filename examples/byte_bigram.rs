@@ -8,7 +8,7 @@ use std::{
     mem::size_of,
     path::PathBuf,
 };
-use synthera::{LazyModel, Result};
+use synthera::{LazyModel, Model, Result};
 
 const BYTES: usize = 256;
 const START: usize = BYTES;
@@ -631,6 +631,85 @@ fn run_mixture(mut args: impl Iterator<Item = PathBuf>, mode: CountMode) -> Resu
     Ok(())
 }
 
+// Compare the same stateful neural predictor with and without online
+// updates. The output-only blends share the identical causal count stream.
+fn score_online_blends<const N: usize>(
+    counts: &Bigram,
+    base: &Model,
+    stream: impl Read,
+    frozen_weights: [f64; N],
+    online_weights: [f64; N],
+) -> Result<(u64, [f64; N], [f64; N])> {
+    let mut online = base.clone();
+    let (mut frozen_session, mut online_session) = (base.session(), online.session());
+    let mut first = RecentCounts::new(CACHE_WINDOW);
+    let mut second = RecentPairs::new(CACHE_WINDOW);
+    let (mut bytes, mut frozen_loss, mut online_loss) = (0, [0.0; N], [0.0; N]);
+    visit(stream, |previous, target| {
+        let backoff = first.probability(previous, target, counts.probability(previous, target));
+        let q = second.predict(previous, target, backoff);
+        let frozen = base.predict(&mut frozen_session, previous as u16);
+        // adapt_step returns the prediction from before its weight/trace update.
+        let adapted =
+            online.adapt_step(&mut online_session, previous as u16, target as u8, 0.01)?;
+        let (p, a) = (f64::from(frozen[target]), f64::from(adapted[target]));
+        if [p, a].iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err("model returned an invalid probability".into());
+        }
+        for (sum, weight) in frozen_loss.iter_mut().zip(frozen_weights) {
+            *sum -= mix_probability(q, p, weight).max(1e-30).log2();
+        }
+        for (sum, weight) in online_loss.iter_mut().zip(online_weights) {
+            *sum -= mix_probability(q, a, weight).max(1e-30).log2();
+        }
+        frozen_session.observe(&frozen, target as u8);
+        second.observe_byte(previous, target);
+        first.observe(previous, target);
+        bytes += 1;
+        Ok(())
+    })?;
+    if bytes == 0 {
+        return Err("calibration or test input is empty".into());
+    }
+    Ok((
+        bytes,
+        frozen_loss.map(|loss| loss / bytes as f64),
+        online_loss.map(|loss| loss / bytes as f64),
+    ))
+}
+
+fn run_online_blends(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let usage = "usage: byte_bigram --mix-recent-order2-online <model.synthera> <calibration-file> <test-file> <training-file> [...]";
+    let model = args.next().ok_or(usage)?;
+    let calibration = args.next().ok_or(usage)?.canonicalize()?;
+    let test = args.next().ok_or(usage)?.canonicalize()?;
+    if test == calibration {
+        return Err("test path must not also be used for calibration".into());
+    }
+    let counts = fit_files(args, &[&calibration, &test])?;
+    let model = Model::load(&model)?;
+    let grid = PAIR_BLEND_GRID;
+    let (calibration_bytes, frozen_cal, online_cal) =
+        score_online_blends(&counts, &model, File::open(calibration)?, grid, grid)?;
+    let frozen_weight = blend_weight(grid, frozen_cal);
+    let online_weight = blend_weight(grid, online_cal);
+    let (
+        test_bytes,
+        [order2, frozen, frozen_blend, frozen_fixed],
+        [_, online, online_blend, online_fixed],
+    ) = score_online_blends(
+        &counts,
+        &model,
+        File::open(test)?,
+        [0.0, 1.0, frozen_weight, 0.03],
+        [0.0, 1.0, online_weight, 0.03],
+    )?;
+    println!(
+        "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} learning_rate=0.01 order2_bpb={order2:.6} frozen_bpb={frozen:.6} online_bpb={online:.6} frozen_weight={frozen_weight:.3} online_weight={online_weight:.3} frozen_blend_bpb={frozen_blend:.6} online_blend_bpb={online_blend:.6} frozen_fixed_003_bpb={frozen_fixed:.6} online_fixed_003_bpb={online_fixed:.6}"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let usage = "usage: byte_bigram <held-out-file> <training-file> [more training files]";
     let mut args = env::args_os().skip(1).map(PathBuf::from);
@@ -651,6 +730,9 @@ fn main() -> Result<()> {
     }
     if first.as_os_str() == "--mix-recent-order2-reset" {
         return run_mixture(args, CountMode::RecentPairs { reset_neural: true });
+    }
+    if first.as_os_str() == "--mix-recent-order2-online" {
+        return run_online_blends(args);
     }
     if first.as_os_str() == "--mix-counts" {
         return run_count_blends(args, RECENT_BLEND_GRID, false);
@@ -677,6 +759,40 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_blends_score_before_update_and_start_each_stream_afresh() {
+        let base = Model::new(synthera::Config {
+            groups: 2,
+            active: 1,
+            width: 8,
+            chunk: 32,
+            seed: 73,
+        })
+        .unwrap();
+        let mut counts = Bigram::new();
+        counts.fit(&b"abab test zz"[..]).unwrap();
+        let stream = &b"abababaababa"[..];
+        let weights = [0.0, 1.0, 0.03];
+        let first = score_online_blends(&counts, &base, stream, weights, weights).unwrap();
+        let (_, _, count_bpb) = score_recent_pairs(&counts, stream, CACHE_WINDOW).unwrap();
+        assert_eq!(first.1[0], count_bpb);
+        assert_eq!(first.2[0], count_bpb);
+        assert_eq!(first.0, stream.len() as u64);
+        assert_ne!(first.1[1], first.2[1]);
+
+        let (_, [frozen], [online]) =
+            score_online_blends(&counts, &base, &stream[..1], [1.0], [1.0]).unwrap();
+        assert_eq!(
+            frozen, online,
+            "the current target cannot help its own score"
+        );
+        assert_eq!(
+            first,
+            score_online_blends(&counts, &base, stream, weights, weights).unwrap()
+        );
+        assert_eq!(base.trained_bytes, 0);
+    }
 
     #[test]
     fn pair_blend_preserves_the_count_and_recurrent_endpoints_and_resets() {
