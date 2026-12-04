@@ -86,8 +86,12 @@ impl Bigram {
         })
     }
 
+    fn unigram(&self, byte: usize) -> f64 {
+        (self.bytes[byte] as f64 + 1.0) / (self.total as f64 + BYTES as f64)
+    }
+
     fn probability(&self, previous: usize, byte: usize) -> f64 {
-        let unigram = (self.bytes[byte] as f64 + 1.0) / (self.total as f64 + BYTES as f64);
+        let unigram = self.unigram(byte);
         (self.counts[previous].count(byte as u8) as f64 + PRIOR * unigram)
             / (self.rows[previous] as f64 + PRIOR)
     }
@@ -298,6 +302,66 @@ fn blend_weight<const N: usize>(weights: [f64; N], bpb: [f64; N]) -> f64 {
         .0
 }
 
+// Independent output mixtures with a static unigram or bigram. The
+// cache itself has exactly the same prior, history and update rule.
+fn score_count_blends<const N: usize>(
+    first_order: &Bigram,
+    stream: impl Read,
+    unigram_weights: [f64; N],
+    bigram_weights: [f64; N],
+) -> Result<(u64, [f64; N], [f64; N])> {
+    let mut cache = RecentCounts::new(CACHE_WINDOW);
+    let (mut bytes, mut unigram_loss, mut bigram_loss) = (0, [0.0; N], [0.0; N]);
+    visit(stream, |previous, target| {
+        let bigram = first_order.probability(previous, target);
+        let unigram = first_order.unigram(target);
+        let recent = cache.probability(previous, target, bigram);
+        for (sum, weight) in unigram_loss.iter_mut().zip(unigram_weights) {
+            *sum -= mix_probability(recent, unigram, weight).log2();
+        }
+        for (sum, weight) in bigram_loss.iter_mut().zip(bigram_weights) {
+            *sum -= mix_probability(recent, bigram, weight).log2();
+        }
+        cache.observe(previous, target);
+        bytes += 1;
+        Ok(())
+    })?;
+    if bytes == 0 {
+        return Err("calibration or test input is empty".into());
+    }
+    Ok((
+        bytes,
+        unigram_loss.map(|loss| loss / bytes as f64),
+        bigram_loss.map(|loss| loss / bytes as f64),
+    ))
+}
+
+fn run_count_blends(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let usage =
+        "usage: byte_bigram --mix-counts <calibration-file> <test-file> <training-file> [...]";
+    let calibration = args.next().ok_or(usage)?.canonicalize()?;
+    let test = args.next().ok_or(usage)?.canonicalize()?;
+    if test == calibration {
+        return Err("test path must not also be used for calibration".into());
+    }
+    let counts = fit_files(args, &[&calibration, &test])?;
+    let grid = RECENT_BLEND_GRID;
+    let (calibration_bytes, unigram_cal, bigram_cal) =
+        score_count_blends(&counts, File::open(calibration)?, grid, grid)?;
+    let unigram_weight = blend_weight(grid, unigram_cal);
+    let bigram_weight = blend_weight(grid, bigram_cal);
+    let (test_bytes, [recent_bpb, unigram_blend_bpb], [_, bigram_blend_bpb]) = score_count_blends(
+        &counts,
+        File::open(test)?,
+        [0.0, unigram_weight],
+        [0.0, bigram_weight],
+    )?;
+    println!(
+        "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recent_bpb={recent_bpb:.6} unigram_weight={unigram_weight:.2} unigram_blend_bpb={unigram_blend_bpb:.6} bigram_weight={bigram_weight:.2} bigram_blend_bpb={bigram_blend_bpb:.6}"
+    );
+    Ok(())
+}
+
 fn run_mixture(mut args: impl Iterator<Item = PathBuf>, use_recent: bool) -> Result<()> {
     let usage = "usage: byte_bigram [--mix|--mix-recent] <model.synthera> <calibration-file> <test-file> <training-file> [...]";
     let checkpoint = args.next().ok_or(usage)?;
@@ -358,6 +422,9 @@ fn main() -> Result<()> {
     if first.as_os_str() == "--mix-recent" {
         return run_mixture(args, true);
     }
+    if first.as_os_str() == "--mix-counts" {
+        return run_count_blends(args);
+    }
     if first.as_os_str() == "--recent" {
         return run_recent(args);
     }
@@ -394,6 +461,26 @@ mod tests {
         let (_, static_bpb, cached_bpb) = score_recent(&frozen, &b"a"[..], 2).unwrap();
         assert_eq!(static_bpb, cached_bpb);
         assert_eq!(frozen.total, 3);
+    }
+
+    #[test]
+    fn count_blend_endpoints_match_the_independent_baselines() {
+        let mut frozen = Bigram::new();
+        frozen.fit(&b"abaabb"[..]).unwrap();
+        let test = b"abcab";
+        let (_, frozen_bpb, recent_bpb) = score_recent(&frozen, &test[..], CACHE_WINDOW).unwrap();
+        let (_, [uru, unigram_bpb], [bru, bigram_bpb]) =
+            score_count_blends(&frozen, &test[..], [0.0, 1.0], [0.0, 1.0]).unwrap();
+        let expected_unigram = -test
+            .iter()
+            .map(|&b| frozen.unigram(b.into()).log2())
+            .sum::<f64>()
+            / test.len() as f64;
+        assert_eq!(uru, recent_bpb);
+        assert_eq!(bru, recent_bpb);
+        assert_eq!(bigram_bpb, frozen_bpb);
+        assert_eq!(unigram_bpb, expected_unigram);
+        assert!(score_count_blends(&frozen, &[][..], [0.0], [0.0]).is_err());
     }
 
     #[test]

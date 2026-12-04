@@ -142,3 +142,40 @@ for seed in 73 101 199; do
   done
 done
 ```
+
+## Can static smoothing recover the neural blend's gain?
+
+Much of it can. Keep the recent cache unchanged, but replace the
+frozen neural component with a smoothed source unigram or frozen
+source bigram. Select each component's weight on the same 0.05 grid
+and disjoint calibration streams as above. The unigram receives
+weight 0.05 on both calibration authors; the bigram receives 0.15
+on Austen and 0.20 on Doyle. Calibration transfers only the weight.
+
+| Test excerpt | Recent alone | + unigram | + bigram (Austen / Doyle calibration) | + frozen Synthera (3-seed mean) |
+| --- | ---: | ---: | ---: | ---: |
+| Austen block 12 | 3.631698 | 3.605240 | 3.615457 / 3.615852 | 3.593673 |
+| Austen block 28 | 3.579030 | 3.558392 | 3.564796 / 3.565692 | 3.548960 |
+| Doyle block 12 | 3.646911 | 3.615399 | 3.627914 / 3.627582 | 3.600333 |
+| Doyle block 28 | 3.598758 | 3.576178 | 3.579110 / 3.578347 | 3.574137 |
+
+The unigram recovers 67–93% of the neural blend's improvement across
+the individual excerpt/seed comparisons without running a recurrent
+model. The neural blend still wins all 12 comparisons, by roughly
+0.002–0.015 BPB versus the unigram blend. This is stronger evidence
+for testing more cheap smoothing controls than for deploying the
+neural blend. No model was retrained for this comparison, the grid was
+unchanged, and the same test excerpts were reused for this follow-up;
+these are not results on a new corpus or a CPU timing benchmark.
+
+With the same prepared files as above (no checkpoint needed):
+
+```bash
+for author in austen doyle; do
+  for block in 12 28; do
+    for cal in austen doyle; do
+      "$B" --mix-counts "$cal-20.cal" "$author-$block.all" source.txt
+    done
+  done
+done
+```
