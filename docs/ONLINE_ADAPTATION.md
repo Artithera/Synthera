@@ -439,3 +439,65 @@ for f in *.order2-test; do
   "$B" --mix-order2-counts austen-20.cal "$f" source.txt
 done
 ```
+
+## Does the neural edge transfer to code and technical documentation?
+
+Yes on these four new excerpts. The previous-byte neural mixture
+beat the best static mixture in all 12 seed/excerpt comparisons.
+Its lead on the three-seed means was 0.052–0.078 BPB, compared with
+0.0019–0.0142 BPB on the book excerpts above. For these two files,
+mixing in a frozen bigram actually increased loss compared with
+order 2 alone.
+
+| 16 KiB excerpt | Order 2 | + frozen unigram | + frozen bigram | + previous-byte neural |
+| --- | ---: | ---: | ---: | ---: |
+| Rust parser block 1 | 2.728545 | 2.630248 | 2.748782 | 2.578705 |
+| Rust parser block 3 | 2.558436 | 2.455854 | 2.573004 | 2.390648 |
+| CommonMark block 1 | 2.624733 | 2.567576 | 2.652210 | 2.497719 |
+| CommonMark block 3 | 2.942279 | 2.853294 | 2.949018 | 2.775400 |
+
+Hold the fitting and calibration protocol fixed. The baseline and
+frozen comparators fit the same first 128 KiB of Shakespeare. Start
+each test excerpt with empty count caches, and select all blend
+weights on Austen block 20. This transfers 4% frozen unigram, 10%
+frozen bigram and 3% previous-byte neural; no weight is selected on
+either new text. Score the next byte before updating the count
+cache, as above.
+
+Use these two untouched raw files. Do not normalize whitespace or
+line endings. Excerpt indices are zero-based 16 KiB blocks.
+
+- [Rust 1.85.0 expression parser source](https://raw.githubusercontent.com/rust-lang/rust/4d91de4e48198da2e33413efdcd9cd2cc0c46688/compiler/rustc_parse/src/parser/expr.rs), saved as `rust-expr`.
+  SHA-256: `e67e7080bf951f320b6d7d1826a719e26a6dce47692fb3b6497b00d074d41fcd`.
+- [CommonMark 0.31.2 specification and examples](https://raw.githubusercontent.com/commonmark/commonmark-spec/9103e341a973013013bb1a80e13567007c5cef6f/spec.txt), saved as `commonmark`.
+  SHA-256: `257c41ad946f7a1414a499aca402a1aa8fdac3678532266611348c1cf54f4b80`.
+
+This is a cross-domain check on one Rust file and one specification,
+not a representative code or documentation benchmark. The
+comparison gives both static controls the same out-of-domain
+fitting and calibration as the neural blend; it does not show that
+the neural mixture would still win with in-domain statistical
+priors. The result also does not require a retained neural session
+or measure runtime.
+
+With the same `source.txt`, `austen-20.cal`, `B` and three
+Shakespeare-only seed checkpoints as above, run from scratch:
+
+```bash
+set -e
+for corpus in rust-expr commonmark; do
+  for block in 1 3; do
+    f="$corpus-$block.transfer-test"
+    dd if="$corpus" of="$f" bs=16384 skip="$block" count=1
+    test "$(wc -c < "$f")" -eq 16384
+    "$B" --recent-order2 "$f" source.txt
+    "$B" --mix-order2-counts austen-20.cal "$f" source.txt
+    for seed in 73 101 199; do
+      "$B" --mix-recent-order2-reset "$seed/base.synthera" austen-20.cal "$f" source.txt
+    done
+  done
+done
+```
+
+The order-2 endpoint matched the standalone score to six decimals
+for both static mixtures and every neural run.
