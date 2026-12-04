@@ -395,3 +395,47 @@ for f in *.order2-test; do
   done
 done
 ```
+
+## Can static smoothing replace the previous-byte neural blend?
+
+A frozen unigram mixture recovered **77–95%** of the previous-byte
+neural blend's gain across the eight excerpts, without evaluating any
+neural weights. The neural blend still scored 0.0019–0.0142 BPB
+better on the three-seed means, and its lead was positive for all 24
+seed/excerpt comparisons. The unigram mixture beat the frozen bigram
+mixture on every excerpt.
+
+| 16 KiB excerpt | Order 2 | + frozen unigram | + frozen bigram | + previous-byte neural |
+| --- | ---: | ---: | ---: | ---: |
+| Austen block 12 | 3.301884 | 3.259327 | 3.278474 | 3.247318 |
+| Austen block 28 | 3.250394 | 3.213478 | 3.227800 | 3.203400 |
+| Doyle block 12 | 3.367460 | 3.319965 | 3.338289 | 3.305800 |
+| Doyle block 28 | 3.312753 | 3.273702 | 3.284594 | 3.271765 |
+| Darwin block 5 | 3.174152 | 3.144716 | 3.163105 | 3.138265 |
+| Darwin block 9 | 3.140427 | 3.108895 | 3.123882 | 3.103635 |
+| Du Bois block 5 | 3.331552 | 3.286924 | 3.301842 | 3.279979 |
+| Du Bois block 9 | 3.328522 | 3.284382 | 3.306067 | 3.280850 |
+
+These are separate output mixtures: unigram or bigram mass is added
+to the same order-2 predictor, not used to change either rolling
+cache. Both frozen count components fit only the same Shakespeare
+prefix. On Austen block 20, the 26-point grid used for the neural
+mixture selected 4% unigram and 10% bigram. Each cache starts empty
+and scores before observing the next byte. The unblended endpoint
+matched the standalone order-2 score to six printed decimals on
+every excerpt.
+
+The residual neural lead is over these particular cheap controls,
+not all statistical smoothing. No test excerpt was used for
+calibration, but the excerpts are reused historical English, and
+these measurements compare prediction loss, not CPU time or memory.
+
+Build with `cargo build --locked --release --example byte_bigram`.
+Keep the same `*.order2-test`, `austen-20.cal`, `source.txt` and
+absolute example binary path `B` as above:
+
+```bash
+for f in *.order2-test; do
+  "$B" --mix-order2-counts austen-20.cal "$f" source.txt
+done
+```
