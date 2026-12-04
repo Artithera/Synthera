@@ -374,28 +374,57 @@ fn mix_probability(first_order: f64, recurrent: f64, recurrent_weight: f64) -> f
     (1.0 - recurrent_weight) * first_order + recurrent_weight * recurrent
 }
 
+// Reset predictions depend only on the explicit input and one frozen
+// model. Keep exact f32 rows, lazily, and reuse them across the two scans.
+struct ResetRows {
+    rows: [Option<Box<[f32; BYTES]>>; BYTES + 1],
+}
+
+impl ResetRows {
+    fn new() -> Self {
+        Self {
+            rows: [const { None }; BYTES + 1],
+        }
+    }
+
+    fn row(&mut self, model: &mut LazyModel, previous: usize) -> Result<&[f32; BYTES]> {
+        let entry = &mut self.rows[previous];
+        if entry.is_none() {
+            let mut fresh = model.session();
+            *entry = Some(Box::new(model.predict(&mut fresh, previous as u16)?));
+        }
+        Ok(entry.as_deref().expect("successful prediction fills row"))
+    }
+}
+
+struct NeuralScorer<'a> {
+    model: &'a mut LazyModel,
+    reset_rows: ResetRows,
+}
+
+impl<'a> NeuralScorer<'a> {
+    fn new(model: &'a mut LazyModel) -> Self {
+        Self {
+            model,
+            reset_rows: ResetRows::new(),
+        }
+    }
+}
+
 fn score_mixture<const N: usize>(
     first_order: &Bigram,
-    recurrent: &mut LazyModel,
+    recurrent: &mut NeuralScorer<'_>,
     stream: impl Read,
     weights: [f64; N],
     mode: CountMode,
 ) -> Result<(u64, [f64; N])> {
-    let mut state = recurrent.session();
     let mut cache = (!matches!(mode, CountMode::Frozen)).then(|| RecentCounts::new(CACHE_WINDOW));
     let mut pairs =
         matches!(mode, CountMode::RecentPairs { .. }).then(|| RecentPairs::new(CACHE_WINDOW));
     let reset_neural = matches!(mode, CountMode::RecentPairs { reset_neural: true });
     let mut loss = [0.0; N];
     let mut bytes = 0u64;
-    visit(stream, |previous, target| {
-        if reset_neural && bytes != 0 {
-            // Keep the previous byte as explicit input. Reset only the neural
-            // session, not either count cache or the underlying checkpoint.
-            state = recurrent.session();
-        }
-        let raw = recurrent.predict(&mut state, previous as u16)?;
-        let p = f64::from(raw[target]);
+    let mut score = |previous, target, p: f64| -> Result<()> {
         if !p.is_finite() || p < 0.0 {
             return Err("model returned an invalid probability".into());
         }
@@ -409,8 +438,6 @@ fn score_mixture<const N: usize>(
         for (sum, weight) in loss.iter_mut().zip(weights) {
             *sum -= mix_probability(q, p, weight).max(1e-30).log2();
         }
-        // The blend is an output-only comparator. It does not change the model state.
-        state.observe(&raw, target as u8);
         if let Some(counts) = &mut pairs {
             counts.observe_byte(previous, target);
         }
@@ -419,7 +446,22 @@ fn score_mixture<const N: usize>(
         }
         bytes += 1;
         Ok(())
-    })?;
+    };
+    if reset_neural {
+        visit(stream, |previous, target| {
+            let row = recurrent.reset_rows.row(recurrent.model, previous)?;
+            score(previous, target, f64::from(row[target]))
+        })?;
+    } else {
+        let mut state = recurrent.model.session();
+        visit(stream, |previous, target| {
+            let raw = recurrent.model.predict(&mut state, previous as u16)?;
+            score(previous, target, f64::from(raw[target]))?;
+            // The blend is output-only; the model sees its original probabilities.
+            state.observe(&raw, target as u8);
+            Ok(())
+        })?;
+    }
     if bytes == 0 {
         return Err("calibration or test input is empty".into());
     }
@@ -514,7 +556,7 @@ fn run_count_blends<const N: usize>(
 
 fn calibrate<const N: usize>(
     first_order: &Bigram,
-    recurrent: &mut LazyModel,
+    recurrent: &mut NeuralScorer<'_>,
     stream: impl Read,
     grid: [f64; N],
     mode: CountMode,
@@ -533,7 +575,8 @@ fn run_mixture(mut args: impl Iterator<Item = PathBuf>, mode: CountMode) -> Resu
     }
     let first_order = fit_files(args, &[&calibration, &test])?;
     let probe = LazyModel::load(&checkpoint, 1)?;
-    let mut recurrent = LazyModel::load(&checkpoint, probe.config.active)?;
+    let mut model = LazyModel::load(&checkpoint, probe.config.active)?;
+    let mut recurrent = NeuralScorer::new(&mut model);
     let calibration = File::open(calibration)?;
     let (calibration_bytes, selected) = match mode {
         CountMode::Frozen => {
@@ -653,16 +696,17 @@ mod tests {
         ));
         model.save(&path).unwrap();
         let mut lazy = LazyModel::load(&path, 1).unwrap();
+        let mut scorer = NeuralScorer::new(&mut lazy);
         let mut frozen = Bigram::new();
         frozen.fit(&b"abab test zz"[..]).unwrap();
         let stream = &b"ababa bab zabab"[..];
         let (_, _, counts) = score_recent_pairs(&frozen, stream, CACHE_WINDOW).unwrap();
         let (_, [neural]) =
-            score_mixture(&frozen, &mut lazy, stream, [1.0], CountMode::Frozen).unwrap();
+            score_mixture(&frozen, &mut scorer, stream, [1.0], CountMode::Frozen).unwrap();
         for _ in 0..2 {
             let (_, [count_endpoint, neural_endpoint, blended]) = score_mixture(
                 &frozen,
-                &mut lazy,
+                &mut scorer,
                 stream,
                 [0.0, 1.0, 0.05],
                 CountMode::RecentPairs {
@@ -674,24 +718,40 @@ mod tests {
             assert_eq!(neural_endpoint, neural);
             assert!(blended.is_finite());
         }
-        let (_, [count_endpoint, reset_endpoint]) = score_mixture(
+        let (_, [count_endpoint, reset_endpoint, reset_blend]) = score_mixture(
             &frozen,
-            &mut lazy,
+            &mut scorer,
             stream,
-            [0.0, 1.0],
+            [0.0, 1.0, 0.03],
             CountMode::RecentPairs { reset_neural: true },
         )
         .unwrap();
-        let mut expected = 0.0;
+        // Check rows on first use and in reverse with a warm cache,
+        // including START and byte values absent from the tiny stream.
+        for previous in (0..=START).chain((0..=START).rev()) {
+            let mut fresh = scorer.model.session();
+            let direct = scorer.model.predict(&mut fresh, previous as u16).unwrap();
+            let memo = scorer.reset_rows.row(scorer.model, previous).unwrap();
+            assert_eq!(memo.map(f32::to_bits), direct.map(f32::to_bits));
+        }
+        let (mut expected, mut expected_blend) = (0.0, 0.0);
+        let mut first = RecentCounts::new(CACHE_WINDOW);
+        let mut second = RecentPairs::new(CACHE_WINDOW);
         visit(stream, |previous, target| {
             let mut fresh = lazy.session();
-            let p = lazy.predict(&mut fresh, previous as u16)?;
-            expected -= f64::from(p[target]).max(1e-30).log2();
+            let p = f64::from(lazy.predict(&mut fresh, previous as u16)?[target]);
+            let backoff = first.probability(previous, target, frozen.probability(previous, target));
+            let q = second.predict(previous, target, backoff);
+            expected -= p.max(1e-30).log2();
+            expected_blend -= mix_probability(q, p, 0.03).max(1e-30).log2();
+            first.observe(previous, target);
+            second.observe_byte(previous, target);
             Ok(())
         })
         .unwrap();
         assert_eq!(count_endpoint, counts);
         assert_eq!(reset_endpoint, expected / stream.len() as f64);
+        assert_eq!(reset_blend, expected_blend / stream.len() as f64);
         drop(lazy);
         std::fs::remove_file(path).unwrap();
     }
