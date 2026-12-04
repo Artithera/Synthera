@@ -672,3 +672,78 @@ done
 
 Both mixture commands matched the standalone order-2 endpoint to
 six printed decimals in every run.
+
+## Do local neural updates close the gap on in-domain parser data?
+
+Not in this single-pass test. Full updates saved 0.150–0.177 BPB
+against the same frozen checkpoint in all 12 seed/excerpt runs.
+They also beat readout-only updates by 0.019–0.042 BPB. But the
+order-2 cache with unigram smoothing was still 1.551–2.000 BPB
+ahead on the excerpt means, with a substantial lead even at the
+end of each stream. Transient plasticity alone slightly increased
+loss in all 12 runs.
+
+| 16 KiB parser excerpt | Frozen | Transient only | Bias only | Readout only | Full update | Order 2 | Order 2 + unigram |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Expression block 1 | 4.354 | 4.381 | 4.245 | 4.212 | 4.182 | 2.454 | 2.423 |
+| Expression block 3 | 3.939 | 3.964 | 3.848 | 3.807 | 3.781 | 2.265 | 2.230 |
+| Type block 0 | 4.788 | 4.811 | 4.666 | 4.641 | 4.618 | 2.657 | 2.618 |
+| Type block 1 | 4.629 | 4.651 | 4.523 | 4.493 | 4.466 | 2.641 | 2.608 |
+
+| Last 4 KiB of excerpt | Frozen | Full update | Order 2 + unigram |
+| --- | ---: | ---: | ---: |
+| Expression block 1 | 3.713 | 3.468 | 2.076 |
+| Expression block 3 | 4.142 | 3.877 | 2.194 |
+| Type block 0 | 4.708 | 4.454 | 2.528 |
+| Type block 1 | 4.772 | 4.511 | 2.601 |
+
+Use the same in-domain fit, test files and three width-8 seed
+checkpoints as above; evaluate each method independently from its
+original state. Persistent updates use the existing 0.01 learning
+rate, not tuned on these streams. The count mixture retains its
+existing 4% unigram weight chosen on the separate statement parser
+calibration. All methods score each target before observing it.
+The neural columns average the three seeds; the count columns are
+deterministic.
+
+This comparison controls fitting data and access to each test byte,
+not capacity or compute. It compares standalone neural adaptation
+with an adapted count predictor; it does not measure whether a
+locally adapting **neural component in a blend** helps. It uses a
+single small architecture configuration and four 16 KiB excerpts,
+so it does not rule out gains at other sizes or training budgets.
+
+### Reproduce the online comparison
+
+Use the preceding parser reproduction to create `rust-fit`,
+`rust-cal`, the three `rust-$seed/base.synthera` checkpoints and
+the four `*.parser-test` files. With the same release binaries:
+
+```bash
+set -e
+for source in *.parser-test; do
+  cp "$source" "$source.all"
+  head -c 12288 "$source" > "$source.prefix"
+  for f in "$source.all" "$source.prefix"; do
+    "$B" --mix-order2-counts rust-cal "$f" rust-fit > "$f.counts.log"
+    for seed in 73 101 199; do
+      dir="rust-$seed"
+      "$S" eval --model "$dir/base.synthera" --data "$f" > "$dir/$f.frozen.log"
+      "$S" eval --model "$dir/base.synthera" --data "$f" --adaptive > "$dir/$f.transient.log"
+      for mode in bias readout full; do
+        opts=()
+        case "$mode" in bias) opts+=(--bias-only) ;; readout) opts+=(--readout-only) ;; esac
+        "$S" adapt --model "$dir/base.synthera" --data "$f" --lr 0.01 "${opts[@]}" \
+          --out "$dir/$f.$mode.synthera" > "$dir/$f.$mode.log"
+      done
+    done
+  done
+done
+```
+
+Read neural `bpb`, count `order2_bpb` and
+`unigram_blend_bpb`. Recover the final 4 KiB loss as
+`4 × all_bpb − 3 × prefix_bpb`, with up to 0.000035 BPB error
+from rounding the neural reports. Do not start a fresh predictor
+on the tail; doing so would discard learned context. Adapted
+checkpoints are scratch outputs and are not reused or committed.
