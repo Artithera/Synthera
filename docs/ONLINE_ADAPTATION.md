@@ -501,3 +501,83 @@ done
 
 The order-2 endpoint matched the standalone score to six decimals
 for both static mixtures and every neural run.
+
+## Can the previous-byte neural blend skip repeated inference?
+
+The frozen, reset-mode neural predictor receives only the previous
+byte (or the start marker) and a fresh session. Memoize its original
+256 f32 probabilities for each input **on first use**, then reuse
+that row across calibration and testing. Only model predictions are
+shared: the calibration and test count caches remain separate and
+start empty. The full-session mode still runs the recurrent model
+for every byte. The memo is ephemeral: at most 257 KiB of floats,
+plus 257 optional pointers and allocation overhead, with no change
+to the checkpoint format.
+
+A test compares all 257 rows bit for bit with fresh direct predictions,
+including warm lookups. It also compares reset-mode loss against
+direct scoring, including a nonzero blend. The benchmark's standard
+output matched byte for byte for every release run, including all
+reported losses, selected weights, and full-session controls.
+
+### End-to-end timing
+
+Paired release binaries built with Rust 1.85 on a Linux AMD EPYC
+9V74 worker. The direct control is the parent revision, `8983800`.
+Times include process startup, fitting the 128 KiB count prior,
+calibration and scoring. Exclude one untimed invocation per binary,
+then alternate which binary runs first. Rows are medians of nine
+pairs at width 8 and seven at the larger widths. Width 8 is the
+trained seed-73 checkpoint above; widths 32 and 64 are initialized
+models used only to test timing. All use two groups and one active
+group.
+
+| Width | Calibration / test | Direct ms | Memoized ms | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| 8 | 1 B / 1 B Rust | 2.638 | 2.564 | 1.03× |
+| 8 | 64 B / 64 B Rust | 3.428 | 2.742 | 1.25× |
+| 8 | 1 KiB / 1 KiB Rust | 12.199 | 3.810 | 3.20× |
+| 8 | 16 KiB / 16 KiB Rust | 158.672 | 11.078 | 14.32× |
+| 8 | 16 KiB / full Rust file | 789.167 | 43.281 | 18.23× |
+| 8 | 16 KiB / 16 KiB CommonMark | 148.751 | 11.354 | 13.10× |
+| 32 | 16 KiB / 16 KiB Rust | 431.844 | 13.608 | 31.73× |
+| 64 | 16 KiB / 16 KiB Rust | 604.918 | 14.949 | 40.47× |
+
+A 1-byte pair was process-startup limited; 64-byte streams showed a
+small benefit and the 1 KiB result was clearly faster. At a fixed
+16 KiB calibration, the difference between the full-file and 16 KiB
+test medians gives an approximate incremental rate of 0.25 MB/s
+direct versus 4.85 MB/s memoized. This is a wall-clock slope, not an
+isolated hot-loop measurement.
+
+The 16 KiB Austen/Rust pair needed 94 rows (94 KiB of float payload)
+for 32,768 predictions, and the Austen/CommonMark pair needed 120.
+In a separate 15-repeat setup measurement at width 8, with a fresh
+lazy model per repeat, filling the 94 observed rows in input order
+took a median 0.45 ms; filling all 257 sequentially took 1.28 ms.
+This times fresh-session construction, inference and boxing, and
+includes any lazy weight loads during prediction, not checkpoint open
+time.
+
+The full-session control kept identical scores, but its wall time
+was 2.8–4.2% higher across the three widths in this sweep. The
+speedup claim is for the reset-mode research example only, not the
+core model or stateful inference.
+
+To reproduce, build the release example in both revisions, copy
+their binaries to distinct paths, and prepare the inputs as above.
+Calibration uses a prefix of the usual Austen block 20. For Rust use
+a same-length prefix beginning at byte 0, or the entire source file
+for the full-file test. For CommonMark use block 1. Time repeated
+commands of this form with either binary `B` and the same checkpoint:
+
+```bash
+head -c 16384 rust-expr > rust-first-16k
+"$B" --mix-recent-order2-reset 73/base.synthera austen-20.cal rust-first-16k source.txt
+```
+
+For the width controls, initialize with `--groups 2 --active 1
+--chunk 32 --seed 73` and the chosen width without training. To
+measure row setup separately, open the frozen model, then time one
+fresh session, prediction and boxed f32 row per distinct input
+(including the file-start marker); exclude opening the checkpoint.
