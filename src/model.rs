@@ -134,6 +134,7 @@ pub struct Session {
     pub(crate) c: Vec<f32>,
     pub(crate) p: Vec<f32>,
     pub(crate) bus: Vec<f32>,
+    previous_bus: Vec<f32>,
     pub(crate) selected: Vec<usize>,
     pub(crate) ticks: u64,
     pub(crate) surprise: f32,
@@ -145,7 +146,9 @@ impl Session {
         let units = config.groups * config.width;
         Self {
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
-            bus: vec![0.0; config.width], selected: Vec::new(),
+            bus: vec![0.0; config.width],
+            previous_bus: vec![0.0; config.width],
+            selected: Vec::new(),
             ticks: 0, surprise: 0.0, plasticity: None,
         }
     }
@@ -253,8 +256,15 @@ impl Model {
 
     pub fn predict(&self, session: &mut Session, input: u16) -> [f32; VOCAB] {
         route(&self.config, &self.router, session, input);
-        evolve(&self.config, &self.router, &self.bias, session, input,
-               |i| &self.groups[i]).probabilities
+        evolve::<false, _>(
+            &self.config,
+            &self.router,
+            &self.bias,
+            session,
+            input,
+            |i| &self.groups[i],
+        )
+        .probabilities
     }
 
     /// Predict before learning from an externally observed byte. Only routed
@@ -342,8 +352,14 @@ impl Model {
 
     pub(crate) fn trace(&self, session: &mut Session, input: u16, target: u8) -> Trace {
         route(&self.config, &self.router, session, input);
-        let mut trace = evolve(&self.config, &self.router, &self.bias, session, input,
-                               |i| &self.groups[i]);
+        let mut trace = evolve::<true, _>(
+            &self.config,
+            &self.router,
+            &self.bias,
+            session,
+            input,
+            |i| &self.groups[i],
+        );
         trace.target = target;
         trace
     }
@@ -409,8 +425,15 @@ impl LazyModel {
     pub fn predict(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]> {
         route(&self.config, &self.router, session, input);
         self.ensure(&session.selected)?;
-        Ok(evolve(&self.config, &self.router, &self.bias, session, input,
-                  |i| self.blocks[i].as_ref().expect("routed group loaded")).probabilities)
+        Ok(evolve::<false, _>(
+            &self.config,
+            &self.router,
+            &self.bias,
+            session,
+            input,
+            |i| self.blocks[i].as_ref().expect("routed group loaded"),
+        )
+        .probabilities)
     }
 }
 
@@ -487,79 +510,158 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16) {
     session.selected.extend(ranks.into_iter().map(|(i, _)| i));
 }
 
-fn evolve<'a, F: Fn(usize) -> &'a Group>(
-    config: &Config, router: &[f32], bias: &[f32; VOCAB],
-    session: &mut Session, input: u16, group: F,
+// Inference advances the same recurrence without constructing per-cell traces.
+// Training keeps its owned snapshots for subsequent updates and backward passes.
+fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
+    config: &Config,
+    router: &[f32],
+    bias: &[f32; VOCAB],
+    session: &mut Session,
+    input: u16,
+    group: F,
 ) -> Trace {
     let width = config.width;
-    let old_bus = session.bus.clone();
-    let mut cells = Vec::with_capacity(config.active);
+    std::mem::swap(&mut session.bus, &mut session.previous_bus);
     session.bus.fill(0.0);
+    let old_bus = if RECORD {
+        session.previous_bus.clone()
+    } else {
+        Vec::new()
+    };
+    let mut cells = if RECORD {
+        Vec::with_capacity(config.active)
+    } else {
+        Vec::new()
+    };
     let mut logits = *bias;
     let scale = ((config.active * width) as f32).sqrt().recip();
     for &g in &session.selected {
         let b = group(g);
         let begin = g * width;
-        let old_v = session.v[begin..begin + width].to_vec();
-        let old_c = session.c[begin..begin + width].to_vec();
-        let old_p = session.p[begin..begin + width].to_vec();
-        let mut new_v = vec![0.0; width];
-        let mut new_c = vec![0.0; width];
-        let mut activation = vec![0.0; width];
-        let mut activation_slope = session.plasticity.as_ref().map(|_| vec![0.0; width]);
-        let mut gate = vec![0.0; width];
-        let mut rc = vec![0.0; width];
-        let mut rp = vec![0.0; width];
+        let range = begin..begin + width;
+        let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]);
+        let mut record = RECORD.then(|| CellTrace {
+            index: g,
+            old_v: session.v[range.clone()].to_vec(),
+            old_c: session.c[range.clone()].to_vec(),
+            old_p: session.p[range.clone()].to_vec(),
+            new_v: vec![0.0; width],
+            new_c: vec![0.0; width],
+            activation: vec![0.0; width],
+            activation_slope: session.plasticity.as_ref().map(|_| vec![0.0; width]),
+            gate: vec![0.0; width],
+            rc: vec![0.0; width],
+            rp: vec![0.0; width],
+            gain,
+        });
+        // Read the left neighbor's old voltage even after overwriting it in
+        // place. The first neuron wraps to the group's last old voltage.
+        let mut neighbor = session.v[range.end - 1];
         for j in 0..width {
-            let neighbor = old_v[(j + width - 1) % width];
             let i = begin + j;
-            let (excitability, fast_lateral) = session.plasticity.as_ref()
+            let (old_v, old_c, old_p) = (session.v[i], session.c[i], session.p[i]);
+            let (excitability, fast_lateral) = session
+                .plasticity
+                .as_ref()
                 .map_or((0.0, 0.0), |p| (p.excitability[i], p.lateral[i]));
             let drive = b.embed[input as usize * width + j]
-                + b.electrical[j] * old_v[j]
-                + b.chemical[j] * old_c[j]
-                + b.protein[j] * old_p[j]
+                + b.electrical[j] * old_v
+                + b.chemical[j] * old_c
+                + b.protein[j] * old_p
                 + (b.lateral[j] + fast_lateral) * neighbor
-                + b.relay[j] * old_bus[j];
-            activation[j] = (drive * (1.0 + excitability)).tanh();
-            if let Some(slope) = &mut activation_slope {
-                slope[j] = (1.0 - activation[j].powi(2)) * (1.0 + excitability);
-            }
-            gate[j] = sigmoid(b.gate[j] + 0.12 * old_p[j] + 0.20 * session.surprise);
-            rc[j] = sigmoid(b.chemical_decay[j]);
-            rp[j] = sigmoid(b.protein_decay[j]);
-            new_v[j] = old_v[j] + gate[j] * (activation[j] - old_v[j]);
-            new_c[j] = rc[j] * old_c[j] + (1.0 - rc[j]) * new_v[j];
-            let new_p = rp[j] * old_p[j] + (1.0 - rp[j]) * new_c[j];
-            session.v[begin + j] = new_v[j];
-            session.c[begin + j] = new_c[j];
-            session.p[begin + j] = new_p;
-            session.bus[j] += new_v[j] / config.active as f32;
+                + b.relay[j] * session.previous_bus[j];
+            let activation = (drive * (1.0 + excitability)).tanh();
+            let gate = sigmoid(b.gate[j] + 0.12 * old_p + 0.20 * session.surprise);
+            let rc = sigmoid(b.chemical_decay[j]);
+            let rp = sigmoid(b.protein_decay[j]);
+            let new_v = old_v + gate * (activation - old_v);
+            let new_c = rc * old_c + (1.0 - rc) * new_v;
+            let new_p = rp * old_p + (1.0 - rp) * new_c;
+            session.v[i] = new_v;
+            session.c[i] = new_c;
+            session.p[i] = new_p;
+            session.bus[j] += new_v / config.active as f32;
             if let Some(p) = &mut session.plasticity {
-                p.update(i, neighbor, new_v[j], session.surprise);
+                p.update(i, neighbor, new_v, session.surprise);
+            }
+            neighbor = old_v;
+            if let Some(cell) = &mut record {
+                cell.new_v[j] = new_v;
+                cell.new_c[j] = new_c;
+                cell.activation[j] = activation;
+                if let Some(slope) = &mut cell.activation_slope {
+                    slope[j] = (1.0 - activation.powi(2)) * (1.0 + excitability);
+                }
+                cell.gate[j] = gate;
+                cell.rc[j] = rc;
+                cell.rp[j] = rp;
             }
         }
-        let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]);
+        let voltages = &session.v[range];
         for (y, logit) in logits.iter_mut().enumerate() {
             let row = &b.head[y * width..(y + 1) * width];
-            *logit += gain * scale * row.iter().zip(&new_v)
-                .map(|(w, v)| w * v).sum::<f32>();
+            *logit += gain * scale * row.iter().zip(voltages).map(|(w, v)| w * v).sum::<f32>();
         }
-        cells.push(CellTrace {
-            index: g, old_v, old_c, old_p, new_v, new_c, activation, activation_slope, gate, rc, rp, gain,
-        });
+        if let Some(cell) = record {
+            cells.push(cell);
+        }
     }
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut total = 0.0f32;
-    for v in &mut logits { *v = (*v - maximum).exp(); total += *v; }
-    for v in &mut logits { *v /= total; }
+    for v in &mut logits {
+        *v = (*v - maximum).exp();
+        total += *v;
+    }
+    for v in &mut logits {
+        *v /= total;
+    }
     session.ticks += 1;
-    Trace { input, target: 0, cells, old_bus, probabilities: logits }
+    Trace {
+        input,
+        target: 0,
+        cells,
+        old_bus,
+        probabilities: logits,
+    }
 }
 
 #[cfg(test)]
 mod plasticity_tests {
     use super::*;
+
+    #[test]
+    fn prediction_matches_traced_forward_with_and_without_plasticity() {
+        for (width, active) in [(1, 1), (8, 2), (13, 3)] {
+            let model = Model::new(Config {
+                width,
+                active,
+                groups: 4,
+                chunk: 3,
+                seed: 73,
+            })
+            .unwrap();
+            for plastic in [false, true] {
+                let mut traced = model.session();
+                if plastic {
+                    traced.enable_plasticity();
+                }
+                let mut inference = traced.clone();
+                let mut previous = START;
+                for observed in (0..=u8::MAX).rev() {
+                    let trace = model.trace(&mut traced, previous, observed);
+                    let predicted = model.predict(&mut inference, previous);
+                    assert_eq!(
+                        predicted.map(f32::to_bits),
+                        trace.probabilities.map(f32::to_bits)
+                    );
+                    assert_eq!(inference.selected, traced.selected);
+                    inference.observe(&predicted, observed);
+                    traced.observe(&trace.probabilities, observed);
+                    previous = observed as u16;
+                }
+            }
+        }
+    }
 
     #[test]
     fn sparse_dispatch_matches_full_sort_order() {
