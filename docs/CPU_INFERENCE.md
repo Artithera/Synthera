@@ -79,3 +79,37 @@ Create the three models with the table settings and seed 73, using the
 old binary. Run `eval --model <path> --data stream-128 --cache-groups <groups>`
 five times for each binary and model, alternating which binary runs first
 in each pair. Create `stream-128` with `head -c 131072 stream`.
+
+## Trace-free bias-only adaptation
+
+Bias-only adaptation updates the output bias but not the readout or
+recurrent weights. It now uses the prediction path without retaining
+training snapshots. Session plasticity still advances on each byte,
+and the reported probability is computed before the observed byte
+changes the bias. The full and readout-only modes still keep their
+training traces.
+
+Five alternating release-build pairs on an AMD EPYC 9V74 Linux worker
+gave the following median rates for `adapt --bias-only` on a 64 KiB
+synthetic text stream. All models use seed 73 and chunk 32.
+
+| Width / groups / active | Before (bytes/s) | After | Change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| 8 / 2 / 1 | 351,634 | 363,006 | +3.2% | 3/5 |
+| 32 / 8 / 2 | 89,732 | 95,653 | +6.6% | 5/5 |
+| 64 / 8 / 4 | 21,966 | 22,070 | +0.5% | 4/5 |
+
+Every bias-only output checkpoint matched byte for byte, as did shorter
+full and readout-only comparisons at each shape. The latter were
+correctness checks, not speed measurements. The width-64 median gain
+is small enough to treat as effectively flat in this spot check.
+
+To reproduce, use release binaries from before and after the change.
+Make the 8 KiB warmup file by taking the first 8,192 bytes of the
+repeated inference sentence above. Make the 64 KiB adaptation file
+from the first 65,536 bytes of the repeated sentence
+`New byte streams let us compare local learning and prediction cost.`
+with one LF after each copy. Initialize each shape and train on the
+warmup with the old binary for one epoch at learning rate 0.04. Start
+each paired `adapt --bias-only --lr 0.01` run from that same model,
+and use a fresh output path each time.

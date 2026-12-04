@@ -295,59 +295,69 @@ impl Model {
         }
         let count = self.trained_bytes.checked_add(1).ok_or("training byte count overflow")?;
         session.enable_plasticity();
-        let trace = self.trace(session, input, observed);
-        let mut error = trace.probabilities;
+        // Bias-only updates need probabilities and live session state, but no
+        // saved neuron snapshots. Both paths advance the same recurrence.
+        let trace =
+            (update != OnlineUpdate::BiasOnly).then(|| self.trace(session, input, observed));
+        let probabilities = trace
+            .as_ref()
+            .map_or_else(|| self.predict(session, input), |trace| trace.probabilities);
+        let mut error = probabilities;
         error[observed as usize] -= 1.0;
-        let width = self.config.width;
-        let scale = ((self.config.active * width) as f32).sqrt().recip();
-        let update_recurrence = update == OnlineUpdate::All;
-        // Keep the forward trace identical in all modes; only the update differs.
-        let cells = match update {
-            OnlineUpdate::All | OnlineUpdate::ReadoutOnly => trace.cells.as_slice(),
-            OnlineUpdate::BiasOnly => &[],
-        };
-        // Negative cross entropy gradient at the readout. Each neuron receives
-        // its own teaching signal through its existing readout synapses.
-        let mut signals = if update_recurrence {
-            vec![0.0; width]
-        } else {
-            Vec::new()
-        };
-        for cell in cells {
-            let group = &mut self.groups[cell.index];
-            signals.fill(0.0);
-            update_readout_rows(
-                &mut group.head,
-                &cell.new_v,
-                &error,
-                cell.gain,
-                scale,
-                lr,
-                &mut signals,
-            );
-            for (j, &signal) in signals.iter().enumerate() {
-                let electric = signal * cell.gain * scale;
-                // Local eligibility only: no backpropagation through time.
-                let drive = electric * cell.gate[j] * cell.activation_slope.as_ref()
-                    .map_or_else(|| 1.0 - cell.activation[j].powi(2), |s| s[j]);
-                let neighbor = cell.old_v[(j + width - 1) % width];
-                local_step(&mut group.embed[input as usize * width + j], lr, drive);
-                local_step(&mut group.electrical[j], lr, drive * cell.old_v[j]);
-                local_step(&mut group.chemical[j], lr, drive * cell.old_c[j]);
-                local_step(&mut group.protein[j], lr, drive * cell.old_p[j]);
-                local_step(&mut group.lateral[j], lr, drive * neighbor);
-                local_step(&mut group.relay[j], lr, drive * trace.old_bus[j]);
-                let gate = cell.gate[j];
-                local_step(&mut group.gate[j], lr, electric *
-                    (cell.activation[j] - cell.old_v[j]) * gate * (1.0 - gate));
+        if let Some(trace) = trace {
+            let width = self.config.width;
+            let scale = ((self.config.active * width) as f32).sqrt().recip();
+            let update_recurrence = update == OnlineUpdate::All;
+            // Negative cross entropy gradient at the readout. Each neuron receives
+            // its own teaching signal through its existing readout synapses.
+            let mut signals = if update_recurrence {
+                vec![0.0; width]
+            } else {
+                Vec::new()
+            };
+            for cell in &trace.cells {
+                let group = &mut self.groups[cell.index];
+                signals.fill(0.0);
+                update_readout_rows(
+                    &mut group.head,
+                    &cell.new_v,
+                    &error,
+                    cell.gain,
+                    scale,
+                    lr,
+                    &mut signals,
+                );
+                for (j, &signal) in signals.iter().enumerate() {
+                    let electric = signal * cell.gain * scale;
+                    // Local eligibility only: no backpropagation through time.
+                    let drive = electric
+                        * cell.gate[j]
+                        * cell
+                            .activation_slope
+                            .as_ref()
+                            .map_or_else(|| 1.0 - cell.activation[j].powi(2), |s| s[j]);
+                    let neighbor = cell.old_v[(j + width - 1) % width];
+                    local_step(&mut group.embed[input as usize * width + j], lr, drive);
+                    local_step(&mut group.electrical[j], lr, drive * cell.old_v[j]);
+                    local_step(&mut group.chemical[j], lr, drive * cell.old_c[j]);
+                    local_step(&mut group.protein[j], lr, drive * cell.old_p[j]);
+                    local_step(&mut group.lateral[j], lr, drive * neighbor);
+                    local_step(&mut group.relay[j], lr, drive * trace.old_bus[j]);
+                    let gate = cell.gate[j];
+                    local_step(
+                        &mut group.gate[j],
+                        lr,
+                        electric * (cell.activation[j] - cell.old_v[j]) * gate * (1.0 - gate),
+                    );
+                }
             }
         }
         for (bias, delta) in self.bias.iter_mut().zip(error) {
             local_step(bias, lr, delta);
         }
-        session.observe(&trace.probabilities, observed);
+        session.observe(&probabilities, observed);
         self.trained_bytes = count;
-        Ok(trace.probabilities)
+        Ok(probabilities)
     }
 
     pub(crate) fn trace(&self, session: &mut Session, input: u16, target: u8) -> Trace {
@@ -832,6 +842,49 @@ mod plasticity_tests {
         assert!(p.excitability.iter().all(|x| x.abs() <= 0.2));
         assert!(p.lateral.iter().all(|x| x.abs() <= 0.25));
         assert!(b.plasticity.is_none());
+    }
+
+    #[test]
+    fn trace_free_bias_updates_match_traced_bias_updates_bit_for_bit() {
+        let config = Config {
+            groups: 4,
+            active: 2,
+            width: 7,
+            chunk: 4,
+            seed: 73,
+        };
+        let mut baseline = Model::new(config.clone()).unwrap();
+        let mut fast = Model::new(config).unwrap();
+        let mut base_session = baseline.session();
+        base_session.enable_plasticity();
+        let mut fast_session = fast.session();
+        let mut input = START;
+        let lr = 0.01;
+        for observed in (0..=u8::MAX).rev() {
+            let trace = baseline.trace(&mut base_session, input, observed);
+            let mut error = trace.probabilities;
+            error[observed as usize] -= 1.0;
+            for (bias, delta) in baseline.bias.iter_mut().zip(error) {
+                local_step(bias, lr, delta);
+            }
+            base_session.observe(&trace.probabilities, observed);
+            let prediction = fast
+                .adapt_step_with_update(
+                    &mut fast_session,
+                    input,
+                    observed,
+                    lr,
+                    OnlineUpdate::BiasOnly,
+                )
+                .unwrap();
+            assert_eq!(
+                prediction.map(f32::to_bits),
+                trace.probabilities.map(f32::to_bits)
+            );
+            assert_eq!(fast.bias.map(f32::to_bits), baseline.bias.map(f32::to_bits));
+            input = observed as u16;
+        }
+        assert_eq!(fast.trained_bytes, 256);
     }
 
     #[test]
