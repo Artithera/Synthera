@@ -288,3 +288,59 @@ done
 
 The standalone order-1 control matched `recent_bpb` from
 `--recent-order2` to all six printed decimals on all eight excerpts.
+
+## Does the frozen neural blend still help order 2?
+
+Yes on these excerpts. Calibration chose a **3% frozen Synthera**
+weight for each of seeds 73, 101 and 199, and the mixture improved on
+the order-2 count predictor in all 24 seed/excerpt comparisons
+(0.036–0.062 BPB, rounded). The output mixture leaves the recurrent
+state and the count updates unmodified. Only the count predictor
+learns during the test; the neural model's weights stay frozen.
+
+| 16 KiB excerpt | Order 2 | + calibrated frozen neural | + fixed 5% neural |
+| --- | ---: | ---: | ---: |
+| Austen block 12 | 3.301884 | 3.247137 | 3.249890 |
+| Austen block 28 | 3.250394 | 3.203220 | 3.206730 |
+| Doyle block 12 | 3.367460 | 3.305761 | 3.306484 |
+| Doyle block 28 | 3.312753 | 3.271473 | 3.273897 |
+| Darwin block 5 | 3.174152 | 3.137987 | 3.143611 |
+| Darwin block 9 | 3.140427 | 3.103348 | 3.108171 |
+| Du Bois block 5 | 3.331552 | 3.279759 | 3.281727 |
+| Du Bois block 9 | 3.328522 | 3.280554 | 3.281815 |
+
+Blend columns average the three seeds. Use only the 16 KiB Austen
+block 20 to pick the weight on each seed: reuse the 0–1 grid in steps
+of 0.05, adding 0.005, 0.01, 0.02, 0.03 and 0.04. For each stream,
+start with empty count caches and a fresh recurrent session; carry
+only the weight from calibration to test. The offline fit remains the
+same first 128 KiB of Shakespeare for both predictors. A fixed 5%
+blend also helped every run, so the gain did not depend on selecting
+the exact grid point.
+
+This does **not** isolate recurrent memory as the source of the
+gain. The neural probabilities may also smooth rare events. The
+order-1 study's static unigram control is not a matched order-2
+control: a next test should compare cheap smoothing and a
+context-reset neural blend with their own weights selected on the
+same calibration stream. These are reused historical English
+excerpts, not new independent validation or a speed comparison.
+
+Build with `cargo build --locked --release --bin synthera --example byte_bigram`.
+Use the same three checkpoints and `source.txt` from the first
+reproduction above, and the same `*.order2-test` files from the
+order-2 section:
+
+```bash
+set -e
+dd if=austen of=austen-20.cal bs=16384 skip=20 count=1
+for f in *.order2-test; do
+  for seed in 73 101 199; do
+    "$B" --mix-recent-order2 "$seed/base.synthera" austen-20.cal "$f" source.txt
+  done
+done
+```
+
+Check `order2_bpb`, `blend_bpb` and `fixed_005_bpb`. The 0% endpoint
+matched standalone order-2 scores to all six printed decimals in all
+24 runs.
