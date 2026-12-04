@@ -1,4 +1,4 @@
-//! First-order byte baselines and recurrent blends. Fit only on explicit training files.
+//! Byte count baselines and recurrent blends. Fit only on explicit training files.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -244,6 +244,102 @@ fn run_recent(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
     Ok(())
 }
 
+// Sparse, bounded two-byte context model. The low eight bits of a key
+// hold the target; the other sixteen hold the two preceding bytes.
+struct RecentPairs {
+    window: usize,
+    history: VecDeque<u32>,
+    counts: HashMap<u32, u16>,
+    row_totals: HashMap<u16, u16>,
+}
+
+impl RecentPairs {
+    fn new(window: usize) -> Self {
+        assert!((1..=u16::MAX as usize).contains(&window));
+        Self {
+            window,
+            history: VecDeque::new(),
+            counts: HashMap::new(),
+            row_totals: HashMap::new(),
+        }
+    }
+
+    fn probability(&self, context: u16, byte: u8, backoff: f64) -> f64 {
+        let Some(&total) = self.row_totals.get(&context) else {
+            return backoff;
+        };
+        let key = (u32::from(context) << 8) | u32::from(byte);
+        let count = self.counts.get(&key).copied().unwrap_or(0);
+        (f64::from(count) + CACHE_PRIOR * backoff) / (f64::from(total) + CACHE_PRIOR)
+    }
+
+    fn observe(&mut self, context: u16, byte: u8) {
+        if self.history.len() == self.window {
+            let key = self.history.pop_front().expect("full cache has history");
+            decrement(&mut self.counts, key);
+            decrement(&mut self.row_totals, (key >> 8) as u16);
+        }
+        let key = (u32::from(context) << 8) | u32::from(byte);
+        self.history.push_back(key);
+        *self.counts.entry(key).or_default() += 1;
+        *self.row_totals.entry(context).or_default() += 1;
+    }
+}
+
+fn decrement<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, u16>, key: K) {
+    let mut entry = match counts.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry,
+        std::collections::hash_map::Entry::Vacant(_) => unreachable!("history has a count"),
+    };
+    *entry.get_mut() -= 1;
+    if *entry.get() == 0 {
+        entry.remove();
+    }
+}
+
+fn score_recent_pairs(
+    frozen: &Bigram,
+    stream: impl Read,
+    window: usize,
+) -> Result<(u64, f64, f64)> {
+    let mut first = RecentCounts::new(window);
+    let mut second = RecentPairs::new(window);
+    let mut older = START;
+    let (mut bytes, mut first_bits, mut second_bits) = (0, 0.0, 0.0);
+    visit(stream, |previous, byte| {
+        let backoff = first.probability(previous, byte, frozen.probability(previous, byte));
+        first_bits -= backoff.log2();
+        if older == START {
+            second_bits -= backoff.log2();
+        } else {
+            let context = ((older as u16) << 8) | previous as u16;
+            let byte = byte as u8;
+            second_bits -= second.probability(context, byte, backoff).log2();
+            second.observe(context, byte);
+        }
+        first.observe(previous, byte);
+        older = previous;
+        bytes += 1;
+        Ok(())
+    })?;
+    if bytes == 0 {
+        return Err("held-out input is empty".into());
+    }
+    Ok((bytes, first_bits / bytes as f64, second_bits / bytes as f64))
+}
+
+fn run_recent_pairs(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let usage = "usage: byte_bigram --recent-order2 <test-file> <training-file> [...]";
+    let test = args.next().ok_or(usage)?.canonicalize()?;
+    let frozen = fit_files(args, &[&test])?;
+    let (bytes, recent_bpb, order2_bpb) =
+        score_recent_pairs(&frozen, File::open(test)?, CACHE_WINDOW)?;
+    println!(
+        "prequential: bytes={bytes} window={CACHE_WINDOW} recent_bpb={recent_bpb:.6} order2_bpb={order2_bpb:.6}"
+    );
+    Ok(())
+}
+
 const BLEND_GRID: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
 const RECENT_BLEND_GRID: [f64; 21] = [
@@ -428,6 +524,9 @@ fn main() -> Result<()> {
     if first.as_os_str() == "--recent" {
         return run_recent(args);
     }
+    if first.as_os_str() == "--recent-order2" {
+        return run_recent_pairs(args);
+    }
     let held_out = first.canonicalize()?;
     let model = fit_files(args, &[&held_out])?;
     let (bytes, bpb, accuracy) = model.evaluate(File::open(held_out)?)?;
@@ -441,6 +540,40 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_pairs_distinguish_contexts_and_expire_empty_rows() {
+        let mut second = RecentPairs::new(2);
+        let xy = u16::from_be_bytes(*b"xy");
+        let zy = u16::from_be_bytes(*b"zy");
+        assert_eq!(second.probability(xy, b'a', 0.25), 0.25);
+        second.observe(xy, b'a');
+        assert_eq!(second.probability(xy, b'a', 0.25), 5.0 / 17.0);
+        assert_eq!(second.probability(zy, b'a', 0.25), 0.25);
+        second.observe(zy, b'b');
+        second.observe(zy, b'b');
+        assert_eq!(second.counts.len(), 1);
+        assert_eq!(second.row_totals.get(&xy), None);
+        assert_eq!(second.probability(xy, b'a', 0.25), 0.25);
+        assert_eq!(second.probability(zy, b'b', 0.25), 6.0 / 18.0);
+        let mass: f64 = (0..=u8::MAX)
+            .map(|byte| second.probability(zy, byte, 1.0 / 256.0))
+            .sum();
+        assert!((mass - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn recent_pair_scoring_keeps_first_order_control_and_scores_before_observing() {
+        let mut frozen = Bigram::new();
+        frozen.fit(&b"ababba"[..]).unwrap();
+        let (bytes, first, second) = score_recent_pairs(&frozen, &b"aba"[..], 3).unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(first, second);
+        let (_, _, matched_first) = score_recent(&frozen, &b"abababab"[..], 3).unwrap();
+        let (_, first, second) = score_recent_pairs(&frozen, &b"abababab"[..], 3).unwrap();
+        assert_eq!(first, matched_first);
+        assert!(second < first);
+    }
 
     #[test]
     fn recent_cache_expires_counts_and_does_not_learn_the_current_target_early() {
