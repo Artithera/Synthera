@@ -1,4 +1,4 @@
-//! Frozen first-order byte baseline. Fit only on explicit training files.
+//! First-order byte baselines and recurrent blends. Fit only on explicit training files.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -242,6 +242,11 @@ fn run_recent(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
 
 const BLEND_GRID: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
+const RECENT_BLEND_GRID: [f64; 21] = [
+    0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75,
+    0.80, 0.85, 0.90, 0.95, 1.0,
+];
+
 fn mix_probability(first_order: f64, recurrent: f64, recurrent_weight: f64) -> f64 {
     (1.0 - recurrent_weight) * first_order + recurrent_weight * recurrent
 }
@@ -251,8 +256,10 @@ fn score_mixture<const N: usize>(
     recurrent: &mut LazyModel,
     stream: impl Read,
     weights: [f64; N],
+    use_recent: bool,
 ) -> Result<(u64, [f64; N])> {
     let mut state = recurrent.session();
+    let mut cache = use_recent.then(|| RecentCounts::new(CACHE_WINDOW));
     let mut loss = [0.0; N];
     let mut bytes = 0u64;
     visit(stream, |previous, target| {
@@ -261,12 +268,18 @@ fn score_mixture<const N: usize>(
         if !p.is_finite() || p < 0.0 {
             return Err("model returned an invalid probability".into());
         }
-        let q = first_order.probability(previous, target);
+        let frozen = first_order.probability(previous, target);
+        let q = cache.as_ref().map_or(frozen, |counts| {
+            counts.probability(previous, target, frozen)
+        });
         for (sum, weight) in loss.iter_mut().zip(weights) {
             *sum -= mix_probability(q, p, weight).max(1e-30).log2();
         }
         // The blend is an output-only comparator. It does not change the model state.
         state.observe(&raw, target as u8);
+        if let Some(counts) = &mut cache {
+            counts.observe(previous, target);
+        }
         bytes += 1;
         Ok(())
     })?;
@@ -276,8 +289,8 @@ fn score_mixture<const N: usize>(
     Ok((bytes, loss.map(|loss| loss / bytes as f64)))
 }
 
-fn blend_weight(bpb: [f64; BLEND_GRID.len()]) -> f64 {
-    BLEND_GRID
+fn blend_weight<const N: usize>(weights: [f64; N], bpb: [f64; N]) -> f64 {
+    weights
         .into_iter()
         .zip(bpb)
         .min_by(|(wa, a), (wb, b)| a.total_cmp(b).then_with(|| wa.total_cmp(wb)))
@@ -285,8 +298,8 @@ fn blend_weight(bpb: [f64; BLEND_GRID.len()]) -> f64 {
         .0
 }
 
-fn run_mixture(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
-    let usage = "usage: byte_bigram --mix <model.synthera> <calibration-file> <test-file> <training-file> [...]";
+fn run_mixture(mut args: impl Iterator<Item = PathBuf>, use_recent: bool) -> Result<()> {
+    let usage = "usage: byte_bigram [--mix|--mix-recent] <model.synthera> <calibration-file> <test-file> <training-file> [...]";
     let checkpoint = args.next().ok_or(usage)?;
     let calibration = args.next().ok_or(usage)?.canonicalize()?;
     let test = args.next().ok_or(usage)?.canonicalize()?;
@@ -296,19 +309,38 @@ fn run_mixture(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
     let first_order = fit_files(args, &[&calibration, &test])?;
     let probe = LazyModel::load(&checkpoint, 1)?;
     let mut recurrent = LazyModel::load(&checkpoint, probe.config.active)?;
-    let (calibration_bytes, cal_bpb) = score_mixture(
-        &first_order,
-        &mut recurrent,
-        File::open(calibration)?,
-        BLEND_GRID,
-    )?;
-    let selected = blend_weight(cal_bpb);
+    let (calibration_bytes, selected) = if use_recent {
+        let (bytes, bpb) = score_mixture(
+            &first_order,
+            &mut recurrent,
+            File::open(calibration)?,
+            RECENT_BLEND_GRID,
+            true,
+        )?;
+        (bytes, blend_weight(RECENT_BLEND_GRID, bpb))
+    } else {
+        let (bytes, bpb) = score_mixture(
+            &first_order,
+            &mut recurrent,
+            File::open(calibration)?,
+            BLEND_GRID,
+            false,
+        )?;
+        (bytes, blend_weight(BLEND_GRID, bpb))
+    };
     let (test_bytes, [first_order_bpb, recurrent_bpb, blend_bpb]) = score_mixture(
         &first_order,
         &mut recurrent,
         File::open(test)?,
         [0.0, 1.0, selected],
+        use_recent,
     )?;
+    if use_recent {
+        println!(
+            "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recurrent_weight={selected:.2} recent_bpb={first_order_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6}"
+        );
+        return Ok(());
+    }
     println!(
         "calibration_bytes={calibration_bytes} test_bytes={test_bytes} recurrent_weight={selected:.1} first_order_bpb={first_order_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6} table_heap_bytes={}",
         first_order.table_heap_bytes()
@@ -321,7 +353,10 @@ fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).map(PathBuf::from);
     let first = args.next().ok_or(usage)?;
     if first.as_os_str() == "--mix" {
-        return run_mixture(args);
+        return run_mixture(args, false);
+    }
+    if first.as_os_str() == "--mix-recent" {
+        return run_mixture(args, true);
     }
     if first.as_os_str() == "--recent" {
         return run_recent(args);
@@ -383,9 +418,12 @@ mod tests {
         assert_eq!(mix_probability(0.1, 0.7, 1.0), 0.7);
         assert!((mix_probability(0.1, 0.7, 0.5) - 0.4).abs() < 1e-12);
         let mut bpb = [3.0; BLEND_GRID.len()];
-        assert_eq!(blend_weight(bpb), 0.0);
+        assert_eq!(blend_weight(BLEND_GRID, bpb), 0.0);
         bpb[7] = 2.9;
-        assert_eq!(blend_weight(bpb), 0.7);
+        assert_eq!(blend_weight(BLEND_GRID, bpb), 0.7);
+        let mut recent_bpb = [3.0; RECENT_BLEND_GRID.len()];
+        recent_bpb[1] = 2.99;
+        assert_eq!(blend_weight(RECENT_BLEND_GRID, recent_bpb), 0.05);
     }
 
     #[test]
