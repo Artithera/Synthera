@@ -248,6 +248,7 @@ fn run_recent(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
 // hold the target; the other sixteen hold the two preceding bytes.
 struct RecentPairs {
     window: usize,
+    older: usize,
     history: VecDeque<u32>,
     counts: HashMap<u32, u16>,
     row_totals: HashMap<u16, u16>,
@@ -258,10 +259,27 @@ impl RecentPairs {
         assert!((1..=u16::MAX as usize).contains(&window));
         Self {
             window,
+            older: START,
             history: VecDeque::new(),
             counts: HashMap::new(),
             row_totals: HashMap::new(),
         }
+    }
+
+    fn context(&self, previous: usize) -> Option<u16> {
+        (self.older != START).then_some(((self.older as u16) << 8) | previous as u16)
+    }
+
+    fn predict(&self, previous: usize, byte: usize, backoff: f64) -> f64 {
+        self.context(previous)
+            .map_or(backoff, |key| self.probability(key, byte as u8, backoff))
+    }
+
+    fn observe_byte(&mut self, previous: usize, byte: usize) {
+        if let Some(key) = self.context(previous) {
+            self.observe(key, byte as u8);
+        }
+        self.older = previous;
     }
 
     fn probability(&self, context: u16, byte: u8, backoff: f64) -> f64 {
@@ -304,21 +322,13 @@ fn score_recent_pairs(
 ) -> Result<(u64, f64, f64)> {
     let mut first = RecentCounts::new(window);
     let mut second = RecentPairs::new(window);
-    let mut older = START;
     let (mut bytes, mut first_bits, mut second_bits) = (0, 0.0, 0.0);
     visit(stream, |previous, byte| {
         let backoff = first.probability(previous, byte, frozen.probability(previous, byte));
         first_bits -= backoff.log2();
-        if older == START {
-            second_bits -= backoff.log2();
-        } else {
-            let context = ((older as u16) << 8) | previous as u16;
-            let byte = byte as u8;
-            second_bits -= second.probability(context, byte, backoff).log2();
-            second.observe(context, byte);
-        }
+        second_bits -= second.predict(previous, byte, backoff).log2();
+        second.observe_byte(previous, byte);
         first.observe(previous, byte);
-        older = previous;
         bytes += 1;
         Ok(())
     })?;
@@ -347,6 +357,19 @@ const RECENT_BLEND_GRID: [f64; 21] = [
     0.80, 0.85, 0.90, 0.95, 1.0,
 ];
 
+// Retain the order-1 grid and resolve smaller additions near zero.
+const PAIR_BLEND_GRID: [f64; 26] = [
+    0.0, 0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+    0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.0,
+];
+
+#[derive(Clone, Copy)]
+enum CountMode {
+    Frozen,
+    Recent,
+    RecentPairs,
+}
+
 fn mix_probability(first_order: f64, recurrent: f64, recurrent_weight: f64) -> f64 {
     (1.0 - recurrent_weight) * first_order + recurrent_weight * recurrent
 }
@@ -356,10 +379,11 @@ fn score_mixture<const N: usize>(
     recurrent: &mut LazyModel,
     stream: impl Read,
     weights: [f64; N],
-    use_recent: bool,
+    mode: CountMode,
 ) -> Result<(u64, [f64; N])> {
     let mut state = recurrent.session();
-    let mut cache = use_recent.then(|| RecentCounts::new(CACHE_WINDOW));
+    let mut cache = (!matches!(mode, CountMode::Frozen)).then(|| RecentCounts::new(CACHE_WINDOW));
+    let mut pairs = matches!(mode, CountMode::RecentPairs).then(|| RecentPairs::new(CACHE_WINDOW));
     let mut loss = [0.0; N];
     let mut bytes = 0u64;
     visit(stream, |previous, target| {
@@ -372,11 +396,17 @@ fn score_mixture<const N: usize>(
         let q = cache.as_ref().map_or(frozen, |counts| {
             counts.probability(previous, target, frozen)
         });
+        let q = pairs
+            .as_ref()
+            .map_or(q, |counts| counts.predict(previous, target, q));
         for (sum, weight) in loss.iter_mut().zip(weights) {
             *sum -= mix_probability(q, p, weight).max(1e-30).log2();
         }
         // The blend is an output-only comparator. It does not change the model state.
         state.observe(&raw, target as u8);
+        if let Some(counts) = &mut pairs {
+            counts.observe_byte(previous, target);
+        }
         if let Some(counts) = &mut cache {
             counts.observe(previous, target);
         }
@@ -458,8 +488,19 @@ fn run_count_blends(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn run_mixture(mut args: impl Iterator<Item = PathBuf>, use_recent: bool) -> Result<()> {
-    let usage = "usage: byte_bigram [--mix|--mix-recent] <model.synthera> <calibration-file> <test-file> <training-file> [...]";
+fn calibrate<const N: usize>(
+    first_order: &Bigram,
+    recurrent: &mut LazyModel,
+    stream: impl Read,
+    grid: [f64; N],
+    mode: CountMode,
+) -> Result<(u64, f64)> {
+    let (bytes, bpb) = score_mixture(first_order, recurrent, stream, grid, mode)?;
+    Ok((bytes, blend_weight(grid, bpb)))
+}
+
+fn run_mixture(mut args: impl Iterator<Item = PathBuf>, mode: CountMode) -> Result<()> {
+    let usage = "usage: byte_bigram [--mix|--mix-recent|--mix-recent-order2] <model.synthera> <calibration-file> <test-file> <training-file> [...]";
     let checkpoint = args.next().ok_or(usage)?;
     let calibration = args.next().ok_or(usage)?.canonicalize()?;
     let test = args.next().ok_or(usage)?.canonicalize()?;
@@ -469,40 +510,50 @@ fn run_mixture(mut args: impl Iterator<Item = PathBuf>, use_recent: bool) -> Res
     let first_order = fit_files(args, &[&calibration, &test])?;
     let probe = LazyModel::load(&checkpoint, 1)?;
     let mut recurrent = LazyModel::load(&checkpoint, probe.config.active)?;
-    let (calibration_bytes, selected) = if use_recent {
-        let (bytes, bpb) = score_mixture(
+    let calibration = File::open(calibration)?;
+    let (calibration_bytes, selected) = match mode {
+        CountMode::Frozen => {
+            calibrate(&first_order, &mut recurrent, calibration, BLEND_GRID, mode)?
+        }
+        CountMode::Recent => calibrate(
             &first_order,
             &mut recurrent,
-            File::open(calibration)?,
+            calibration,
             RECENT_BLEND_GRID,
-            true,
-        )?;
-        (bytes, blend_weight(RECENT_BLEND_GRID, bpb))
-    } else {
-        let (bytes, bpb) = score_mixture(
+            mode,
+        )?,
+        CountMode::RecentPairs => calibrate(
             &first_order,
             &mut recurrent,
-            File::open(calibration)?,
-            BLEND_GRID,
-            false,
-        )?;
-        (bytes, blend_weight(BLEND_GRID, bpb))
+            calibration,
+            PAIR_BLEND_GRID,
+            mode,
+        )?,
     };
-    let (test_bytes, [first_order_bpb, recurrent_bpb, blend_bpb]) = score_mixture(
+    let (test_bytes, [counts_bpb, recurrent_bpb, blend_bpb, fixed_005_bpb]) = score_mixture(
         &first_order,
         &mut recurrent,
         File::open(test)?,
-        [0.0, 1.0, selected],
-        use_recent,
+        [0.0, 1.0, selected, 0.05],
+        mode,
     )?;
-    if use_recent {
-        println!(
-            "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recurrent_weight={selected:.2} recent_bpb={first_order_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6}"
-        );
-        return Ok(());
+    match mode {
+        CountMode::Recent => {
+            println!(
+                "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recurrent_weight={selected:.2} recent_bpb={counts_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6}"
+            );
+            return Ok(());
+        }
+        CountMode::RecentPairs => {
+            println!(
+                "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recurrent_weight={selected:.3} order2_bpb={counts_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6} fixed_005_bpb={fixed_005_bpb:.6}"
+            );
+            return Ok(());
+        }
+        CountMode::Frozen => {}
     }
     println!(
-        "calibration_bytes={calibration_bytes} test_bytes={test_bytes} recurrent_weight={selected:.1} first_order_bpb={first_order_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6} table_heap_bytes={}",
+        "calibration_bytes={calibration_bytes} test_bytes={test_bytes} recurrent_weight={selected:.1} first_order_bpb={counts_bpb:.6} recurrent_bpb={recurrent_bpb:.6} blend_bpb={blend_bpb:.6} table_heap_bytes={}",
         first_order.table_heap_bytes()
     );
     Ok(())
@@ -513,10 +564,13 @@ fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).map(PathBuf::from);
     let first = args.next().ok_or(usage)?;
     if first.as_os_str() == "--mix" {
-        return run_mixture(args, false);
+        return run_mixture(args, CountMode::Frozen);
     }
     if first.as_os_str() == "--mix-recent" {
-        return run_mixture(args, true);
+        return run_mixture(args, CountMode::Recent);
+    }
+    if first.as_os_str() == "--mix-recent-order2" {
+        return run_mixture(args, CountMode::RecentPairs);
     }
     if first.as_os_str() == "--mix-counts" {
         return run_count_blends(args);
@@ -540,6 +594,47 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_blend_preserves_the_count_and_recurrent_endpoints_and_resets() {
+        use synthera::{Config, Model};
+
+        let model = Model::new(Config {
+            groups: 2,
+            active: 1,
+            width: 8,
+            chunk: 32,
+            seed: 73,
+        })
+        .unwrap();
+        let path = env::temp_dir().join(format!(
+            "synthera-pair-blend-test-{}.synthera",
+            std::process::id()
+        ));
+        model.save(&path).unwrap();
+        let mut lazy = LazyModel::load(&path, 1).unwrap();
+        let mut frozen = Bigram::new();
+        frozen.fit(&b"abab test zz"[..]).unwrap();
+        let stream = &b"ababa bab zabab"[..];
+        let (_, _, counts) = score_recent_pairs(&frozen, stream, CACHE_WINDOW).unwrap();
+        let (_, [neural]) =
+            score_mixture(&frozen, &mut lazy, stream, [1.0], CountMode::Frozen).unwrap();
+        for _ in 0..2 {
+            let (_, [count_endpoint, neural_endpoint, blended]) = score_mixture(
+                &frozen,
+                &mut lazy,
+                stream,
+                [0.0, 1.0, 0.05],
+                CountMode::RecentPairs,
+            )
+            .unwrap();
+            assert_eq!(count_endpoint, counts);
+            assert_eq!(neural_endpoint, neural);
+            assert!(blended.is_finite());
+        }
+        drop(lazy);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn recent_pairs_distinguish_contexts_and_expire_empty_rows() {
