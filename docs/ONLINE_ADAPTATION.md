@@ -179,3 +179,51 @@ for author in austen doyle; do
   done
 done
 ```
+
+## Do the blend weights transfer to nonfiction?
+
+Yes in these four excerpts, without calibrating on either test
+author. Keep the same Shakespeare training and Austen block 20
+calibration. Test the existing predictors on zero-based blocks 5 and
+9 of two new works: Darwin's *On the Origin of Species* and Du Bois's
+*The Souls of Black Folk*. Each block is 16 KiB; the predictors
+score bytes before observing them and reset at the start of each block.
+
+| Test excerpt | Recent alone (BPB) | + unigram | + bigram | + frozen Synthera (3-seed mean) |
+| --- | ---: | ---: | ---: | ---: |
+| Darwin block 5 | 3.580895 | 3.562791 | 3.571023 | 3.558968 |
+| Darwin block 9 | 3.532548 | 3.514804 | 3.520193 | 3.511082 |
+| Du Bois block 5 | 3.647001 | 3.617708 | 3.628556 | 3.610556 |
+| Du Bois block 9 | 3.680564 | 3.648753 | 3.664374 | 3.644681 |
+
+Austen calibration again selected unigram 0.05, bigram 0.15 and neural
+0.05. Synthera's blend beat the unigram alternative in every seed and
+excerpt, but only by 0.0033–0.0079 BPB. This supports transfer of the
+small gain to these examples, not a deployment recommendation: neither
+test text was seen at calibration, but both are historical English
+books and only two excerpts per work were scored. The raw files use
+CRLF line endings, retained here as part of the byte stream.
+
+Use these pinned GITenberg copies of Project Gutenberg texts. Verify
+checksums before slicing, and do not normalize line endings:
+
+- [Darwin, #1228](https://raw.githubusercontent.com/GITenberg/On-the-Origin-of-Species-By-Means-of-Natural-Selection--13-Or-the-Preservation-of-Favoured-Rac__1228/6c66c461969417cb73d63645085f0c534ea4b972/1228.txt), saved as `darwin`.
+  SHA-256: `82ee88e28d5f4662d03d2bfd09330d79cf860c090930d1774e23aa1609bf3730`.
+- [Du Bois, #408](https://raw.githubusercontent.com/GITenberg/The-Souls-of-Black-Folk_408/3cea9665d80cf2b395bb7ed79e76d06459628aa0/408.txt), saved as `dubois`.
+  SHA-256: `4995fcdaae56025b9243fcd787ad9864ffe3380705198d26954973452d5c38a2`.
+
+Starting with the same `source.txt`, `austen-20.cal`, `B`, and
+Shakespeare-only seed checkpoints as above:
+
+```bash
+for book in darwin dubois; do
+  for block in 5 9; do
+    f="$book-$block.txt"
+    dd if="$book" of="$f" bs=16384 skip="$block" count=1
+    "$B" --mix-counts austen-20.cal "$f" source.txt
+    for seed in 73 101 199; do
+      "$B" --mix-recent "$seed/base.synthera" austen-20.cal "$f" source.txt
+    done
+  done
+done
+```
