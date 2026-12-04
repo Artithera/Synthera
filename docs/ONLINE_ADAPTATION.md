@@ -94,3 +94,51 @@ the same checkpoint and make identical causal predictions on their
 shared prefix. Printed BPB rounding affects this difference by at
 most 0.000035 BPB. Do not score the tail as a separate input: that
 would discard the learned prefix.
+
+## Does the frozen neural model add to the recent-count cache?
+
+Yes, modestly in this setup. An output-only blend with 5% frozen
+Synthera and 95% recent counts beat the recent counts alone on every
+test excerpt and all three seeds. This is not an online neural
+weight-update result: only the count cache learns from each newly
+observed byte. The neural predictor retains its ordinary recurrent
+state without plasticity or weight updates.
+
+Select the neural probability weight from 0 to 1 in steps of 0.05 by
+score-before-observe loss on a separate 16 KiB calibration stream
+(block 20). Start the test with a fresh neural session and an empty
+cache; calibration transfers only the scalar weight. Calibrating
+with Austen instead of Doyle, or vice versa, chose the same 0.05
+weight for every seed at this grid resolution.
+
+| Test excerpt | Recent counts alone (BPB) | Blend mean (BPB) | Blend gain across seeds (BPB) |
+| --- | ---: | ---: | ---: |
+| Austen block 12 | 3.631698 | 3.593673 | 0.038–0.039 |
+| Austen block 28 | 3.579030 | 3.548960 | 0.030–0.031 |
+| Doyle block 12 | 3.646911 | 3.600333 | 0.046–0.047 |
+| Doyle block 28 | 3.598758 | 3.574137 | 0.024–0.025 |
+
+This shows a held-out gain over this cache on two English books, not
+a standalone neural win or a generalization claim. It does not show
+that recurrence is necessary for the gain: a simpler smoothing
+distribution might be competitive. The example also does more work
+than the cache alone, because it runs both predictors.
+
+After the reproduction above, keep each seed's Shakespeare-only
+checkpoint and cut the two calibration inputs:
+
+```bash
+for author in austen doyle; do
+  dd if="$author" of="$author-20.cal" bs=16384 skip=20 count=1
+done
+for seed in 73 101 199; do
+  for author in austen doyle; do
+    for block in 12 28; do
+      for cal in austen doyle; do
+        "$B" --mix-recent "$seed/base.synthera" "$cal-20.cal" \
+          "$author-$block.all" source.txt
+      done
+    done
+  done
+done
+```
