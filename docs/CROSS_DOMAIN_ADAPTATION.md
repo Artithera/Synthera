@@ -459,3 +459,43 @@ The output field `table_heap_bytes` counts reserved row storage including
 spare vector capacity. It excludes fixed-size totals, allocator overhead,
 temporary buffers and the recurrent model. This is an allocation-size
 comparison, not peak process memory or a throughput claim.
+
+## A simple online baseline: recent transition counts
+
+Before comparing learned online updates, measure how much a small
+non-neural cache can recover from the stream itself. The
+[continuous-cache language model](https://arxiv.org/abs/1612.04426)
+motivates the general idea of reusing recent observations. This control
+is simpler: it stores only byte pairs, with no hidden-state similarity
+or gradient updates.
+
+Start each test file with an empty cache. For the preceding byte's row,
+add counts from the last 4,096 observed transitions to 16
+pseudo-observations distributed according to the frozen bigram row.
+Score the current byte first, then add its transition and expire the
+oldest if needed. The training counts never change. This is **prequential
+evaluation**, not frozen held-out scoring, so compare to other methods
+allowed to use the same observed prefix.
+
+| Test excerpt | Shakespeare-only frozen BPB | Shakespeare-only + cache | Pooled frozen BPB | Pooled + cache |
+| --- | ---: | ---: | ---: | ---: |
+| Austen original | 4.38188 | 3.63170 | 3.54270 | 3.52503 |
+| Austen additional | 4.15163 | 3.57903 | 3.51938 | 3.48318 |
+| Doyle original | 4.31674 | 3.64691 | 3.57988 | 3.55105 |
+| Doyle additional | 4.17974 | 3.59876 | 3.54489 | 3.52794 |
+
+“Pooled” includes the separate 64 KiB target adaptation excerpt alongside
+Shakespeare; the left pair has never seen target-author text before the
+test starts. The cache recovered 0.57–0.75 BPB from those cold starts and
+0.02–0.04 BPB with a pooled prior. Window and prior strength were kept
+fixed; no model was fitted to these test excerpts in advance.
+
+With `B` set to the release `byte_bigram` example, run in each prepared
+author directory:
+
+```bash
+for test in target-holdout.txt target-fresh.txt; do
+  "$B" --recent "$test" source-train.txt
+  "$B" --recent "$test" source-train.txt target-adapt.txt
+done
+```

@@ -1,6 +1,13 @@
 //! Frozen first-order byte baseline. Fit only on explicit training files.
 
-use std::{env, fs::File, io::Read, mem::size_of, path::PathBuf};
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    fs::File,
+    io::Read,
+    mem::size_of,
+    path::PathBuf,
+};
 use synthera::{LazyModel, Result};
 
 const BYTES: usize = 256;
@@ -152,6 +159,87 @@ fn fit_files(
     Ok(model)
 }
 
+const CACHE_WINDOW: usize = 4096;
+const CACHE_PRIOR: f64 = 16.0;
+type Transition = (u16, u8);
+
+struct RecentCounts {
+    window: usize,
+    history: VecDeque<Transition>,
+    counts: HashMap<Transition, u16>,
+    row_totals: [u16; BYTES + 1],
+}
+
+impl RecentCounts {
+    fn new(window: usize) -> Self {
+        assert!((1..=u16::MAX as usize).contains(&window));
+        Self {
+            window,
+            history: VecDeque::new(),
+            counts: HashMap::new(),
+            row_totals: [0; BYTES + 1],
+        }
+    }
+
+    fn probability(&self, previous: usize, byte: usize, frozen: f64) -> f64 {
+        let count = self
+            .counts
+            .get(&(previous as u16, byte as u8))
+            .copied()
+            .unwrap_or(0);
+        (f64::from(count) + CACHE_PRIOR * frozen)
+            / (f64::from(self.row_totals[previous]) + CACHE_PRIOR)
+    }
+
+    fn observe(&mut self, previous: usize, byte: usize) {
+        if self.history.len() == self.window {
+            let expired = self.history.pop_front().expect("full cache has history");
+            let count = self.counts.get_mut(&expired).expect("history has a count");
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&expired);
+            }
+            self.row_totals[usize::from(expired.0)] -= 1;
+        }
+        let transition = (previous as u16, byte as u8);
+        self.history.push_back(transition);
+        *self.counts.entry(transition).or_default() += 1;
+        self.row_totals[previous] += 1;
+    }
+}
+
+fn score_recent(frozen: &Bigram, stream: impl Read, window: usize) -> Result<(u64, f64, f64)> {
+    let mut cache = RecentCounts::new(window);
+    let (mut bytes, mut frozen_bits, mut recent_bits) = (0, 0.0, 0.0);
+    visit(stream, |previous, byte| {
+        let prior = frozen.probability(previous, byte);
+        frozen_bits -= prior.log2();
+        recent_bits -= cache.probability(previous, byte, prior).log2();
+        cache.observe(previous, byte);
+        bytes += 1;
+        Ok(())
+    })?;
+    if bytes == 0 {
+        return Err("held-out input is empty".into());
+    }
+    Ok((
+        bytes,
+        frozen_bits / bytes as f64,
+        recent_bits / bytes as f64,
+    ))
+}
+
+fn run_recent(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let usage = "usage: byte_bigram --recent <test-file> <training-file> [...]";
+    let test = args.next().ok_or(usage)?.canonicalize()?;
+    let frozen = fit_files(args, &[&test])?;
+    let (bytes, frozen_bpb, recent_bpb) = score_recent(&frozen, File::open(test)?, CACHE_WINDOW)?;
+    println!(
+        "prequential: bytes={bytes} window={CACHE_WINDOW} frozen_bpb={frozen_bpb:.6} recent_bpb={recent_bpb:.6}"
+    );
+    Ok(())
+}
+
 const BLEND_GRID: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
 fn mix_probability(first_order: f64, recurrent: f64, recurrent_weight: f64) -> f64 {
@@ -235,6 +323,9 @@ fn main() -> Result<()> {
     if first.as_os_str() == "--mix" {
         return run_mixture(args);
     }
+    if first.as_os_str() == "--recent" {
+        return run_recent(args);
+    }
     let held_out = first.canonicalize()?;
     let model = fit_files(args, &[&held_out])?;
     let (bytes, bpb, accuracy) = model.evaluate(File::open(held_out)?)?;
@@ -248,6 +339,27 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_cache_expires_counts_and_does_not_learn_the_current_target_early() {
+        let a = usize::from(b'a');
+        let b = usize::from(b'b');
+        let mut recent = RecentCounts::new(2);
+        assert!((recent.probability(a, b, 0.25) - 0.25).abs() < 1e-12);
+        recent.observe(a, b);
+        assert!((recent.probability(a, b, 0.25) - 5.0 / 17.0).abs() < 1e-12);
+        recent.observe(a, a);
+        recent.observe(a, a);
+        assert_eq!(recent.row_totals[a], 2);
+        assert!(!recent.counts.contains_key(&(a as u16, b as u8)));
+        assert!((recent.probability(a, b, 0.25) - 4.0 / 18.0).abs() < 1e-12);
+
+        let mut frozen = Bigram::new();
+        frozen.fit(&b"aba"[..]).unwrap();
+        let (_, static_bpb, cached_bpb) = score_recent(&frozen, &b"a"[..], 2).unwrap();
+        assert_eq!(static_bpb, cached_bpb);
+        assert_eq!(frozen.total, 3);
+    }
 
     #[test]
     fn count_row_matches_dense_counts_during_and_after_promotion() {
