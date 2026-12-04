@@ -48,3 +48,34 @@ for cmd in "$OLD" "$NEW"; do
   "$cmd" eval --model w32.synthera --data stream --cache-groups 8
 done
 ```
+
+## Two-group routing without a temporary ranking vector
+
+When exactly two groups are active, a single scan keeps the winner
+and runner-up under the same score order as general top-k. This
+avoids building a temporary vector and partitioning it. The lower
+group ID still wins a score tie, including ties after a later group
+takes first place. All other active counts keep their old paths.
+
+Using the first 128 KiB from the same synthetic stream above, five
+alternating release-build pairs on an AMD EPYC 9V74 Linux worker gave
+these median rates. The cache capacity equalled the number of groups:
+
+| Width / groups / active / chunk | Before (bytes/s) | After | Change |
+| --- | ---: | ---: | ---: |
+| 1 / 256 / 2 / 1 | 261,956 | 301,656 | +15.2% |
+| 8 / 64 / 2 / 1 | 254,791 | 275,287 | +8.0% |
+| 32 / 8 / 2 / 32 | 96,468 | 98,442 | +2.0% |
+
+The larger gains are on deliberate every-byte routing workloads.
+The default-shaped model routes less often, and one of its five pairs
+ran slightly slower. Reported loss and accuracy matched. Starting from
+the same three initial checkpoints, one epoch of training and a pass
+of full online adaptation at learning rate 0.01 produced byte-identical
+before/after checkpoints on the first 8 KiB.
+
+Reuse the `OLD` and `NEW` procedure above with this change and its parent.
+Create the three models with the table settings and seed 73, using the
+old binary. Run `eval --model <path> --data stream-128 --cache-groups <groups>`
+five times for each binary and model, alternating which binary runs first
+in each pair. Create `stream-128` with `head -c 131072 stream`.
