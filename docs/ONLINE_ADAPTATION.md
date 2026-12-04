@@ -227,3 +227,64 @@ for book in darwin dubois; do
   done
 done
 ```
+
+## A stronger online baseline: two preceding bytes
+
+Does one extra byte of context help a bounded count predictor? The
+order-2 cache cut loss by 0.279–0.407 bits per byte on all eight
+existing 16 KiB excerpts. This is a stronger baseline for testing
+recurrent memory, not a change to Synthera's model.
+
+The new layer counts targets after each **pair** of previous bytes.
+Its probability is `(count + 16 × P1) / (context_total + 16)`, where
+`P1` is the same score-before-observe order-1 probability used above.
+No order-2 history is fitted offline. An unseen pair, or the first two
+targets with insufficient history, uses `P1` unchanged. Each layer
+keeps the most recent 4,096 eligible observations and starts empty per
+file. The added layer stores at most 4,096 live contexts and 4,096 live
+target keys rather than a dense three-byte table. These are bounds on
+live entries, not measurements of allocator memory or process RSS.
+
+| 16 KiB excerpt | Recent order 1 | Recent order 2 | BPB saved |
+| --- | ---: | ---: | ---: |
+| Austen block 12 | 3.631698 | 3.301884 | 0.329814 |
+| Austen block 28 | 3.579030 | 3.250394 | 0.328636 |
+| Doyle block 12 | 3.646911 | 3.367460 | 0.279451 |
+| Doyle block 28 | 3.598758 | 3.312753 | 0.286005 |
+| Darwin block 5 | 3.580895 | 3.174152 | 0.406743 |
+| Darwin block 9 | 3.532548 | 3.140427 | 0.392121 |
+| Du Bois block 5 | 3.647001 | 3.331552 | 0.315449 |
+| Du Bois block 9 | 3.680564 | 3.328522 | 0.352042 |
+
+Both predictors use the same frozen Shakespeare-only prior and score
+the same target bytes. The prior strength of 16 was carried over from
+order 1; there was no calibration or target-author fitting. The
+comparison matches the observation horizon, not memory or compute:
+the order-2 predictor also maintains the order-1 cache and makes extra
+lookups. The excerpts are reused from the earlier studies above, so
+this is not independent validation on new texts or a direct test of
+whether the neural blend still helps.
+
+Build with `cargo build --locked --release --example byte_bigram`.
+Using the same checksummed sources and absolute example binary path
+`B`, run from a scratch directory:
+
+```bash
+set -e
+dd if=shakespeare of=source.txt bs=16384 count=8
+for author in austen doyle darwin dubois; do
+  case "$author" in
+    austen|doyle) blocks='12 28' ;;
+    darwin|dubois) blocks='5 9' ;;
+  esac
+  for block in $blocks; do
+    f="$author-$block.order2-test"
+    dd if="$author" of="$f" bs=16384 skip="$block" count=1
+    "$B" --recent-order2 "$f" source.txt
+    "$B" --recent "$f" source.txt
+  done
+done
+```
+
+The standalone order-1 control matched `recent_bpb` from
+`--recent-order2` to all six printed decimals on all eight excerpts.
