@@ -802,3 +802,57 @@ selected weights, and the `fixed_003_bpb` fields for the matched
 the standalone comparators to all printed decimals. The neural-only
 online score matched the standalone `adapt` report within 0.000006
 BPB, the combined rounding precision of the two reports.
+
+## Does calibrating the online learning rate close the parser gap?
+
+It narrows the gap, but does not close it. The independent statement
+parser calibration selected 0.1, the highest tested and highest
+accepted rate, for all three seeds. Compared with the default 0.01,
+that saved 0.296–0.384 BPB on the four held-out excerpts across all
+12 seed/excerpt comparisons. The order-2 unigram blend still led by
+1.25–1.64 BPB on the full-excerpt means and 1.07–1.51 on the final
+4 KiB means.
+
+| Parser excerpt | Full 0.01 | Full 0.1 | Order 2 + unigram | Last 4 KiB 0.01 | Last 4 KiB 0.1 | Last 4 KiB counts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Expression block 1 | 4.182 | 3.858 | 2.423 | 3.468 | 3.148 | 2.076 |
+| Expression block 3 | 3.781 | 3.481 | 2.230 | 3.877 | 3.492 | 2.194 |
+| Type block 0 | 4.618 | 4.254 | 2.618 | 4.454 | 4.036 | 2.528 |
+| Type block 1 | 4.466 | 4.125 | 2.608 | 4.511 | 4.096 | 2.601 |
+
+All selections used the same 16 KiB calibration bytes, scoring each
+target before an update. Average calibration losses across the
+three seeds were 4.387, 4.338, 4.231, 4.090 and 3.938 BPB at rates
+0.001, 0.003, 0.01, 0.03 and 0.1 respectively. Each test starts
+from the original parser-fitted checkpoint and fresh session; no
+weights learned during calibration are reused. The count control is
+unchanged, and tail scores use the preceding prefix method. This
+one-domain, one-configuration sweep neither establishes a universal
+default nor supports extrapolating beyond the permitted range.
+
+To reproduce, use the same checkpoints, Rust files, and `S` from the
+preceding parser experiments. In a fresh scratch run, after creating
+`rust-cal` and the `*.parser-test` files:
+
+```bash
+set -e
+score() { sed -n 's/.* bpb=\([^ ]*\).*/\1/p' "$1"; }
+for seed in 73 101 199; do
+  base="rust-$seed/base.synthera"
+  for rate in 0.001 0.003 0.01 0.03 0.1; do
+    p="rate-$seed-$rate"
+    "$S" adapt --model "$base" --data rust-cal --lr "$rate" --out "$p.synthera" > "$p.log"
+    printf '%s %s\n' "$rate" "$(score "$p.log")"
+  done > "rates-$seed.tsv"
+  rate=$(sort -g -k2,2 -k1,1 "rates-$seed.tsv" | head -n1 | cut -d' ' -f1)
+  for f in *.parser-test; do
+    head -c 12288 "$f" > "$f.prefix"
+    for part in "$f" "$f.prefix"; do
+      "$S" adapt --model "$base" --data "$part" --lr "$rate" \
+        --out "$part.calibrated-$seed.synthera" > "$part.calibrated-$seed.log"
+    done
+  done
+done
+```
+
+Repeat with the fixed 0.01 control as in the prior online test.
