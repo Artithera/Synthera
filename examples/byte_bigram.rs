@@ -442,18 +442,26 @@ fn score_count_blends<const N: usize>(
     stream: impl Read,
     unigram_weights: [f64; N],
     bigram_weights: [f64; N],
+    order2: bool,
 ) -> Result<(u64, [f64; N], [f64; N])> {
     let mut cache = RecentCounts::new(CACHE_WINDOW);
+    let mut pairs = order2.then(|| RecentPairs::new(CACHE_WINDOW));
     let (mut bytes, mut unigram_loss, mut bigram_loss) = (0, [0.0; N], [0.0; N]);
     visit(stream, |previous, target| {
         let bigram = first_order.probability(previous, target);
         let unigram = first_order.unigram(target);
         let recent = cache.probability(previous, target, bigram);
+        let recent = pairs
+            .as_ref()
+            .map_or(recent, |counts| counts.predict(previous, target, recent));
         for (sum, weight) in unigram_loss.iter_mut().zip(unigram_weights) {
             *sum -= mix_probability(recent, unigram, weight).log2();
         }
         for (sum, weight) in bigram_loss.iter_mut().zip(bigram_weights) {
             *sum -= mix_probability(recent, bigram, weight).log2();
+        }
+        if let Some(counts) = &mut pairs {
+            counts.observe_byte(previous, target);
         }
         cache.observe(previous, target);
         bytes += 1;
@@ -469,18 +477,21 @@ fn score_count_blends<const N: usize>(
     ))
 }
 
-fn run_count_blends(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
+fn run_count_blends<const N: usize>(
+    mut args: impl Iterator<Item = PathBuf>,
+    grid: [f64; N],
+    order2: bool,
+) -> Result<()> {
     let usage =
-        "usage: byte_bigram --mix-counts <calibration-file> <test-file> <training-file> [...]";
+        "usage: byte_bigram [--mix-counts|--mix-order2-counts] <calibration-file> <test-file> <training-file> [...]";
     let calibration = args.next().ok_or(usage)?.canonicalize()?;
     let test = args.next().ok_or(usage)?.canonicalize()?;
     if test == calibration {
         return Err("test path must not also be used for calibration".into());
     }
     let counts = fit_files(args, &[&calibration, &test])?;
-    let grid = RECENT_BLEND_GRID;
     let (calibration_bytes, unigram_cal, bigram_cal) =
-        score_count_blends(&counts, File::open(calibration)?, grid, grid)?;
+        score_count_blends(&counts, File::open(calibration)?, grid, grid, order2)?;
     let unigram_weight = blend_weight(grid, unigram_cal);
     let bigram_weight = blend_weight(grid, bigram_cal);
     let (test_bytes, [recent_bpb, unigram_blend_bpb], [_, bigram_blend_bpb]) = score_count_blends(
@@ -488,9 +499,15 @@ fn run_count_blends(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
         File::open(test)?,
         [0.0, unigram_weight],
         [0.0, bigram_weight],
+        order2,
     )?;
+    let (label, digits) = if order2 {
+        ("order2_bpb", 3)
+    } else {
+        ("recent_bpb", 2)
+    };
     println!(
-        "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} recent_bpb={recent_bpb:.6} unigram_weight={unigram_weight:.2} unigram_blend_bpb={unigram_blend_bpb:.6} bigram_weight={bigram_weight:.2} bigram_blend_bpb={bigram_blend_bpb:.6}"
+        "prequential: calibration_bytes={calibration_bytes} test_bytes={test_bytes} window={CACHE_WINDOW} {label}={recent_bpb:.6} unigram_weight={unigram_weight:.digits$} unigram_blend_bpb={unigram_blend_bpb:.6} bigram_weight={bigram_weight:.digits$} bigram_blend_bpb={bigram_blend_bpb:.6}"
     );
     Ok(())
 }
@@ -593,7 +610,10 @@ fn main() -> Result<()> {
         return run_mixture(args, CountMode::RecentPairs { reset_neural: true });
     }
     if first.as_os_str() == "--mix-counts" {
-        return run_count_blends(args);
+        return run_count_blends(args, RECENT_BLEND_GRID, false);
+    }
+    if first.as_os_str() == "--mix-order2-counts" {
+        return run_count_blends(args, PAIR_BLEND_GRID, true);
     }
     if first.as_os_str() == "--recent" {
         return run_recent(args);
@@ -738,7 +758,7 @@ mod tests {
         let test = b"abcab";
         let (_, frozen_bpb, recent_bpb) = score_recent(&frozen, &test[..], CACHE_WINDOW).unwrap();
         let (_, [uru, unigram_bpb], [bru, bigram_bpb]) =
-            score_count_blends(&frozen, &test[..], [0.0, 1.0], [0.0, 1.0]).unwrap();
+            score_count_blends(&frozen, &test[..], [0.0, 1.0], [0.0, 1.0], false).unwrap();
         let expected_unigram = -test
             .iter()
             .map(|&b| frozen.unigram(b.into()).log2())
@@ -748,7 +768,12 @@ mod tests {
         assert_eq!(bru, recent_bpb);
         assert_eq!(bigram_bpb, frozen_bpb);
         assert_eq!(unigram_bpb, expected_unigram);
-        assert!(score_count_blends(&frozen, &[][..], [0.0], [0.0]).is_err());
+        let (_, _, order2_bpb) = score_recent_pairs(&frozen, &test[..], CACHE_WINDOW).unwrap();
+        let (_, [uni_base, uni], [bi_base, bi]) =
+            score_count_blends(&frozen, &test[..], [0.0, 1.0], [0.0, 1.0], true).unwrap();
+        assert_eq!([uni_base, bi_base], [order2_bpb; 2]);
+        assert_eq!([uni, bi], [unigram_bpb, bigram_bpb]);
+        assert!(score_count_blends(&frozen, &[][..], [0.0], [0.0], false).is_err());
     }
 
     #[test]
