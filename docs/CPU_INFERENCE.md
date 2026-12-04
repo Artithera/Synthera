@@ -113,3 +113,36 @@ with one LF after each copy. Initialize each shape and train on the
 warmup with the old binary for one epoch at learning rate 0.04. Start
 each paired `adapt --bias-only --lr 0.01` run from that same model,
 and use a fresh output path each time.
+
+## Bounded projection updates in readout-only streams
+
+The streaming readout-only mode needs the current neuron activations
+but does not update neuron or router weights. It uses current session
+state instead of keeping training snapshots. For each output row,
+the update skips per-weight clipping only when the gradient factor
+and every activation are finite and within `[-1, 1]`. Their product
+cannot escape that interval. Other values use the original checked
+update, and the multiplication order is unchanged. Full adaptation
+still calls the original recurrent step; mode selection is outside the
+byte loop. The public single-step method also retains its original path.
+
+Use the warmup checkpoints and adaptation sentence above. Score 32 KiB
+instead of 64 KiB with `--readout-only --lr 0.01`. Five alternating
+before/after release-build pairs on an AMD EPYC 9V74 Linux worker gave
+these median rates:
+
+| Width / groups / active | Before (bytes/s) | After | Change |
+| --- | ---: | ---: | ---: |
+| 8 / 2 / 1 | 208,912 | 320,399 | +53.4% |
+| 32 / 8 / 2 | 38,780 | 78,534 | +102.5% |
+| 64 / 8 / 4 | 10,153 | 19,280 | +89.9% |
+
+All paired readout-only checkpoints matched byte for byte. Separate
+tests compare the new kernel with the original on saturated and
+nonfinite inputs and compare every prediction in a readout stream.
+
+As a control, the same full-adaptation command without the mode flag
+produced identical checkpoints and median throughput changes of +0.9%,
+−1.5% and −0.1%, respectively. Those controls used seven alternating
+128 KiB pairs at width 8 and five 32 KiB pairs at widths 32 and 64.
+The reported gains are specific to readout-only streaming.

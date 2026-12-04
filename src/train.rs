@@ -451,6 +451,21 @@ pub fn adapt_with_update(
     lr: f32,
     update: OnlineUpdate,
 ) -> Result<Metrics> {
+    match update {
+        OnlineUpdate::ReadoutOnly => adapt_stream(model, path, |model, session, input, target| {
+            model.adapt_stream_readout_step(session, input, target, lr)
+        }),
+        _ => adapt_stream(model, path, |model, session, input, target| {
+            model.adapt_step_with_update(session, input, target, lr, update)
+        }),
+    }
+}
+
+fn adapt_stream(
+    model: &mut Model,
+    path: &Path,
+    mut step: impl FnMut(&mut Model, &mut Session, u16, u8) -> Result<[f32; VOCAB]>,
+) -> Result<Metrics> {
     let files = corpus_files(path)?;
     let start = Instant::now();
     let mut metrics = Metrics::default();
@@ -461,15 +476,19 @@ pub fn adapt_with_update(
         let mut buffer = [0u8; 65536];
         loop {
             let n = reader.read(&mut buffer)?;
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             for &target in &buffer[..n] {
-                let probabilities = model.adapt_step_with_update(&mut session, input, target, lr, update)?;
+                let probabilities = step(model, &mut session, input, target)?;
                 metrics.record(&probabilities, target);
                 input = target as u16;
             }
         }
     }
-    if metrics.bytes == 0 { return Err("corpus contains zero bytes".into()); }
+    if metrics.bytes == 0 {
+        return Err("corpus contains zero bytes".into());
+    }
     metrics.elapsed = start.elapsed();
     Ok(metrics)
 }
