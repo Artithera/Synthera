@@ -499,6 +499,28 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16) {
         session.selected.push(best);
         return;
     }
+    if config.active == 2 {
+        let mut scores = scores;
+        let mut best = scores.next().expect("validated at least two groups");
+        let mut second = scores.next().expect("validated at least two groups");
+        if order(&second, &best).is_lt() {
+            std::mem::swap(&mut best, &mut second);
+        }
+        // Keep the best ordered pair without collecting or partitioning all
+        // scores; use the same total order as the general top-k path.
+        for entry in scores {
+            if order(&entry, &second).is_lt() {
+                if order(&entry, &best).is_lt() {
+                    second = best;
+                    best = entry;
+                } else {
+                    second = entry;
+                }
+            }
+        }
+        session.selected.extend([best.0, second.0]);
+        return;
+    }
     let mut ranks: Vec<_> = scores.collect();
     if config.active < ranks.len() {
         ranks.select_nth_unstable_by(config.active, order);
@@ -708,6 +730,25 @@ mod plasticity_tests {
                 assert_eq!(state.selected, (0..active).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn top_two_keeps_earlier_ties_after_promotions() {
+        let config = Config {
+            groups: 6,
+            active: 2,
+            width: 1,
+            chunk: 1,
+            seed: 73,
+        };
+        let mut state = Session::new(&config);
+        let mut router = vec![0.0; INPUTS * config.groups];
+        router[..6].copy_from_slice(&[-2.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+        route(&config, &router, &mut state, 0);
+        assert_eq!(state.selected, [3, 4]);
+        router[..6].copy_from_slice(&[-9.0, -8.0, -8.0, -7.0, -12.0, -10.0]);
+        route(&config, &router, &mut state, 0);
+        assert_eq!(state.selected, [3, 1]);
     }
 
     #[test]
