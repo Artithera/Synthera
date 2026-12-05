@@ -153,6 +153,14 @@ impl Session {
         }
     }
 
+    /// Group IDs used by the latest prediction, in processing order.
+    ///
+    /// Empty before the session's first prediction. The selection may be
+    /// carried forward between routing ticks.
+    pub fn active_groups(&self) -> &[usize] {
+        &self.selected
+    }
+
     /// Enable autonomous fast adaptation. Resetting the session discards these traces.
     pub fn enable_plasticity(&mut self) {
         if self.plasticity.is_none() {
