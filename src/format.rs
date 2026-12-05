@@ -125,17 +125,35 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     Ok(Header { file, config, route_every, router, bias, trained_bytes, group_offset, file_bytes })
 }
 
-pub(crate) fn read_group(file: &mut File, config: &Config, start: u64, index: usize) -> Result<Group> {
-    if index >= config.groups { return Err("invalid group index".into()); }
+pub(crate) fn read_group(
+    file: &mut File,
+    config: &Config,
+    start: u64,
+    index: usize,
+) -> Result<Group> {
+    let mut group = Group::zero(config.width);
+    read_group_into(file, config, start, index, &mut group)?;
+    Ok(group)
+}
+
+pub(crate) fn read_group_into(
+    file: &mut File,
+    config: &Config,
+    start: u64,
+    index: usize,
+    group: &mut Group,
+) -> Result<()> {
+    if index >= config.groups {
+        return Err("invalid group index".into());
+    }
     let offset = start + (index as u64) * (Group::floats(config.width) as u64) * 4;
     file.seek(SeekFrom::Start(offset))?;
-    let mut group = Group::zero(config.width);
     // Read bounded blocks instead of issuing one file read per weight.
     let mut buffer = [0u8; 8192];
     for array in group.arrays_mut() {
         read_group_array(file, array, &mut buffer)?;
     }
-    Ok(group)
+    Ok(())
 }
 
 fn read_group_array(
