@@ -122,6 +122,61 @@ starting at Shakespeare block 25 (zero-indexed). Score that stream
 with seed 73 as above, pin to the same CPU, and rotate model order
 across six measured rounds after warming up each model once.
 
+### Does longer training close the stored-capacity gap?
+
+Not at an equal epoch budget in this pilot. With the same two
+active groups per byte, the eight-group model improved after
+replaying the training prefix, but the two-group model still led
+in all 12 seed/excerpt comparisons at epochs 3, 6, and 12. The
+mean gap grew from 0.052 BPB at epoch 3 to 0.390 at epoch 6, then
+narrowed to 0.349 at epoch 12. The eight-group model at epoch 12
+did beat the two-group model at epoch 3 in every comparison, but
+that used four times as many training byte exposures.
+
+| 16 KiB excerpt | 2 groups, 6 epochs | 2 groups, 12 epochs | 8 groups, 6 epochs | 8 groups, 12 epochs | Frozen first-order counts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shakespeare block 42 | 4.564 | 4.150 | 4.971 | 4.560 | 4.014 |
+| Shakespeare block 60 | 4.431 | 4.035 | 4.834 | 4.429 | 3.821 |
+| Austen block 12 | 4.470 | 4.248 | 4.832 | 4.538 | 4.382 |
+| Austen block 28 | 4.333 | 4.095 | 4.721 | 4.398 | 4.152 |
+
+Mean BPB across seeds 73, 101 and 199, except deterministic
+counts. The two-group model at epoch 12 beat the frozen
+first-order reference in five of six Austen results, but not
+on Shakespeare. That is a cross-author result against a frozen
+reference, not a win over the stronger adaptive count baselines.
+
+Only the number of repeated passes changed relative to the
+preceding pilot; the prefix, excerpts, shape within each arm,
+and 0.04 training rate stayed fixed. No validation checkpoint
+was selected. Average possible group exposure is not observed
+per-group utilization, and matching epochs is not matching
+router work. The result does not establish why the larger
+model learns more slowly or what happens with more unique text.
+
+With the same pinned inputs and split files from the preceding
+experiment, run this in new output directories:
+
+```bash
+set -e
+for seed in 73 101 199; do
+  d="long-$seed"; mkdir "$d"
+  for g in 2 8; do
+    model="$d/$g.init"
+    "$S" init --groups "$g" --active 2 --width 8 --chunk 32 --seed "$seed" --out "$model"
+    prev=0
+    for e in 3 6 12; do
+      next="$d/$g-$e.synthera"
+      "$S" train --model "$model" --data source --epochs "$((e-prev))" --lr 0.04 --out "$next"
+      model="$next"; prev="$e"
+      for f in shakespeare-{42,60} austen-{12,28}; do
+        "$S" eval --model "$model" --data "$f" --cache-groups "$g"
+      done
+    done
+  done
+done
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
