@@ -548,6 +548,53 @@ for seed in 73 101 199; do
 done
 ```
 
+### A single signal does not explain the dense reset failures
+
+Repeat the twelve-epoch 0.04 runs with a single intervention after 32
+or 256 bytes, clearing selected session variables instead of starting
+a new session. At the intervention, leave the previous byte, routing
+clock, and surprise value untouched; weights stay frozen. Both offsets
+fall on routing boundaries for the dense model; the sparse model
+routes on every byte.
+
+| Seed 101 excerpt and offset | No reset | Voltage + both traces | Same plus relay bus | Full reset |
+| --- | ---: | ---: | ---: | ---: |
+| syn Item 1, 32 | 7.184 | 4.026 | 4.026 | 4.026 |
+| syn Item 1, 256 | 7.184 | 6.127 | 4.077 | 4.077 |
+| rustc Type 0, 32 | 3.859 | 3.859 | 11.924 | 11.924 |
+
+On rustc Type 0, clearing just the relay bus changed loss by less than
+0.001 BPB for seed 101. But clearing it **together** with voltage and
+both traces reproduced the full-reset failure on all three dense seeds.
+For syn Item 1, clearing just the two slow traces at byte 256 made
+seed 101 worse (7.184 to 8.977); clearing voltage with them reversed
+the direction of the effect. Across eight excerpts, three seeds, and
+two offsets, the tested partial and full resets each moved sparse loss
+by less than 0.007 BPB. The sparse comparison differs in both routing
+and total parameters. These are interactions at particular states and
+offsets, not evidence for deleting a signal or adopting periodic resets.
+
+To reproduce, add this temporary method to `impl Session` in a scratch
+checkout. The relay consumes the current `bus` after a swap; the old
+buffer is overwritten before it can be read again.
+
+```rust
+pub fn probe_reset(&mut self, mask: u32) {
+    if mask & 1 != 0 { self.v.fill(0.0); self.energy_width = 0; }
+    if mask & 2 != 0 { self.c.fill(0.0); }
+    if mask & 4 != 0 { self.p.fill(0.0); }
+    if mask & 8 != 0 { self.bus.fill(0.0); }
+}
+```
+
+In `examples/context_reset.rs`, replace the assignment
+`*session = model.session()` in the scoring loop with
+`session.probe_reset(MASK)`. Build and run `context_reset --once` with
+the same checkpoints and eight excerpts above. Use masks 7 and 15 for
+the two partial resets in the table, 8 for the bus alone, and 6 for
+the slow traces. Keep the unmodified example as the full-reset control.
+Discard the scratch changes afterwards.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
