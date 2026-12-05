@@ -221,3 +221,20 @@ Compare release builds from before and after the change. From the
 48–51 as one 64 KiB stream. Initialize with `--groups 8 --active 2
 --width 8 --chunk 32 --route-every 1` and seeds 73, 101, and 199.
 Use `eval --cache-groups 2` and alternate which binary runs first.
+
+### Refill a cache slot without reallocating its weights
+
+When the lazy cache evicts a same-width group, it now refills
+that group's ten existing weight buffers instead of allocating
+new ones. The group becomes visible under its new ID only after
+all weights pass validation. A failed refill drops the partially
+written block. This changes neither resident capacity nor the
+checkpoint format.
+
+In the same 64 KiB, two-group-cache benchmark above, this step
+alone increased throughput by **4–12%** across three trained
+width-eight seeds (four alternating pairs after warmup, repeated
+with the stream pinned to two different cores on the same CPU).
+The reported BPB and accuracy were unchanged. With eight groups
+resident or an untrained width-32 checkpoint, the measured gains were
+about 1% in the first run, within the spread of paired results.

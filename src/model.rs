@@ -516,10 +516,38 @@ impl LazyModel {
                         .filter(|j| self.blocks[*j].is_some() && !indexes.contains(j))
                         .min_by_key(|j| self.last_use[*j])
                         .ok_or("cache too small for the selected group set")?;
-                    self.blocks[victim] = None;
+                    let block = self.blocks[victim].as_mut().expect("resident victim");
+                    if block.electrical.len() == self.config.width {
+                        // Publish the slot at its new ID only after a complete read.
+                        if let Err(err) = format::read_group_into(
+                            &mut self.file,
+                            &self.config,
+                            self.offset,
+                            i,
+                            block,
+                        ) {
+                            // Some arrays may already contain weights for the new ID.
+                            self.blocks[victim] = None;
+                            return Err(err);
+                        }
+                        self.blocks.swap(victim, i);
+                    } else {
+                        self.blocks[victim] = None;
+                        self.blocks[i] = Some(format::read_group(
+                            &mut self.file,
+                            &self.config,
+                            self.offset,
+                            i,
+                        )?);
+                    }
+                } else {
+                    self.blocks[i] = Some(format::read_group(
+                        &mut self.file,
+                        &self.config,
+                        self.offset,
+                        i,
+                    )?);
                 }
-                self.blocks[i] = Some(format::read_group(
-                    &mut self.file, &self.config, self.offset, i)?);
             }
             self.last_use[i] = self.clock;
         }
@@ -826,6 +854,59 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
 #[cfg(test)]
 mod plasticity_tests {
     use super::*;
+
+    #[test]
+    fn lazy_replacement_reuses_storage_and_discards_failed_loads() {
+        use std::fs::{self, OpenOptions};
+        use std::io::{Seek, SeekFrom, Write};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "synthera-lazy-reuse-{}-{stamp}.synthera",
+            std::process::id()
+        ));
+        let eager = Model::new(Config {
+            groups: 3,
+            active: 1,
+            width: 8,
+            chunk: 1,
+            seed: 73,
+        })
+        .unwrap();
+        eager.save(&path).unwrap();
+        let mut lazy = LazyModel::load(&path, 1).unwrap();
+        lazy.ensure(&[0]).unwrap();
+        let ptrs = lazy.blocks[0]
+            .as_ref()
+            .unwrap()
+            .arrays()
+            .map(|w| w.as_ptr());
+        lazy.ensure(&[1]).unwrap();
+        assert!(lazy.blocks[0].is_none());
+        let reused = lazy.blocks[1].as_ref().unwrap().arrays();
+        assert_eq!(ptrs, reused.map(|w| w.as_ptr()));
+        assert_eq!(reused, eager.groups[1].arrays());
+
+        // Fail late in a load, after the victim's other arrays changed.
+        let mut writable = OpenOptions::new().write(true).open(&path).unwrap();
+        let last = lazy.offset + (3 * Group::floats(8) - 1) as u64 * 4;
+        writable.seek(SeekFrom::Start(last)).unwrap();
+        writable.write_all(&f32::NAN.to_le_bytes()).unwrap();
+        drop(writable);
+        assert!(lazy.ensure(&[2]).is_err());
+        assert_eq!(lazy.resident_groups(), 0);
+        lazy.ensure(&[1]).unwrap();
+        assert_eq!(
+            lazy.blocks[1].as_ref().unwrap().arrays(),
+            eager.groups[1].arrays()
+        );
+        drop(lazy);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn prediction_matches_traced_forward_with_and_without_plasticity() {
