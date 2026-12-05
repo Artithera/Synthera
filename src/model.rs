@@ -131,11 +131,13 @@ impl Plasticity {
 
 #[derive(Clone, Debug)]
 pub struct Session {
-    pub(crate) v: Vec<f32>,
+    v: Vec<f32>,
     pub(crate) c: Vec<f32>,
     pub(crate) p: Vec<f32>,
     pub(crate) bus: Vec<f32>,
     previous_bus: Vec<f32>,
+    routing_energy: Vec<f32>,
+    energy_width: usize,
     pub(crate) selected: Vec<usize>,
     pub(crate) ticks: u64,
     pub(crate) surprise: f32,
@@ -149,6 +151,8 @@ impl Session {
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
             bus: vec![0.0; config.width],
             previous_bus: vec![0.0; config.width],
+            routing_energy: Vec::new(),
+            energy_width: 0,
             selected: Vec::new(),
             ticks: 0, surprise: 0.0, plasticity: None,
         }
@@ -614,30 +618,64 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, rou
         (input as usize) < INPUTS,
         "input must be a byte or START token"
     );
-    if session.ticks % route_every as u64 != 0 {
-        return;
+    if route_every != 1 {
+        session.energy_width = 0;
+        if session.ticks % route_every as u64 != 0 {
+            return;
+        }
     }
-    let scores = (0..config.groups).map(|g| {
+    let energy = |g| {
         let offset = g * config.width;
-        let energy = session.v[offset..offset + config.width]
+        session.v[offset..offset + config.width]
             .iter()
             .map(|v| v.abs())
             .sum::<f32>()
-            / config.width as f32;
-        (
-            g,
-            router[input as usize * config.groups + g] + 0.08 * energy,
-        )
-    });
-    let order =
-        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-    session.selected.clear();
-    if config.active == 1 {
-        let (best, _) = scores.min_by(order).expect("validated at least one group");
-        session.selected.push(best);
+            / config.width as f32
+    };
+    let row = &router[input as usize * config.groups..][..config.groups];
+    if route_every != 1 {
+        let scores = row
+            .iter()
+            .enumerate()
+            .map(|(g, &weight)| (g, weight + 0.08 * energy(g)));
+        select_groups(config.active, &mut session.selected, scores);
         return;
     }
-    if config.active == 2 {
+    // Between consecutive routing ticks only the previous active groups
+    // could have changed voltages. Recompute the rest on cache invalidation.
+    if session.energy_width == config.width && session.routing_energy.len() == config.groups {
+        for &g in &session.selected {
+            session.routing_energy[g] = energy(g);
+        }
+    } else {
+        session.routing_energy.resize(config.groups, 0.0);
+        for g in 0..config.groups {
+            session.routing_energy[g] = energy(g);
+        }
+        session.energy_width = config.width;
+    }
+    let scores = row
+        .iter()
+        .zip(&session.routing_energy)
+        .enumerate()
+        .map(|(g, (&weight, &energy))| (g, weight + 0.08 * energy));
+    select_groups(config.active, &mut session.selected, scores);
+}
+
+fn select_groups(
+    active: usize,
+    selected: &mut Vec<usize>,
+    scores: impl Iterator<Item = (usize, f32)>,
+) {
+    let order =
+        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    selected.clear();
+    if active == 1 {
+        let (best, _) = scores.min_by(order).expect("validated at least one group");
+        selected.push(best);
+        return;
+    }
+    if active == 2 {
         let mut scores = scores;
         let mut best = scores.next().expect("validated at least two groups");
         let mut second = scores.next().expect("validated at least two groups");
@@ -656,18 +694,18 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, rou
                 }
             }
         }
-        session.selected.extend([best.0, second.0]);
+        selected.extend([best.0, second.0]);
         return;
     }
     let mut ranks: Vec<_> = scores.collect();
-    if config.active < ranks.len() {
-        ranks.select_nth_unstable_by(config.active, order);
-        ranks.truncate(config.active);
+    if active < ranks.len() {
+        ranks.select_nth_unstable_by(active, order);
+        ranks.truncate(active);
     }
     // Preserve the exact processing order, including lower IDs on ties:
     // reordering active groups could change floating-point accumulation.
     ranks.sort_unstable_by(order);
-    session.selected.extend(ranks.into_iter().map(|(i, _)| i));
+    selected.extend(ranks.into_iter().map(|(i, _)| i));
 }
 
 // Inference advances the same recurrence without constructing per-cell traces.
@@ -863,9 +901,54 @@ mod plasticity_tests {
                 }
 
                 router.fill(0.0);
-                state.v.fill(0.0);
+                let mut state = Session::new(&config);
                 route(&config, &router, &mut state, START, config.chunk);
                 assert_eq!(state.selected, (0..active).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn cached_routing_matches_full_sort_during_recurrence() {
+        for active in [1, 2, 3, 8] {
+            let mut model = Model::new(Config {
+                groups: 8,
+                active,
+                width: 8,
+                chunk: 4,
+                seed: 73,
+            })
+            .unwrap();
+            let mut session = model.session();
+            session.enable_plasticity();
+            let mut input = START;
+            for i in 0..256 {
+                // Exercise invalidation when switching to the normal cadence
+                // and then resuming every-byte routing on the same session.
+                let interval = if (73..151).contains(&i) { 4 } else { 1 };
+                model.set_routing_interval(interval).unwrap();
+                let expected = if session.ticks % interval as u64 == 0 {
+                    let row = &model.router[input as usize * 8..][..8];
+                    let mut ranks: Vec<_> = session
+                        .v
+                        .chunks_exact(8)
+                        .zip(row)
+                        .enumerate()
+                        .map(|(g, (v, weight))| {
+                            let mean = v.iter().map(|x| x.abs()).sum::<f32>() / 8.0;
+                            (g, weight + 0.08 * mean)
+                        })
+                        .collect();
+                    ranks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    ranks[..active].iter().map(|(g, _)| *g).collect()
+                } else {
+                    session.selected.clone()
+                };
+                let p = model.predict(&mut session, input);
+                assert_eq!(session.selected, expected, "active={active}, step={i}");
+                let byte = ((i * 29 + i / 3) % 256) as u8;
+                session.observe(&p, byte);
+                input = u16::from(byte);
             }
         }
     }
