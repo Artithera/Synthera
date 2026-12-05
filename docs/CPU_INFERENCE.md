@@ -194,3 +194,30 @@ done
 Use the same CPU affinity for all timing runs if available.
 Ignore the first rate per setting and take the median of the
 remaining five.
+
+## Reuse routing energy between consecutive byte decisions
+
+Every-byte routing now updates the mean absolute voltage for the
+previously active groups and reuses the other means. Inactive groups
+have not changed since the previous decision. That keeps the same
+addition order inside each mean, router scores, and tie breaks.
+Longer intervals retain the full recomputation on routing ticks.
+The first every-byte decision allocates one float per group in the
+session. Checkpoints contain no cache state and need no conversion.
+
+On one pinned AMD EPYC 9V74 core, a two-group lazy cache was
+**8–14% faster** across three width-eight checkpoints trained
+with every-byte routing (median of five paired trials per seed).
+The same seed-73 checkpoint gained 2% with all eight groups
+resident. An interval-32, width-eight untrained control with all
+eight groups resident moved about −2%. These are warm-cache,
+single-stream results, not a claim about other CPUs. The CLI loss
+and accuracy stayed unchanged, and training the seed-73 model
+from scratch produced a byte-identical checkpoint.
+
+Compare release builds from before and after the change. From the
+[pinned Shakespeare file](CROSS_DOMAIN_ADAPTATION.md), fit the first
+131,072 bytes for three epochs at rate 0.04. Hold out 16 KiB blocks
+48–51 as one 64 KiB stream. Initialize with `--groups 8 --active 2
+--width 8 --chunk 32 --route-every 1` and seeds 73, 101, and 199.
+Use `eval --cache-groups 2` and alternate which binary runs first.
