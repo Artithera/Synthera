@@ -1075,3 +1075,70 @@ for seed in 73 101 199; do
   done
 done
 ```
+
+## Which weights still need online updates after replay?
+
+After twelve replay passes, readout-only updates recovered about
+87% of the mean full-update improvement on the four held-out
+book excerpts. Bias-only recovered 75%, and session-local
+plasticity alone recovered 31%. Full updates beat readout-only
+in 10 of 12 comparisons, by at most 0.031 BPB. The two exceptions
+favored readout-only by less than 0.002 BPB.
+
+| 16 KiB excerpt | Frozen | Transient only | Bias only | Readout only | Full |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Austen block 16 | 3.6638 | 3.6447 | 3.5967 | 3.5866 | 3.5750 |
+| Austen block 32 | 3.6303 | 3.6156 | 3.6091 | 3.6067 | 3.6033 |
+| Doyle block 16 | 3.5962 | 3.5856 | 3.5781 | 3.5745 | 3.5700 |
+| Doyle block 32 | 3.6704 | 3.6620 | 3.6495 | 3.6454 | 3.6436 |
+
+Cells are mean held-out bits per byte across seeds 73, 101 and
+199. The mean loss penalty for restricting full updates to the
+readout was 0.0053 BPB for whole excerpts and 0.0067 BPB for the
+final 4 KiB. All persistent-update modes retain the same type of
+session-local plasticity, so the mode comparison is about the
+scope of persistent updates, not whether to enable transient
+plasticity. The earlier order-2 count baseline still beats all
+modes on every excerpt mean.
+
+On the seed-73 Austen block 16 spot check, readout-only delivered
+312,388 bytes/s versus 223,380 for full updates (about 40% faster).
+Bias-only ran at 362,786 bytes/s. These are medians of nine
+CPU-pinned, rotating-order Linux release runs on AMD EPYC 9V74,
+after one warmup per mode, using the CLI's stream throughput.
+That is a one-checkpoint speed spot check, not a general CPU or
+Windows performance claim. No default changes follow from it.
+
+Use the preceding replay and calibration protocols to prepare
+`replay-$seed/$author-12.synthera` and the test files
+`austen-{16,32}` and `doyle-{16,32}`; the calibrated rates are
+not needed. Compare held-out loss using this additional loop:
+
+```bash
+set -e
+for f in {austen,doyle}-{16,32}; do
+  head -c 12288 "$f" > "$f.scope-prefix"
+  for part in "$f" "$f.scope-prefix"; do
+    for seed in 73 101 199; do
+      model="replay-$seed/${f%-*}-12.synthera"
+      p="replay-$seed/$part.scope"
+      "$S" eval --model "$model" --data "$part" > "$p.frozen"
+      "$S" eval --model "$model" --data "$part" --adaptive > "$p.transient"
+      for mode in bias readout full; do
+        opts=()
+        case "$mode" in bias) opts+=(--bias-only) ;; readout) opts+=(--readout-only) ;; esac
+        "$S" adapt --model "$model" --data "$part" --lr 0.01 "${opts[@]}" \
+          --out "$p.$mode.synthera" > "$p.$mode"
+      done
+    done
+  done
+done
+```
+
+Score the first 12 KiB separately only to obtain the last 4 KiB
+by prefix subtraction, as above. For the timing spot check,
+use the same release binary and seed-73 Austen block 16, warm up
+each update mode once, then repeat in nine rounds. Rotate the
+order among bias/readout/full, readout/full/bias and full/bias/readout.
+Pin to one CPU if available and use a new scratch output for
+every measurement.
