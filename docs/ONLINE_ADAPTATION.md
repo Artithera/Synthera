@@ -999,3 +999,79 @@ done
 Use `unigram_blend_bpb` from the count log and `bpb` from the
 neural logs. Subtract three times the first 12 KiB BPB from four
 times the full 16 KiB BPB for each final-4-KiB comparison.
+
+## Can a smaller online rate help after twelve replay passes?
+
+Yes, on four different held-out book excerpts. After twelve
+passes, the fixed 0.01 rate improved on frozen evaluation in all
+12 seed/excerpt comparisons by 0.015–0.222 BPB. The same
+comparisons favored 0.1 in only two cases. Selecting a rate on
+separate calibration text also helped in all 12 comparisons,
+but did not improve on fixed 0.01 on average at twelve passes.
+
+| Replay passes | Frozen | Fixed 0.01 | Fixed 0.1 | Calibration-selected |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.5820 | 4.5523 | 4.2617 | 4.2617 |
+| 4 | 3.8884 | 3.8701 | 3.8693 | 3.8607 |
+| 12 | 3.6402 | 3.5980 | 3.6569 | 3.5994 |
+
+Each cell averages BPB across seeds 73, 101 and 199 and 16 KiB
+blocks 16 and 32 from each book. The calibration choices after
+one pass were all 0.1. After four passes they were 0.1 three
+times, 0.01 twice and frozen once. After twelve, 0.01 was
+selected four times, 0.003 once (Austen seed 199) and 0.03 once
+(Doyle seed 199). The separately calibrated order-2 unigram
+blend remained ahead: 3.190, 3.201, 3.219 and 3.265 BPB on
+Austen 16/32 and Doyle 16/32 respectively.
+
+This tests a narrower claim than a rate schedule: after the
+same fixed offline replay protocol, smaller test-time updates
+can still be useful. Selection used same-author text and one
+model shape, and the calibration sweep cost is not included in
+the loss comparison. The tested 0.01 is already the CLI default;
+there is no change to production behavior.
+
+Run the preceding replay procedure in a fresh directory to
+produce the named checkpoints. With the same pinned input files
+and binary paths, compare rates as follows. Block 20 calibrates
+the rate independently per author, seed and checkpoint. Blocks
+16 and 32 are untouched by replay or calibration. Each call
+starts from the original checkpoint, not the calibration output.
+
+```bash
+set -e
+score() { sed -n 's/.* bpb=\([^ ]*\).*/\1/p' "$1"; }
+for author in austen doyle; do
+  for block in 16 32; do
+    f="$author-$block"
+    dd if="$author" of="$f" bs=16384 skip="$block" count=1
+    "$B" --mix-order2-counts "$author.cal" "$f" source "$author.replay" > "$f.count"
+  done
+done
+score_rate() {
+  local model="$1" data="$2" lr="$3" out="$4"
+  if [[ "$lr" == 0 ]]; then
+    "$S" eval --model "$model" --data "$data" > "$out.log"
+  else
+    "$S" adapt --model "$model" --data "$data" --lr "$lr" \
+      --out "$out.synthera" > "$out.log"
+  fi
+}
+for seed in 73 101 199; do
+  for author in austen doyle; do
+    for pass in 1 4 12; do
+      d="replay-$seed/$author-$pass"
+      for lr in 0 0.003 0.01 0.03 0.1; do
+        score_rate "$d.synthera" "$author.cal" "$lr" "$d.cal-$lr"
+        printf '%s %s\n' "$lr" "$(score "$d.cal-$lr.log")"
+      done > "$d.grid"
+      lr=$(sort -g -k2,2 -k1,1 "$d.grid" | head -n1 | cut -d' ' -f1)
+      for block in 16 32; do
+        for pair in frozen:0 default:0.01 fast:0.1 "selected:$lr"; do
+          score_rate "$d.synthera" "$author-$block" "${pair#*:}" "$d.$block.${pair%:*}"
+        done
+      done
+    done
+  done
+done
+```
