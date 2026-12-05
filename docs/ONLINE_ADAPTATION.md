@@ -856,3 +856,66 @@ done
 ```
 
 Repeat with the fixed 0.01 control as in the prior online test.
+
+## Does the parser-selected rate transfer to books and wider models?
+
+On these excerpts it does. Keeping the parser-selected 0.1 rate
+fixed, without retuning on books, improved on 0.01 in all 24
+seed/excerpt/width comparisons. The mean improvement was 0.378 BPB
+at width 8 and 0.208 BPB at width 32. The final 4 KiB improved
+in all 24 runs too. The order-2 unigram blend still won on every
+excerpt, and the width-32 neural model did not beat width 8 under
+this one-epoch, equal-data offline budget.
+
+| 16 KiB excerpt | Width 8, 0.01 | Width 8, 0.1 | Width 32, 0.01 | Width 32, 0.1 | Order 2 + unigram |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Austen block 12 | 4.834 | 4.492 | 4.859 | 4.664 | 3.259 |
+| Austen block 28 | 4.725 | 4.351 | 4.751 | 4.555 | 3.213 |
+| Doyle block 12 | 4.803 | 4.407 | 4.830 | 4.607 | 3.320 |
+| Doyle block 28 | 4.758 | 4.356 | 4.786 | 4.568 | 3.274 |
+
+Across individual seeds, the whole-stream gain was 0.264–0.494
+BPB at width 8 and 0.178–0.246 at width 32. The final 4 KiB gain
+was 0.375–0.804 and 0.159–0.338 BPB respectively, using the same
+prefix subtraction as above. This measures the fixed rate transfer,
+not an optimum on these books. The excerpts are reused from earlier
+English experiments, but none contributed to selecting the rate.
+Only width changed between model shapes, not the number of groups,
+routing interval, fit bytes, or initial training passes. This is
+not a recommendation to change the production default.
+
+Use the pinned Shakespeare, Austen and Doyle raw inputs above,
+the same absolute release binary paths `S` and `B`, and a fresh
+scratch directory to reproduce:
+
+```bash
+set -e
+head -c 131072 shakespeare > source.txt
+dd if=austen of=book-cal bs=16384 skip=20 count=1
+for width in 8 32; do
+  for seed in 73 101 199; do
+    d="w$width-$seed"; mkdir "$d"
+    "$S" init --groups 2 --active 1 --width "$width" --chunk 32 --seed "$seed" --out "$d/init.synthera"
+    "$S" train --model "$d/init.synthera" --data source.txt --out "$d/base.synthera" --epochs 1 --lr 0.04
+  done
+done
+for author in austen doyle; do
+  for block in 12 28; do
+    stem="$author-$block"
+    dd if="$author" of="$stem.all" bs=16384 skip="$block" count=1
+    head -c 12288 "$stem.all" > "$stem.prefix"
+    for f in "$stem.all" "$stem.prefix"; do
+      "$B" --mix-order2-counts book-cal "$f" source.txt
+      for width in 8 32; do
+        for seed in 73 101 199; do
+          d="w$width-$seed"
+          for rate in 0.01 0.1; do
+            "$S" adapt --model "$d/base.synthera" --data "$f" --lr "$rate" \
+              --out "$d/$f.$rate.synthera"
+          done
+        done
+      done
+    done
+  done
+done
+```
