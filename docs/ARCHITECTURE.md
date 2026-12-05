@@ -507,6 +507,47 @@ for i in $(seq 1 16); do
 done
 ```
 
+### A lower late training rate did not resolve dense instability
+
+Keep the three-epoch dense checkpoints above and change only the
+learning rate for the remaining nine epochs, from 0.04 to 0.01.
+Evaluate both the four syn blocks and the four held-out rustc blocks
+from the routing study, with frozen weights.
+
+| Late training rate | syn unreset mean BPB | rustc unreset mean BPB | Largest absolute single-reset shift |
+| --- | ---: | ---: | ---: |
+| 0.04 | 3.844 | 3.560 | 8.065 |
+| 0.01 | 3.905 | 3.975 | 2.162 |
+
+Each mean covers three seeds and four excerpts. The smaller rate
+reduced the worst observed reset sensitivity but did not reduce
+its frequency: 14 of 72 single-reset scores moved by more than
+0.1 BPB at **each** rate (24 seed/excerpt pairs, three offsets).
+It improved unreset loss in only 2 of 24 comparisons. In particular,
+seed 101 on rustc Expr 1 worsened from 3.468 to 5.439 BPB;
+one reset after 32 bytes brought the lower-rate result back to 3.749.
+Conversely, on rustc Type 0 the same reset sent the higher-rate
+checkpoint from 3.859 to 11.924 BPB. A lower rate can move the
+failure rather than eliminate it. This small sweep does not establish
+whether other schedules or training objectives would help.
+
+Use the exact scratch inputs and block splits above. In these commands,
+`expr-1 expr-3 ty-0 ty-1` are the original rustc blocks; use their
+prefixed counterparts for syn. As above, `S` and `C` are the absolute
+release paths to the CLI and reset diagnostic.
+
+```bash
+for seed in 73 101 199; do
+  dir="dense-$seed"
+  "$S" train --model "$dir/3.synthera" --data item.rs \
+    --out "$dir/12-lr001.synthera" --epochs 9 --lr 0.01
+  for model in "$dir/12.synthera" "$dir/12-lr001.synthera"; do
+    "$C" --once "$model" expr-1 expr-3 ty-0 ty-1 \
+      syn-item-1 syn-item-3 syn-ty-0 syn-ty-1
+  done
+done
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
