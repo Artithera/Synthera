@@ -49,6 +49,22 @@ A single `.synthera` file contains magic `SYNTHR03`, format version 3, validated
 
 `LazyModel` checks the file once, then only reads active group blocks into a bounded LRU. Resident memory is approximately `O(G*d + G*257 + k*d*(257+256+8))` FP32 values plus the small logits and temporary activation buffers, rather than `O(G*d*(257+256+8))` weights. On a switch, filesystem I/O adds latency. `Model::load` deliberately loads all weights for training. There is **no automatic per-parameter quantization, page mapping, mmap or GPU VRAM backend yet**.
 
+To opt in to a routing interval separate from the 32-byte
+training window, initialize a new model with e.g.:
+
+```bash
+synthera init --groups 8 --active 2 --width 8 --chunk 32 --route-every 1 --out separate.synthera
+synthera inspect --model separate.synthera
+```
+
+This opt-in writes `SYNTHR04` (version 4), adding a validated
+four-byte routing interval before the bias. Training, continuation,
+eager and lazy inference all use the saved cadence automatically.
+Default initialization, including when the requested cadence equals
+the training window, still writes the byte-compatible v3 layout.
+This build reads both versions; older builds that only know v3
+cannot open v4 and should be upgraded. Defaults are unchanged.
+
 Saving stages a new file and atomically publishes it through a hard link on the same filesystem, refusing to overwrite any existing destination. The user must choose a new file for continued training. Checkpoints store no hidden session state or optimizer moments, and are resumable at document boundaries. Exact continuation through a partially read file is not supported.
 
 ## Evaluation and falsification

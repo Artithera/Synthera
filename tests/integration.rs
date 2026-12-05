@@ -215,3 +215,70 @@ fn session_plasticity_eval_scores_before_observe_and_resets_between_files() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn distinct_routing_interval_survives_save_load_and_resume() {
+    let root = workspace("routing-interval");
+    let legacy = root.join("legacy.synthera");
+    let separated = root.join("separate.synthera");
+    let corrupt = root.join("invalid-interval.synthera");
+    let resumed = root.join("resumed.synthera");
+    let corpus = root.join("train.txt");
+    let mut model = Model::new(small_config()).unwrap();
+    model.set_routing_interval(model.config.chunk).unwrap();
+    model.save(&legacy).unwrap();
+    let legacy_bytes = fs::read(&legacy).unwrap();
+    assert_eq!(&legacy_bytes[..8], b"SYNTHR03");
+    assert_eq!(Model::load(&legacy).unwrap().routing_interval(), 8);
+    assert!(model.set_routing_interval(0).is_err());
+    assert!(model.set_routing_interval(4097).is_err());
+    model.set_routing_interval(1).unwrap();
+    model.save(&separated).unwrap();
+    let separated_bytes = fs::read(&separated).unwrap();
+    assert_eq!(&separated_bytes[..8], b"SYNTHR04");
+    assert_eq!(separated_bytes.len(), legacy_bytes.len() + 4);
+    assert_eq!(&separated_bytes[44..48], &1u32.to_le_bytes());
+    let mut invalid = separated_bytes;
+    invalid[44..48].copy_from_slice(&0u32.to_le_bytes());
+    fs::write(&corrupt, invalid).unwrap();
+    assert!(Model::load(&corrupt).is_err());
+
+    let mut eager = Model::load(&separated).unwrap();
+    let mut lazy = LazyModel::load(&separated, 2).unwrap();
+    assert_eq!(eager.config.chunk, 8);
+    assert_eq!(lazy.config.chunk, 8);
+    assert_eq!(eager.routing_interval(), 1);
+    assert_eq!(lazy.routing_interval(), 1);
+    assert_eq!(lazy.checkpoint_version(), 4);
+    let mut eager_session = eager.session();
+    let mut lazy_session = lazy.session();
+    let mut legacy_session = model.session();
+    let mut changed_before_boundary = false;
+    for input in std::iter::once(START).chain(0..u16::from(u8::MAX)) {
+        let expected = model.predict(&mut legacy_session, input);
+        let ep = eager.predict(&mut eager_session, input);
+        let lp = lazy.predict(&mut lazy_session, input).unwrap();
+        assert_eq!(expected.map(f32::to_bits), ep.map(f32::to_bits));
+        assert_eq!(ep.map(f32::to_bits), lp.map(f32::to_bits));
+        assert_eq!(eager_session.active_groups(), lazy_session.active_groups());
+        assert!(lazy.resident_groups() <= 2);
+    }
+    let prior = Model::load(&legacy).unwrap();
+    let mut prior_session = prior.session();
+    let mut fast_session = eager.session();
+    for input in std::iter::once(START).chain(0..7) {
+        prior.predict(&mut prior_session, input);
+        eager.predict(&mut fast_session, input);
+        changed_before_boundary |= prior_session.active_groups() != fast_session.active_groups();
+    }
+    assert!(changed_before_boundary);
+
+    fs::write(&corpus, b"routing cadence survives another training epoch.").unwrap();
+    train(&mut eager, &corpus, 1, 0.04).unwrap();
+    eager.save(&resumed).unwrap();
+    let continuation = Model::load(&resumed).unwrap();
+    assert_eq!(continuation.routing_interval(), 1);
+    assert_eq!(continuation.config.chunk, 8);
+    assert!(continuation.trained_bytes > 0);
+    fs::remove_dir_all(root).unwrap();
+}

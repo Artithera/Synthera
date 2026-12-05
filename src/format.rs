@@ -5,11 +5,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write, BufWriter};
 use std::path::Path;
 
-use crate::model::{Config, Group, Model, INPUTS, VOCAB};
+use crate::model::{validate_routing_interval, Config, Group, Model, INPUTS, VOCAB};
 use crate::Result;
 
-const MAGIC: &[u8; 8] = b"SYNTHR03";
-const VERSION: u32 = 3;
+const MAGIC_V3: &[u8; 8] = b"SYNTHR03";
+const MAGIC_V4: &[u8; 8] = b"SYNTHR04";
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
@@ -60,6 +60,7 @@ impl<'a> HashedReader<'a> {
 pub(crate) struct Header {
     pub file: File,
     pub config: Config,
+    pub route_every: Option<usize>,
     pub router: Vec<f32>,
     pub bias: [f32; VOCAB],
     pub trained_bytes: u64,
@@ -72,8 +73,13 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     let file_bytes = file.metadata()?.len();
     if file_bytes > MAX_FILE { return Err("checkpoint exceeds 8 GiB safety cap".into()); }
     let mut reader = HashedReader::new(&mut file);
-    if reader.take::<8>()? != *MAGIC { return Err("not a Synthera SESF v3 checkpoint".into()); }
-    if reader.u32()? != VERSION { return Err("unsupported Synthera checkpoint version".into()); }
+    let magic = reader.take::<8>()?;
+    let version = reader.u32()?;
+    let separate_routing = match (&magic, version) {
+        (MAGIC_V3, 3) => false,
+        (MAGIC_V4, 4) => true,
+        _ => return Err("unsupported Synthera checkpoint version".into()),
+    };
     let config = Config {
         groups: reader.u32()? as usize,
         active: reader.u32()? as usize,
@@ -83,11 +89,19 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     };
     config.validate()?;
     let trained_bytes = reader.u64()?;
+    let route_every = if separate_routing {
+        let bytes = reader.u32()? as usize;
+        validate_routing_interval(bytes)?;
+        Some(bytes)
+    } else {
+        None
+    };
     let mut bias = [0.0f32; VOCAB];
     for v in &mut bias { *v = reader.float()?; }
     let mut router = vec![0.0f32; INPUTS * config.groups];
     for v in &mut router { *v = reader.float()?; }
-    let group_offset = 8 + 4 + 4 * 4 + 8 + 8 + (VOCAB + INPUTS * config.groups) as u64 * 4;
+    let group_offset = 8 + 4 + 4 * 4 + 8 + 8 + u64::from(separate_routing) * 4
+        + (VOCAB + INPUTS * config.groups) as u64 * 4;
     let group_bytes = (Group::floats(config.width) as u64)
         .checked_mul(4).and_then(|x| x.checked_mul(config.groups as u64))
         .ok_or("checkpoint dimensions overflow")?;
@@ -108,7 +122,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     if checksum != u64::from_le_bytes(tail) {
         return Err("Synthera checkpoint checksum mismatch".into());
     }
-    Ok(Header { file, config, router, bias, trained_bytes, group_offset, file_bytes })
+    Ok(Header { file, config, route_every, router, bias, trained_bytes, group_offset, file_bytes })
 }
 
 pub(crate) fn read_group(file: &mut File, config: &Config, start: u64, index: usize) -> Result<Group> {
@@ -154,14 +168,23 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         {
             let mut writer = HashedWriter::new(BufWriter::new(&mut file));
-            writer.put(MAGIC)?;
-            writer.u32(VERSION)?;
+            if model.route_every.is_some() {
+                writer.put(MAGIC_V4)?;
+                writer.u32(4)?;
+            } else {
+                writer.put(MAGIC_V3)?;
+                writer.u32(3)?;
+            }
             writer.u32(model.config.groups as u32)?;
             writer.u32(model.config.active as u32)?;
             writer.u32(model.config.width as u32)?;
             writer.u32(model.config.chunk as u32)?;
             writer.u64(model.config.seed)?;
             writer.u64(model.trained_bytes)?;
+            if let Some(bytes) = model.route_every {
+                validate_routing_interval(bytes)?;
+                writer.u32(bytes as u32)?;
+            }
             writer.floats(&model.bias)?;
             writer.floats(&model.router)?;
             for group in &model.groups {
