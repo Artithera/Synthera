@@ -399,6 +399,63 @@ for seed in 73 101 199; do
 done
 ```
 
+### Cross-project check: Rust compiler to syn
+
+The same compiler-trained checkpoints transferred to four held-out
+excerpts from [syn 2.0.106](https://docs.rs/crate/syn/2.0.106/source/src/).
+After twelve epochs, routing every byte at both stages beat
+32-byte routing in all 12 seed/excerpt pairs by 0.327–0.404 BPB
+(mean 0.368). The gain was already 0.062–0.268 BPB at three epochs.
+Holding evaluation at every byte still favored training every byte
+by 0.250–0.312 BPB after twelve epochs. Inference routing alone
+does not explain the result.
+
+| syn block, twelve epochs | Eight groups, train/eval 32 | Eight groups, train 32/eval 1 | Eight groups, train/eval 1 | Two groups, both active | Online order 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Item 1 | 4.326 | 4.220 | 3.938 | 5.415 | 2.325 |
+| Item 3 | 3.456 | 3.374 | 3.080 | 3.120 | 1.939 |
+| Type 0 | 4.013 | 3.920 | 3.650 | 3.740 | 2.252 |
+| Type 1 | 3.377 | 3.302 | 3.032 | 3.100 | 1.789 |
+
+These are three-seed means, except deterministic counts. The
+every-byte model also beat the two-group comparison in all 12
+pairs after twelve epochs (median gain 0.073 BPB). One poor
+two-group run on Item 1 (seed 101, 7.184 BPB, checked with both
+eager and lazy inference) inflates its mean. The cheaper adaptive
+count baseline still led on every excerpt. No syn code was used
+for weight training. This tests transfer to another Rust parser,
+not other languages or unrelated code, and matches active width
+rather than total parameters or compute.
+
+Rebuild the checkpoints with the preceding recipe, keeping
+rustc's `item.rs` as the training input and the count prior. Extract
+only the two raw files below from the
+[pinned crate](https://static.crates.io/crates/syn/syn-2.0.106.crate)
+(SHA-256 `ede7c438028d4436d71104916910f5bb611972c5cfd7f89b8300a8186e6fada6`).
+Score blocks from the new files, with a fresh session per block:
+
+```bash
+set -e
+tar -xzOf syn-2.0.106.crate syn-2.0.106/src/item.rs > syn-item
+tar -xzOf syn-2.0.106.crate syn-2.0.106/src/ty.rs > syn-ty
+test "$(git hash-object syn-item)" = 1716f5137afb8d230c8243a947ce7fa7ef9a8cfc
+test "$(git hash-object syn-ty)" = c093f5877b3c9f571cae3054c25f0576eb13239c
+for spec in item:1 item:3 ty:0 ty:1; do
+  file=${spec%:*}; index=${spec#*:}; block="syn-$file-$index"
+  dd if="syn-$file" of="$block" bs=16384 skip="$index" count=1
+  test "$(wc -c < "$block")" -eq 16384
+  "$B" --recent-order2 "$block" item.rs
+  for seed in 73 101 199; do
+    for epoch in 3 12; do
+      "$R" "dense-$seed/$epoch.synthera" "$block"
+      "$R" "32-$seed/$epoch.synthera" "$block"
+      "$R" "32-$seed/$epoch.synthera" "$block" --route-every 1
+      "$R" "1-$seed/$epoch.synthera" "$block"
+    done
+  done
+done
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
