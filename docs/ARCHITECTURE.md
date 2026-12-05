@@ -203,6 +203,57 @@ BPB matched normal evaluation to its printed precision. This
 shows that use concentrated on this excerpt; it does not show
 that concentration caused the eight-group model's higher loss.
 
+### Can a trained checkpoint route more often at inference?
+
+The `route_usage` diagnostic can override how many bytes elapse
+between routing decisions without editing the checkpoint. On the
+eight-group, two-active checkpoints trained for 12 epochs above,
+an independent Shakespeare block 25 selected routing every byte
+for all three seeds from intervals 1, 8, 32 and 128. Against the
+trained interval of 32, that setting saved 0.009–0.030 BPB on all
+12 held-out seed/excerpt comparisons (0.018 BPB mean).
+
+| 16 KiB excerpt | Every byte | Every 8 bytes | Every 32 bytes | Every 128 bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Shakespeare block 42 | 4.545 | 4.556 | 4.560 | 4.565 |
+| Shakespeare block 60 | 4.409 | 4.424 | 4.429 | 4.431 |
+| Austen block 12 | 4.521 | 4.540 | 4.538 | 4.538 |
+| Austen block 28 | 4.377 | 4.392 | 4.398 | 4.402 |
+
+Cells average seeds 73, 101 and 199. More frequent routing did
+not spread use: the top two groups' mean assignment share rose
+from about 82% to 84% under the every-byte setting. It still did
+not close the gap to the two-group neural model or the frozen
+first-order baseline. This is a frozen inference comparison, not
+an ablation of training sequence length or a general default.
+
+In one CPU-pinned seed-73 Linux timing check on 128 KiB of
+Shakespeare (blocks 25–32), every-byte routing took about 2%
+longer by median paired wall time. Seven alternating release
+pairs after warmup included eager model loading and diagnostic
+counting. This small difference is not a production throughput
+claim; the cost could grow for more groups or a tighter lazy
+cache.
+
+To reproduce, build the release example and point `R` to the
+executable. With the existing test files and checkpoints, run:
+
+```bash
+set -e
+dd if=shakespeare of=shakespeare-25 bs=16384 skip=25 count=1
+for seed in 73 101 199; do
+  for interval in 1 8 32 128; do
+    for f in shakespeare-{25,42,60} austen-{12,28}; do
+      "$R" "long-$seed/8-12.synthera" "$f" --route-every "$interval" > "$seed.$interval.$f"
+    done
+  done
+done
+```
+
+Use the lowest block-25 BPB per seed (shorter interval on ties),
+then compare its results on the other four excerpts to interval
+32. Omitting the flag keeps the checkpoint setting.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

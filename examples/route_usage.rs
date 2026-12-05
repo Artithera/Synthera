@@ -36,21 +36,41 @@ fn score(mut stream: impl Read, model: &Model) -> Result<(Metrics, Vec<u64>)> {
 }
 
 fn main() -> Result<()> {
-    let usage = "usage: route_usage <model.synthera> <test-file>";
+    let usage = "usage: route_usage <model.synthera> <test-file> [--route-every <bytes>]";
     let mut args = env::args_os().skip(1);
     let checkpoint = args.next().ok_or(usage)?;
     let path = args.next().ok_or(usage)?;
+    let interval = match args.next() {
+        None => None,
+        Some(flag) if flag == "--route-every" => {
+            let number = args.next().ok_or(usage)?;
+            Some(
+                number
+                    .to_str()
+                    .ok_or("routing interval must be an integer")?
+                    .parse::<usize>()?,
+            )
+        }
+        Some(_) => return Err(usage.into()),
+    };
     if args.next().is_some() {
         return Err(usage.into());
     }
-    let model = Model::load(std::path::Path::new(&checkpoint))?;
+    let mut model = Model::load(std::path::Path::new(&checkpoint))?;
+    if let Some(interval) = interval {
+        // Only inference is run here. The checkpoint and training sequence
+        // length remain unchanged.
+        model.config.chunk = interval;
+        model.config.validate()?;
+    }
     let (metrics, counts) = score(File::open(path)?, &model)?;
     println!(
-        "bytes={} groups={} active={} bpb={:.6}",
+        "bytes={} groups={} active={} bpb={:.6} route_every={}",
         metrics.bytes,
         model.config.groups,
         model.config.active,
-        metrics.bits_per_byte()
+        metrics.bits_per_byte(),
+        model.config.chunk
     );
     for (group, bytes) in counts.into_iter().enumerate() {
         println!(
