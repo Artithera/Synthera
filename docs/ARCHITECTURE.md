@@ -254,6 +254,58 @@ Use the lowest block-25 BPB per seed (shorter interval on ties),
 then compare its results on the other four excerpts to interval
 32. Omitting the flag keeps the checkpoint setting.
 
+### What if training also routes every byte?
+
+Routing every byte **during training and evaluation** improved the
+eight-group model without shortening its 32-byte backpropagation
+window. With inference fixed at every byte, the training change
+saved 0.227–0.423 BPB across all 12 comparisons after three
+epochs, and 0.140–0.497 BPB across all 12 after twelve epochs.
+But evaluating the new checkpoints at the original 32-byte
+routing interval made them markedly worse. Training and
+inference cadence cannot be treated as interchangeable here.
+
+| Held-out excerpt after 12 epochs | Train 32, eval 32 | Train 32, eval 1 | Train 1, eval 32 | Train 1, eval 1 |
+| --- | ---: | ---: | ---: | ---: |
+| Shakespeare block 42 | 4.560 | 4.545 | 5.406 | 4.166 |
+| Shakespeare block 60 | 4.429 | 4.409 | 5.235 | 4.060 |
+| Austen block 12 | 4.538 | 4.521 | 5.241 | 4.328 |
+| Austen block 28 | 4.398 | 4.377 | 5.146 | 4.161 |
+
+Cells are mean bits per byte across seeds 73, 101 and 199 using
+the same initial weights for each training pair, the same
+128 KiB prefix, two active groups of width eight, and rate
+0.04. With every-byte routing at both stages, the top two
+groups handled 38–39% of assignments, compared with 83–85%
+under every-byte evaluation of the standard checkpoints.
+Neither attention nor an extra context channel was added.
+The smaller two-group model at 12 epochs still had lower loss
+on all four excerpt means. This test does not isolate why
+group usage changed, or establish a general routing default.
+
+For reproducibility, the standard build was
+`6bd8dcefb9abb7036eee35cbb34e5176eac88742`. In a **separate
+scratch checkout** of that commit, remove only this guard
+from `fn route` in `src/model.rs`:
+
+```rust
+if session.ticks % config.chunk as u64 != 0 {
+    return;
+}
+```
+
+Build the release `synthera` binary in each checkout. Run the
+preceding longer-training commands separately for each build,
+using only the eight-group arm, the same seed per pair, and
+3 epochs followed by 9 more. Keep `--chunk 32` in both
+builds so gradient accumulation and truncation still span
+32 bytes. For evaluation, use the **unmodified build** of
+`route_usage` on both sets of checkpoints with
+`--route-every 1` and `--route-every 32`, on the same four
+excerpts. The scratch build does not encode its override in
+the checkpoint; these files require explicit inference
+selection and are not release artifacts.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
