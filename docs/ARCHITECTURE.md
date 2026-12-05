@@ -456,6 +456,57 @@ for spec in item:1 item:3 ty:0 ty:1; do
 done
 ```
 
+### Is the dense outlier caused by recurrent state?
+
+For the twelve-epoch two-group checkpoint at seed 101, resetting the
+session on syn Item 1 **once after 32 bytes** lowered loss from 7.184
+to 4.026 BPB; resetting every 32 bytes only brought it to 4.524.
+Both tests keep the weights and the previous observed byte unchanged.
+The failure was not limited to a short patch: with no resets, each
+consecutive 1 KiB segment scored between 5.566 and 7.701 BPB.
+
+| Checkpoint, syn Item 1 | No reset | Once after 1 | Once after 32 | Once after 256 | Every 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dense, seed 101, epoch 12 | 7.184 | 7.184 | 4.026 | 4.077 | 4.524 |
+
+The difference between resetting after 1 and after 32 bytes shows
+sensitivity to the early state trajectory, not a generally bad weight
+fit or a bad stretch of test bytes alone. This does not pinpoint which
+state variable matters. The intervention can also induce failure: for
+the same checkpoint on syn Type 0, one reset after 256 bytes raised
+loss from 3.809 to 10.101 BPB. A single reset after 32 bytes was
+nearly neutral on that block, but helped all three twelve-epoch dense
+checkpoints on Item 1. The largest single-reset change across the
+twelve sparse seed/excerpt pairs at twelve epochs was less than 0.007 BPB.
+
+At twelve epochs, periodic 32-byte resets helped
+the dense model on Item 1 for all three seeds but hurt on all nine other
+seed/excerpt pairs (0.228–0.556 BPB). They also hurt the every-byte
+sparse model on all twelve pairs (0.288–0.956 BPB). This is a
+diagnostic, not a reason to reset sessions by default.
+
+Use the same checkpoints and four syn blocks as above. Build the
+diagnostic with `cargo build --locked --release --example context_reset`.
+Set `C` to its absolute path, and run from the scratch data directory:
+
+```bash
+for arm in dense 1; do
+  for seed in 73 101 199; do
+    for epoch in 3 12; do
+      model="$arm-$seed/$epoch.synthera"
+      "$C" "$model" syn-item-1 syn-item-3 syn-ty-0 syn-ty-1
+      "$C" --once "$model" syn-item-1 syn-item-3 syn-ty-0 syn-ty-1
+    done
+  done
+done
+# Recover the unreset loss for each 1 KiB segment by subtracting
+# successive cumulative losses (prefix bytes × prefix BPB).
+for i in $(seq 1 16); do
+  head -c "$((i * 1024))" syn-item-1 > syn-item-1-prefix
+  "$C" dense-101/12.synthera syn-item-1-prefix | grep '^reset_every=0 '
+done
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
