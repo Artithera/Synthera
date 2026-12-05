@@ -57,6 +57,71 @@ Use held-out files with deduplicated training material. The built-in benchmark t
 
 Required follow-up experiments: (1) scaling curves at matched tokens and FLOPs; (2) a similarly sized Transformer and RWKV/Mamba external baseline; (3) ablate each `c,p,surprise,relay,router` mechanism independently; (4) multi-seed evaluation; (5) long-context retrieval and continual-learning forgetting; (6) disk-cache miss/latency profiles; (7) numerical training stability and precision experiments. Do not claim equal intelligence at a fraction of the compute without reproducing that result.
 
+### Does more stored capacity help at fixed active width?
+
+Not in this pilot. With two active groups of width eight per byte,
+moving from two total groups to four or eight raised held-out loss
+in every seed/excerpt comparison. Compared with two total groups,
+four-group models' excerpt means were 0.038–0.054 BPB
+worse, and the eight-group means were 0.043–0.060 BPB worse.
+The first-order byte reference, fit once to the same training
+bytes, still won on every excerpt.
+
+| Held-out 16 KiB excerpt | 2 total groups | 4 total groups | 8 total groups | First-order byte reference |
+| --- | ---: | ---: | ---: | ---: |
+| Shakespeare block 42 | 4.982 | 5.034 | 5.040 | 4.014 |
+| Shakespeare block 60 | 4.843 | 4.897 | 4.903 | 3.821 |
+| Austen block 12 | 4.805 | 4.843 | 4.848 | 4.382 |
+| Austen block 28 | 4.697 | 4.739 | 4.744 | 4.152 |
+
+Losses are bits per byte, averaged across seeds 73, 101 and 199
+except for the deterministic reference. Training used three epochs
+over the same 128 KiB Shakespeare prefix at rate 0.04 and chunk 32.
+The two-group condition has no inactive groups; the other two route
+among more stored groups. Active neurons per byte and data exposure
+are matched, but total parameters, router work, and exact initialized
+weights are not. This does not isolate the effect of routing from
+how often each group gets trained.
+
+One CPU-pinned Linux spot check (seed 73, separate 128 KiB
+Shakespeare block range) measured about 303k, 308k and 300k
+bytes/s for two, four and eight total groups respectively. Those
+are six-run medians after warmup; no speed advantage is established.
+The checkpoint files were 36,476, 71,876 and 142,676 bytes. Each
+lazy cache could hold all its groups and did reach that occupancy
+on this stream, so the measurements do not represent disk churn
+or an equal-resident-memory budget.
+
+Reproduce with the pinned [Shakespeare](RESEARCH.md) and
+[Austen](CROSS_DOMAIN_ADAPTATION.md#reproduce) inputs. Set `S` to the
+release CLI and `B` to the release `byte_bigram` example, then run
+in a new directory alongside the input files:
+
+```bash
+set -e
+head -c 131072 shakespeare > source
+for f in shakespeare-{42,60} austen-{12,28}; do
+  dd if="${f%-*}" of="$f" bs=16384 skip="${f##*-}" count=1
+  "$B" "$f" source
+done
+for seed in 73 101 199; do
+  mkdir "$seed"
+  for g in 2 4 8; do
+    model="$seed/$g.synthera"
+    "$S" init --groups "$g" --active 2 --width 8 --chunk 32 --seed "$seed" --out "$seed/$g.init"
+    "$S" train --model "$seed/$g.init" --data source --epochs 3 --lr 0.04 --out "$model"
+    for f in shakespeare-{42,60} austen-{12,28}; do
+      "$S" eval --model "$model" --data "$f" --cache-groups "$g"
+    done
+  done
+done
+```
+
+For the timing stand-alone comparison, extract eight 16 KiB blocks
+starting at Shakespeare block 25 (zero-indexed). Score that stream
+with seed 73 as above, pin to the same CPU, and rotate model order
+across six measured rounds after warming up each model once.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
