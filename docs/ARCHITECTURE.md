@@ -177,6 +177,32 @@ for seed in 73 101 199; do
 done
 ```
 
+### Measure which groups actually run
+
+Use the frozen inference diagnostic on any of the checkpoints
+above. It counts every scored byte for the groups that processed
+it, including the last partial routing chunk.
+
+```bash
+cargo run --locked --release --example route_usage -- long-73/8-12.synthera shakespeare-42
+```
+
+`active_bytes` is the count for one group, and `stream_share` is
+that count divided by the scored byte count. Shares sum to the
+number of active groups, not one, because each byte uses several
+groups. To measure the fraction of all assignments accounted for
+by the top two groups, divide their summed counts by the sum of
+all group counts. The diagnostic loads weights eagerly and does
+not update them. It measures held-out selection, not actual
+training-time exposure or lazy-cache behavior.
+
+On Shakespeare block 42, the top two groups of the eight-group
+models accounted for 38.6–41.1% of all assignments across three
+seeds at epoch 3, rising to 75.1–85.7% at epoch 12. The reported
+BPB matched normal evaluation to its printed precision. This
+shows that use concentrated on this excerpt; it does not show
+that concentration caused the eight-group model's higher loss.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
