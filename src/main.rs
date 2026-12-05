@@ -81,7 +81,7 @@ fn help() {
     println!(r#"Synthera | Sparse Electrochemical State Fabric (SESF)
 
 Usage:
-  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73]
+  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73] [--route-every 1]
   synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
   synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01] [--bias-only|--readout-only]
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2] [--adaptive]
@@ -90,7 +90,8 @@ Usage:
   synthera corpus --dataset all [--data data --max-train-mib 16]
   synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv]
 
-Checkpoints are self-contained v3 .synthera files. Existing files are never overwritten.
+Checkpoints are self-contained .synthera files. A separate routing interval uses v4.
+Existing files are never overwritten.
 Training streams raw bytes from files recursively, without loading a dataset into RAM.
 Training reports epoch/file progress, BPB, perplexity, accuracy, throughput, ETA and gradient clipping.
 --log-seconds controls live log frequency; 0 reports every 1 KiB, epoch summaries always print.
@@ -111,7 +112,11 @@ fn run(args: &[String]) -> Result<()> {
         }
         "init" => {
             let out = Path::new(required(args, "--out")?);
-            let model = Model::new(config(args)?)?;
+            let mut model = Model::new(config(args)?)?;
+            if args.iter().any(|arg| arg == "--route-every") {
+                let bytes = required(args, "--route-every")?.parse::<usize>()?;
+                model.set_routing_interval(bytes)?;
+            }
             model.save(out)?;
             println!("initialized {} | parameters={} active_fraction={:.3}",
                      out.display(), model.config.parameter_count(), active_fraction(&model.config));
@@ -182,10 +187,11 @@ fn run(args: &[String]) -> Result<()> {
         "inspect" => {
             let model = LazyModel::load(Path::new(required(args, "--model")?), 1)?;
             println!(
-                "SESF v3 | groups={} active={} width={} chunk={} seed={} parameters={} trained_bytes={} file_bytes={} resident_groups={} ",
+                "SESF v{} | groups={} active={} width={} chunk={} seed={} parameters={} trained_bytes={} file_bytes={} resident_groups={} route_every={}",
+                model.checkpoint_version(),
                 model.config.groups, model.config.active, model.config.width,
                 model.config.chunk, model.config.seed, model.config.parameter_count(),
-                model.trained_bytes, model.file_bytes, model.resident_groups()
+                model.trained_bytes, model.file_bytes, model.resident_groups(), model.routing_interval()
             );
         }
         "benchmark" => {

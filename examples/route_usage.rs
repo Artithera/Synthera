@@ -60,8 +60,7 @@ fn main() -> Result<()> {
     if let Some(interval) = interval {
         // Only inference is run here. The checkpoint and training sequence
         // length remain unchanged.
-        model.config.chunk = interval;
-        model.config.validate()?;
+        model.set_routing_interval(interval)?;
     }
     let (metrics, counts) = score(File::open(path)?, &model)?;
     println!(
@@ -70,7 +69,7 @@ fn main() -> Result<()> {
         model.config.groups,
         model.config.active,
         metrics.bits_per_byte(),
-        model.config.chunk
+        model.routing_interval()
     );
     for (group, bytes) in counts.into_iter().enumerate() {
         println!(

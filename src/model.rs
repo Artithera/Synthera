@@ -97,6 +97,7 @@ pub enum OnlineUpdate {
 pub struct Model {
     pub config: Config,
     pub trained_bytes: u64,
+    pub(crate) route_every: Option<usize>,
     pub(crate) router: Vec<f32>,
     pub(crate) bias: [f32; VOCAB],
     pub(crate) groups: Vec<Group>,
@@ -243,7 +244,7 @@ impl Model {
         }
         let router = (0..INPUTS * config.groups)
             .map(|_| (rng.float() - 0.5) * 0.12).collect();
-        Ok(Self { config, trained_bytes: 0, router, bias: [0.0; VOCAB], groups })
+        Ok(Self { config, trained_bytes: 0, route_every: None, router, bias: [0.0; VOCAB], groups })
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -254,16 +255,34 @@ impl Model {
         }
         Ok(Self {
             config: source.config, trained_bytes: source.trained_bytes,
-            router: source.router, bias: source.bias, groups,
+            route_every: source.route_every, router: source.router, bias: source.bias, groups,
         })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> { format::save(self, path) }
 
+    /// Set a routing cadence independent of the training window.
+    /// Existing sessions should be discarded when changing this setting.
+    pub fn set_routing_interval(&mut self, bytes: usize) -> Result<()> {
+        validate_routing_interval(bytes)?;
+        self.route_every = (bytes != self.config.chunk).then_some(bytes);
+        Ok(())
+    }
+
+    pub fn routing_interval(&self) -> usize {
+        self.route_every.unwrap_or(self.config.chunk)
+    }
+
     pub fn session(&self) -> Session { Session::new(&self.config) }
 
     pub fn predict(&self, session: &mut Session, input: u16) -> [f32; VOCAB] {
-        route(&self.config, &self.router, session, input);
+        route(
+            &self.config,
+            &self.router,
+            session,
+            input,
+            self.routing_interval(),
+        );
         evolve::<false, _>(
             &self.config,
             &self.router,
@@ -277,7 +296,7 @@ impl Model {
 
     /// Predict before learning from an externally observed byte. Only routed
     /// neurons and their synapses are updated; no backward time window is kept.
-    /// The permanent parameters can be saved in an ordinary v3 checkpoint.
+    /// The permanent parameters can be saved in a Synthera checkpoint.
     pub fn adapt_step(&mut self, session: &mut Session, input: u16, observed: u8,
                       lr: f32) -> Result<[f32; VOCAB]> {
         self.adapt_step_with_update(session, input, observed, lr, OnlineUpdate::All)
@@ -412,7 +431,13 @@ impl Model {
     }
 
     pub(crate) fn trace(&self, session: &mut Session, input: u16, target: u8) -> Trace {
-        route(&self.config, &self.router, session, input);
+        route(
+            &self.config,
+            &self.router,
+            session,
+            input,
+            self.routing_interval(),
+        );
         let mut trace = evolve::<true, _>(
             &self.config,
             &self.router,
@@ -432,6 +457,7 @@ pub struct LazyModel {
     pub config: Config,
     pub trained_bytes: u64,
     pub file_bytes: u64,
+    route_every: Option<usize>,
     router: Vec<f32>,
     bias: [f32; VOCAB],
     file: File,
@@ -451,7 +477,8 @@ impl LazyModel {
         }
         Ok(Self {
             config: source.config, trained_bytes: source.trained_bytes,
-            file_bytes: source.file_bytes, router: source.router, bias: source.bias,
+            file_bytes: source.file_bytes, route_every: source.route_every,
+            router: source.router, bias: source.bias,
             file: source.file, offset: source.group_offset,
             blocks: vec![None; count], last_use: vec![0; count],
             clock: 0, cache_groups,
@@ -459,6 +486,18 @@ impl LazyModel {
     }
 
     pub fn session(&self) -> Session { Session::new(&self.config) }
+
+    pub fn routing_interval(&self) -> usize {
+        self.route_every.unwrap_or(self.config.chunk)
+    }
+
+    pub fn checkpoint_version(&self) -> u32 {
+        if self.route_every.is_some() {
+            4
+        } else {
+            3
+        }
+    }
 
     pub fn resident_groups(&self) -> usize {
         self.blocks.iter().filter(|b| b.is_some()).count()
@@ -484,7 +523,13 @@ impl LazyModel {
     }
 
     pub fn predict(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]> {
-        route(&self.config, &self.router, session, input);
+        route(
+            &self.config,
+            &self.router,
+            session,
+            input,
+            self.routing_interval(),
+        );
         self.ensure(&session.selected)?;
         Ok(evolve::<false, _>(
             &self.config,
@@ -557,12 +602,19 @@ fn update_bounded_projection(
     }
 }
 
-fn route(config: &Config, router: &[f32], session: &mut Session, input: u16) {
+pub(crate) fn validate_routing_interval(bytes: usize) -> Result<()> {
+    if !(1..=4096).contains(&bytes) {
+        return Err("routing interval must be between 1 and 4096 bytes".into());
+    }
+    Ok(())
+}
+
+fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, route_every: usize) {
     assert!(
         (input as usize) < INPUTS,
         "input must be a byte or START token"
     );
-    if session.ticks % config.chunk as u64 != 0 {
+    if session.ticks % route_every as u64 != 0 {
         return;
     }
     let scores = (0..config.groups).map(|g| {
@@ -801,18 +853,18 @@ mod plasticity_tests {
                         .collect();
                     expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let expected: Vec<_> = expected[..active].iter().map(|x| x.0).collect();
-                    route(&config, &router, &mut state, input);
+                    route(&config, &router, &mut state, input, config.chunk);
                     assert_eq!(state.selected, expected);
 
                     state.ticks += 1;
-                    route(&config, &router, &mut state, u16::from(b'z'));
+                    route(&config, &router, &mut state, u16::from(b'z'), config.chunk);
                     assert_eq!(state.selected, expected);
                     state.ticks += 3;
                 }
 
                 router.fill(0.0);
                 state.v.fill(0.0);
-                route(&config, &router, &mut state, START);
+                route(&config, &router, &mut state, START, config.chunk);
                 assert_eq!(state.selected, (0..active).collect::<Vec<_>>());
             }
         }
@@ -830,10 +882,10 @@ mod plasticity_tests {
         let mut state = Session::new(&config);
         let mut router = vec![0.0; INPUTS * config.groups];
         router[..6].copy_from_slice(&[-2.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
-        route(&config, &router, &mut state, 0);
+        route(&config, &router, &mut state, 0, config.chunk);
         assert_eq!(state.selected, [3, 4]);
         router[..6].copy_from_slice(&[-9.0, -8.0, -8.0, -7.0, -12.0, -10.0]);
-        route(&config, &router, &mut state, 0);
+        route(&config, &router, &mut state, 0, config.chunk);
         assert_eq!(state.selected, [3, 1]);
     }
 
