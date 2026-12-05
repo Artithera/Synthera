@@ -322,6 +322,83 @@ excerpts. The scratch build does not encode its override in
 the checkpoint; these files require explicit inference
 selection and are not release artifacts.
 
+### Does every-byte routing transfer to source code?
+
+Yes, on these held-out Rust parser excerpts. With the same two active
+groups of width eight, routing every byte in the eight-group model
+saved 0.065–0.294 BPB versus routing every 32 bytes after three
+epochs, and 0.348–0.925 BPB after twelve. Both ranges cover all
+12 seed/excerpt pairs, with training and evaluation cadence matched.
+
+| Held-out block after 12 epochs | Eight groups, train/eval 32 | Eight groups, train 32/eval 1 | Eight groups, train/eval 1 | Two groups, both active | Online order 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Expression 1 | 3.774 | 3.673 | 3.339 | 3.604 | 2.454 |
+| Expression 3 | 3.380 | 3.315 | 3.010 | 3.146 | 2.265 |
+| Type 0 | 4.385 | 4.143 | 3.769 | 3.856 | 2.657 |
+| Type 1 | 4.009 | 3.910 | 3.533 | 3.634 | 2.641 |
+
+Neural cells are means across seeds 73, 101 and 199. At twelve epochs,
+every-byte routing also beat the two-group model in all 12 pairs
+by 0.069–0.563 BPB (mean 0.147), unlike the earlier literary excerpt
+means. At three epochs it won 10 of 12. This matches the active width
+and byte budget, not total parameters (35,656 vs. 9,106) or runtime.
+The inexpensive order-2 predictor still beat every neural result.
+
+With evaluation held at every byte, changing the training cadence
+to match saved 0.279–0.416 BPB in all 12 comparisons at twelve
+epochs. Evaluating those same every-byte checkpoints at 32 bytes
+instead added 1.251–1.482 BPB. The backpropagation window stayed at
+32 bytes throughout, and no default changed.
+
+The fit stream is all 130,905 bytes of Rust 1.85.0's `item.rs`; eval
+starts with a fresh session on each 16 KiB block from `expr.rs` and
+`ty.rs`. The [pinned parser sources and hashes](ONLINE_ADAPTATION.md#does-the-neural-edge-survive-matched-in-domain-priors)
+are the same as in the matched-domain adaptation experiment. The
+neural models never update their weights on the test bytes. The
+count baseline uses the same fit file and updates counts only
+**after** scoring each test byte; it is a useful practical baseline,
+not a frozen or parameter-matched control. These files share a crate,
+so this does not establish transfer across projects or languages.
+
+Run on `8f7ee086e32d525d7b87dc4c2ab717ffcd7e912a` with Rust 1.85.0.
+Build with `cargo build --locked --release --bin synthera --example
+route_usage --example byte_bigram`. In a scratch directory alongside
+the three raw files, set `S`, `R` and `B` to the absolute release paths:
+
+```bash
+set -e
+for spec in expr:1 expr:3 ty:0 ty:1; do
+  file=${spec%:*}; block=${spec#*:}
+  dd if="$file.rs" of="$file-$block" bs=16384 skip="$block" count=1
+  test "$(wc -c < "$file-$block")" -eq 16384
+  "$B" --recent-order2 "$file-$block" item.rs
+done
+test "$(wc -c < item.rs)" -eq 130905
+for seed in 73 101 199; do
+  for arm in dense 32 1; do
+    groups=8; interval=$arm
+    if [ "$arm" = dense ]; then groups=2; interval=32; fi
+    dir="$arm-$seed"; mkdir "$dir"
+    "$S" init --groups "$groups" --active 2 --width 8 --chunk 32 \
+      --route-every "$interval" --seed "$seed" --out "$dir/init.synthera"
+    "$S" train --model "$dir/init.synthera" --data item.rs \
+      --out "$dir/3.synthera" --epochs 3 --lr 0.04
+    "$S" train --model "$dir/3.synthera" --data item.rs \
+      --out "$dir/12.synthera" --epochs 9 --lr 0.04
+    for epoch in 3 12; do
+      for block in expr-1 expr-3 ty-0 ty-1; do
+        "$R" "$dir/$epoch.synthera" "$block"
+        if [ "$arm" = 32 ]; then
+          "$R" "$dir/$epoch.synthera" "$block" --route-every 1
+        elif [ "$arm" = 1 ]; then
+          "$R" "$dir/$epoch.synthera" "$block" --route-every 32
+        fi
+      done
+    done
+  done
+done
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
