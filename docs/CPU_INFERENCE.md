@@ -238,3 +238,34 @@ with the stream pinned to two different cores on the same CPU).
 The reported BPB and accuracy were unchanged. With eight groups
 resident or an untrained width-32 checkpoint, the measured gains were
 about 1% in the first run, within the spread of paired results.
+
+## Fixed-width CPU readout
+
+At widths 8 and 32, the readout now exposes the row width to the
+compiler. It uses the same dot-product order and weight layout, with no
+new allocation or checkpoint change. Other widths use the general loop.
+
+On an AMD EPYC 9V74 with all eight groups resident, the change increased
+frozen evaluation throughput by **32–47% at width 8** and **58–70% at
+width 32** (median of five paired runs per seed and core, range across
+three seeds and two pinned cores). Width 8 with a two-group cache
+improved 7% and 17% in the seed-73 runs; more of its time still goes to
+reloading weights. In untrained single-seed controls at interval 32,
+width 32 gained 69% and the unchanged width-16 path moved 4% within
+the spread of the pairs. These are single-stream results from one CPU,
+not a guarantee on other hardware.
+
+Compare Linux release builds made with Rust 1.85.0. Use the
+[pinned Shakespeare input](CROSS_DOMAIN_ADAPTATION.md), fit the first
+128 KiB for three epochs at rate 0.04, and evaluate one 128 KiB stream
+(blocks 40–47 of size 16 KiB). Initialize eight groups, two active,
+32-byte training windows, `--route-every 1`, widths 8 and 32, and
+seeds 73, 101, and 199. Keep the checkpoint and cache limit identical
+between builds. Warm up each binary, pin both to the same core, and
+alternate which runs first. Report median paired change using
+`eval --cache-groups 8` or the stated smaller limit.
+
+All compared loss and accuracy reports matched. For each width, a
+separate two-epoch run starting from the same seed-73 checkpoint and
+training on 4 KiB produced byte-identical weights. A release unit test
+also compares every output logit's bits with the general loop.

@@ -736,6 +736,20 @@ fn select_groups(
     selected.extend(ranks.into_iter().map(|(i, _)| i));
 }
 
+// Fixed row widths let the compiler unroll the dot product without changing
+// its accumulation order or the on-disk readout layout.
+fn add_fixed_logits<const W: usize>(
+    logits: &mut [f32; VOCAB],
+    weights: &[f32],
+    voltages: &[f32; W],
+    factor: f32,
+) {
+    for (logit, row) in logits.iter_mut().zip(weights.chunks_exact(W)) {
+        let row: &[f32; W] = row.try_into().expect("full projection row");
+        *logit += factor * row.iter().zip(voltages).map(|(w, v)| w * v).sum::<f32>();
+    }
+}
+
 // Inference advances the same recurrence without constructing per-cell traces.
 // Training keeps its owned snapshots for subsequent updates and backward passes.
 fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
@@ -824,9 +838,16 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
             }
         }
         let voltages = &session.v[range];
-        for (y, logit) in logits.iter_mut().enumerate() {
-            let row = &b.head[y * width..(y + 1) * width];
-            *logit += gain * scale * row.iter().zip(voltages).map(|(w, v)| w * v).sum::<f32>();
+        let factor = gain * scale;
+        if let Ok(v) = <&[f32; 8]>::try_from(voltages) {
+            add_fixed_logits(&mut logits, &b.head, v, factor);
+        } else if let Ok(v) = <&[f32; 32]>::try_from(voltages) {
+            add_fixed_logits(&mut logits, &b.head, v, factor);
+        } else {
+            for (y, logit) in logits.iter_mut().enumerate() {
+                let row = &b.head[y * width..(y + 1) * width];
+                *logit += factor * row.iter().zip(voltages).map(|(w, v)| w * v).sum::<f32>();
+            }
         }
         if let Some(cell) = record {
             cells.push(cell);
@@ -854,6 +875,28 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
 #[cfg(test)]
 mod plasticity_tests {
     use super::*;
+
+    #[test]
+    fn fixed_width_logits_match_dynamic_rows_bit_for_bit() {
+        fn check<const W: usize>() {
+            let mut rng = Rng::new(73);
+            let weights: Vec<_> = (0..VOCAB * W).map(|_| rng.float() * 2.0 - 1.0).collect();
+            let input: [f32; W] = std::array::from_fn(|_| rng.float() * 2.0 - 1.0);
+            for v in [input, [0.0; W], [-0.0; W]] {
+                let mut actual = std::array::from_fn(|i| (i as f32 - 128.0) / 128.0);
+                let mut expected = actual;
+                for (y, logit) in expected.iter_mut().enumerate() {
+                    let row = &weights[y * W..(y + 1) * W];
+                    let dot: f32 = row.iter().zip(&v).map(|(w, v)| w * v).sum();
+                    *logit += 0.173 * dot;
+                }
+                add_fixed_logits(&mut actual, &weights, &v, 0.173);
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
+        check::<8>();
+        check::<32>();
+    }
 
     #[test]
     fn lazy_replacement_reuses_storage_and_discards_failed_loads() {
