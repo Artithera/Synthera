@@ -919,3 +919,83 @@ for author in austen doyle; do
   done
 done
 ```
+
+## Does fast online adaptation still help after more replay?
+
+The 0.1 online rate helped all 12 seed/excerpt comparisons after
+one replay pass, but hurt 11 of 12 after twelve passes. The same
+11 comparisons worsened on the final 4 KiB, so the reversal is
+not just an early-stream penalty. The zero-update model after
+twelve passes was better than the online model at one pass, but
+it still lost to an order-2 count predictor on every seed and excerpt.
+
+| 16 KiB excerpt | 1 pass frozen | 1 pass online | 4 passes frozen | 4 passes online | 12 passes frozen | 12 passes online | Order 2 + unigram |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Austen block 12 | 4.602 | 4.292 | 3.953 | 3.893 | 3.636 | 3.671 | 3.184 |
+| Austen block 28 | 4.496 | 4.160 | 3.783 | 3.786 | 3.547 | 3.600 | 3.145 |
+| Doyle block 12 | 4.559 | 4.201 | 3.857 | 3.826 | 3.589 | 3.611 | 3.251 |
+| Doyle block 28 | 4.523 | 4.147 | 3.779 | 3.774 | 3.550 | 3.585 | 3.224 |
+
+Each cell is bits per byte (BPB, lower is better), averaged over
+seeds 73, 101 and 199 except for the deterministic count control.
+At one pass, online saved 0.243–0.438 BPB per seed/excerpt over
+frozen; at four passes it helped 8 of 12 and at twelve only one
+(Doyle block 12, seed 73, by 0.003 BPB). The twelve-pass frozen
+model remained 0.326–0.452 BPB behind counts on the excerpt means.
+Both predictors saw the same unique fit bytes, but their compute
+and repeat exposures were not matched. The two English books and
+one small model shape do not establish a universal replay or rate
+schedule. In particular, this comparison did not test smaller
+online rates after replay.
+
+Reproduce from the pinned Shakespeare, Austen and Doyle inputs
+above. Use the absolute release binary paths `S` and `B` in a
+fresh scratch directory. This reuses the width-8
+[replay protocol](CROSS_DOMAIN_ADAPTATION.md#does-replaying-the-same-adaptation-text-close-the-gap):
+each pass uses the same 64 KiB at 0.01, starts a fresh session and
+carries only the checkpoint forward. Block 20 of each author is
+used only to select the count predictor's unigram blend weight.
+Test adaptation starts from a fresh copy of the selected checkpoint
+and scores each target before its update. No test weights carry
+across excerpts or into the replay sequence.
+
+```bash
+set -e
+head -c 131072 shakespeare > source
+for author in austen doyle; do
+  dd if="$author" of="$author.replay" bs=16384 skip=4 count=4
+  dd if="$author" of="$author.cal" bs=16384 skip=20 count=1
+  for block in 12 28; do
+    stem="$author-$block"
+    dd if="$author" of="$stem.all" bs=16384 skip="$block" count=1
+    head -c 12288 "$stem.all" > "$stem.prefix"
+    for f in "$stem.all" "$stem.prefix"; do
+      "$B" --mix-order2-counts "$author.cal" "$f" source "$author.replay" > "$f.count"
+    done
+  done
+done
+for seed in 73 101 199; do
+  d="replay-$seed"; mkdir "$d"
+  "$S" init --groups 2 --active 1 --width 8 --chunk 32 --seed "$seed" --out "$d/init.synthera"
+  "$S" train --model "$d/init.synthera" --data source --epochs 1 --lr 0.04 --out "$d/base.synthera"
+  for author in austen doyle; do
+    checkpoint="$d/base.synthera"
+    for pass in {1..12}; do
+      next="$d/$author-$pass.synthera"
+      "$S" adapt --model "$checkpoint" --data "$author.replay" --lr 0.01 --out "$next"
+      checkpoint="$next"
+      case "$pass" in 1|4|12)
+        for f in "$author"-{12,28}.{all,prefix}; do
+          "$S" eval --model "$checkpoint" --data "$f" > "$d/$f.$pass.frozen"
+          "$S" adapt --model "$checkpoint" --data "$f" --lr 0.1 \
+            --out "$d/$f.$pass.synthera" > "$d/$f.$pass.online"
+        done ;;
+      esac
+    done
+  done
+done
+```
+
+Use `unigram_blend_bpb` from the count log and `bpb` from the
+neural logs. Subtract three times the first 12 KiB BPB from four
+times the full 16 KiB BPB for each final-4-KiB comparison.
