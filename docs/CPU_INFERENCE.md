@@ -146,3 +146,51 @@ produced identical checkpoints and median throughput changes of +0.9%,
 −1.5% and −0.1%, respectively. Those controls used seven alternating
 128 KiB pairs at width 8 and five 32 KiB pairs at widths 32 and 64.
 The reported gains are specific to readout-only streaming.
+
+## Cache budget for every-byte routing
+
+For the eight-group, two-active, width-eight pilot, the smaller
+cache cost much more throughput when the model rerouted every
+byte. Raising `--cache-groups` from 2 to 8 made the same v4
+checkpoint 3.3× faster in this CPU spot check without changing
+its held-out loss. The standard cadence was less sensitive.
+
+| Resident group limit | Group weights at limit | Every byte (bytes/s) | Every 32 bytes (bytes/s) |
+| ---: | ---: | ---: | ---: |
+| 2 | 32.6 KiB | 87,958 | 291,756 |
+| 4 | 65.1 KiB | 117,132 | 290,016 |
+| 8 | 130.3 KiB | 292,962 | 302,219 |
+
+These are medians of five timed Linux release runs per setting
+after one warmup, pinned to one AMD EPYC 9V74 CPU. Group weights
+exclude router, session and other process memory. Loss and
+accuracy were identical across cache limits for each checkpoint.
+The two models were trained at their respective cadences with
+the same seed and 32-byte training window; on this held-out
+stream they scored 4.151 and 4.686 BPB respectively. This is a
+one-seed, one-stream tradeoff, not a filesystem benchmark:
+the warmed runs do not imply these group reloads hit physical
+storage. When benchmarking the faster cadence, report the cache
+limit alongside throughput.
+
+Use the pinned Shakespeare input in [Research](RESEARCH.md) and
+the release CLI path in `S`. In a fresh directory:
+
+```bash
+set -e
+head -c 131072 shakespeare > source
+dd if=shakespeare of=heldout bs=16384 skip=40 count=4
+for r in 1 32; do
+  "$S" init --width 8 --groups 8 --active 2 --chunk 32 --route-every "$r" --seed 73 --out "$r.init"
+  "$S" train --model "$r.init" --data source --epochs 12 --lr 0.04 --out "$r.synthera"
+  for cache in 2 4 8; do
+    for i in {0..5}; do
+      "$S" eval --model "$r.synthera" --data heldout --cache-groups "$cache"
+    done
+  done
+done
+```
+
+Use the same CPU affinity for all timing runs if available.
+Ignore the first rate per setting and take the median of the
+remaining five.
