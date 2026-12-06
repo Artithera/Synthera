@@ -219,13 +219,27 @@ fn update_with_temporal_credit<const THROUGH_TIME: bool>(
             let params = &model.groups[g];
             let grad = gg[g].get_or_insert_with(|| Group::zero(width));
             let mut d_gain = 0.0f32;
-            for (y, &delta) in dlogits.iter().enumerate() {
-                let begin = y * width;
+            // Each byte row and trace has exactly one lane per group neuron.
+            // Slice once per group and reuse the scaled error for the row,
+            // preserving the original byte order and FP32 multiply order.
+            let state_gradient = &mut dv[g * width..(g + 1) * width];
+            for ((weights, head_gradient), &delta) in params
+                .head
+                .chunks_exact(width)
+                .zip(grad.head.chunks_exact_mut(width))
+                .zip(&dlogits)
+            {
+                let delta_scale = delta * cell.gain * scale;
                 let mut projection = 0.0f32;
-                for j in 0..width {
-                    projection += params.head[begin + j] * cell.new_v[j] * scale;
-                    grad.head[begin + j] += delta * cell.gain * scale * cell.new_v[j];
-                    dv[g * width + j] += delta * cell.gain * scale * params.head[begin + j];
+                for (((&weight, &voltage), head_delta), state_delta) in weights
+                    .iter()
+                    .zip(&cell.new_v)
+                    .zip(head_gradient)
+                    .zip(&mut *state_gradient)
+                {
+                    projection += weight * voltage * scale;
+                    *head_delta += delta_scale * voltage;
+                    *state_delta += delta_scale * weight;
                 }
                 d_gain += delta * projection;
             }
