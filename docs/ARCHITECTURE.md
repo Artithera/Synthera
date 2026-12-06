@@ -943,6 +943,58 @@ Both scratch builds leave the gradient accumulation and the
 norm calculation unchanged. Do not enable online updates or
 use the scratch checkpoints as release artifacts.
 
+#### Is the two-active setting the best sparse point?
+
+Test two, three and four active groups at a fixed eight
+width-eight groups (35,656 parameters, 142,680 bytes on disk).
+Within each seed, the initial bias, router and group weight
+bytes are identical. Use the same first 128 KiB of pinned
+Shakespeare text, 3+9 epochs, seeds 73/101/199, rate 0.04,
+chunk 32 and per-byte routing as the literary comparison
+above. Score fresh sessions on Shakespeare blocks 42/60 and
+Austen blocks 12/28 with an eight-group cache and no online
+learning.
+
+| Epochs | Held-out author | Two active BPB | Three active BPB | Four active BPB |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | Shakespeare | 4.620 | 4.676 | 4.817 |
+| 3 | Austen | 4.479 | 4.514 | 4.647 |
+| 12 | Shakespeare | 4.113 | 4.074 | 4.052 |
+| 12 | Austen | 4.245 | 4.242 | 4.196 |
+
+Each cell averages two excerpts per seed across three seeds.
+Four active lost to two in all 12 comparisons at epoch 3
+(mean cost 0.182 BPB), then won ten at epoch 12 (mean gain
+0.055 BPB; differences range from a 0.153 gain to a 0.042
+cost). Three active won six of 12 late comparisons and
+improved mean loss by 0.021 BPB. The group budget ordering
+depends on training progress, not just on stored size.
+The earlier two-versus-eight result therefore does not imply
+that two active beats every intermediate budget.
+
+At epoch 12, the mean of the three per-seed median Linux CPU
+rates was 367k, 312k and 267k bytes/s for two, three and four
+active, respectively, on one pinned EPYC 9V74 vCPU. Four
+active improved mean late loss on this sample but processed
+27% fewer bytes per CPU second than two active. Thus there
+is no single winner in this pilot: two active is faster, while
+four active has lower mean late BPB. This is neither a
+compute-matched training comparison nor a universal optimum.
+Changing active count also changes projection scaling and
+training dynamics, so this does not isolate a causal mechanism.
+
+To reproduce, use the preceding literary fit/excerpt recipe.
+For each group budget, initialize with
+`synthera init --groups 8 --active A --width 8 --chunk 32 --route-every 1 --seed S --out init.synthera`.
+Train from `init.synthera` for three epochs at `--lr 0.04`,
+then resume for nine more. Use a separate directory for each
+budget/seed, and score each checkpoint with one
+`synthera eval --cache-groups 8` invocation per held-out
+excerpt. For timing only, concatenate the four test excerpts
+in block order 42, 60, 12, 28, warm each arm, then rotate and reverse arm
+order across five repeats pinned to one core. Measure CPU
+time of the whole eval process, including checkpoint load.
+
 #### What do learned gains contribute at inference?
 
 Replay the output projection after each ordinary prediction, using
