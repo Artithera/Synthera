@@ -943,6 +943,50 @@ Both scratch builds leave the gradient accumulation and the
 norm calculation unchanged. Do not enable online updates or
 use the scratch checkpoints as release artifacts.
 
+#### What do learned gains contribute at inference?
+
+Replay the output projection after each ordinary prediction, using
+the **same selected groups in the same order, voltages, and bias**.
+Compare the learned factors `2 * sigmoid(router[input, group])`
+with two counterfactuals: every gain set to 1, and every selected
+gain set to the arithmetic mean of the learned gains for that byte.
+Only the ordinary prediction updates surprise, so these three
+scores use one recurrent trajectory, not three independently
+evolved models. No online learning is enabled.
+
+| Epochs | Held-out source | Learned BPB | Unit BPB | Equal-mean BPB |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | rustc | 3.978 | 4.133 | 3.986 |
+| 3 | syn | 3.913 | 4.079 | 3.920 |
+| 12 | rustc | 3.413 | 3.643 | 3.437 |
+| 12 | syn | 3.425 | 3.633 | 3.446 |
+
+Each cell averages three seeds and four excerpts. Both replacements
+increased loss in all 24 pairs at each epoch. After epoch 12,
+unit gain cost 0.219 BPB on average (range 0.104–0.324); giving
+both selected groups the same learned mean cost 0.023 BPB
+(range 0.011–0.032). The shared gain retained about 90% of the
+average advantage over unit gain. The learned factors therefore
+help directly at readout on this trajectory, mostly through
+their common scale relative to the unscaled bias, with a
+smaller benefit from unequal weighting. This does not quantify
+how much of the separate training-time ablation came from
+routing, or establish that equal gains would work if used
+during training or fed back during inference.
+
+To reproduce, use the ordinary checkpoints from the preceding
+compiler recipe (seeds 73, 101, 199; 3+9 epochs; 0.04;
+8 groups, width 8, 2 active, route interval 1, chunk 32).
+Start a fresh session for each 16 KiB excerpt. In a scratch
+helper in `src/model.rs`, call `predict` once and rebuild logits
+from `self.bias` using `add_fixed_logits::<8>` for every
+`session.selected` group and its updated `session.v` slice,
+with each test gain times the usual `1/sqrt(active * width)`
+scale. Use the same max-subtracted softmax as `evolve`.
+The replay with original gains must match `predict` bit for bit.
+Record each distribution against the next observed byte, then
+call `observe` once with only the original distribution.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
