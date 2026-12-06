@@ -735,6 +735,80 @@ for seed in 73 101 199; do
 done
 ```
 
+### Two versus eight active groups at equal stored capacity
+
+The earlier compiler comparison held active width fixed but did
+not match total parameters. Here both checkpoints contain eight
+groups of width eight (35,656 parameters, 142,680 bytes), and
+are identical at initialization apart from active count and the
+checksum. Keep the route interval at one byte and the truncation
+window at 32 bytes. Compare activating two groups versus all eight.
+This matches stored weights, not active compute: it also changes
+the model's active-count-dependent output scaling and relay average.
+
+Fit the same pinned `rustc` Item parser and score the same four
+`rustc` and four `syn` held-out excerpts described above. No adaptive updates or
+inference resets were used for the scores in the table.
+
+| Epochs | Held-out source | Two active BPB | Eight active BPB |
+| ---: | --- | ---: | ---: |
+| 3 | rustc | 3.978 | 4.091 |
+| 3 | syn | 3.913 | 4.018 |
+| 12 | rustc | 3.413 | 3.807 |
+| 12 | syn | 3.425 | 3.762 |
+
+Each cell averages four 16 KiB excerpts across seeds 73, 101
+and 199. The two-active model had lower loss on all 24 pairs at both epochs.
+At epoch 12 the gains were 0.296–0.445 BPB (median 0.369).
+The all-active arm was not separately tuned, and the earlier adaptive
+order-2 baseline still had lower loss than either model on these
+excerpts. This is not a comparison at equal training time.
+
+For throughput, the unmodified lazy CLI scored one 128 KiB stream
+formed by concatenating the eight held-out excerpts. These continuous
+timing scores are not used in the table. With Rust 1.85.0 release
+builds, one pinned AMD EPYC 9V74 Linux CPU and a warmed filesystem
+cache, take the median throughput ratio across five alternating
+process pairs per seed using user plus system CPU time:
+
+| Sparse cache slots | All-active cache slots | Two-active / all-active throughput, across seed medians |
+| ---: | ---: | ---: |
+| 2 | 8 | 0.77–0.81× |
+| 8 | 8 | 2.08–2.11× |
+
+The ranking flipped when the sparse cache had just two slots.
+Cache slots bound the resident weight groups; they do not measure
+peak process memory. This is a CPU spot check on one machine, not
+a general speed or quality claim.
+
+Build `synthera` and `context_reset` in release mode. Set `S` and
+`C` to their absolute paths and use the exact pinned compiler and
+syn splits above. For each arm:
+
+```bash
+set -e
+for seed in 73 101 199; do
+  for active in 2 8; do
+    dir="matched-$active-$seed"; mkdir "$dir"
+    model="$dir/init.synthera"
+    "$S" init --groups 8 --active "$active" --width 8 --chunk 32 \
+      --route-every 1 --seed "$seed" --out "$model"
+    for total in 3 12; do
+      n=3; if [ "$total" = 12 ]; then n=9; fi
+      next="$dir/$total.synthera"
+      "$S" train --model "$model" --data item.rs --epochs "$n" --lr 0.04 --out "$next"
+      "$C" --once "$next" expr-1 expr-3 ty-0 ty-1 syn-item-1 syn-item-3 syn-ty-0 syn-ty-1
+      model="$next"
+    done
+  done
+done
+cat expr-1 expr-3 ty-0 ty-1 syn-item-1 syn-item-3 syn-ty-0 syn-ty-1 > timing-stream
+# Pin to one available CPU. Warm each arm, then alternate order in five pairs.
+# Repeat for seeds 101 and 199 and for a cache of eight in both arms.
+time taskset -c 0 "$S" eval --model matched-2-73/12.synthera --data timing-stream --cache-groups 2
+time taskset -c 0 "$S" eval --model matched-8-73/12.synthera --data timing-stream --cache-groups 8
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
