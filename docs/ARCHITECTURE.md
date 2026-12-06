@@ -1207,6 +1207,50 @@ width. A future implementation should first profile the default shape
 and preserve its runtime, not promote the narrow result to a general
 training speedup.
 
+### Iterating contiguous output-gradient rows
+
+The default-configuration profile of `c138b0e` points to the backward
+output-head pass, not recurrence snapshots, as the largest measured
+cost of offline training. This change uses contiguous rows for output
+weights and their gradients, borrows the active group's state gradient
+once, and reuses the same scaled byte error across a row. It preserves
+the order of the FP32 multiplications and all additions, including the
+routing-gain projection and contributions to each state-gradient lane.
+No parameter layout, checkpoint format, inference or online
+adaptation code changes.
+
+The timing comparison used Rust 1.85.0 release binaries on one pinned
+AMD EPYC 9V74 logical CPU. Each invocation loaded the identical seeded
+model and ran one BPTT epoch, learning rate .04, on the first 32,779
+bytes of the pinned Shakespeare text above. Eight groups, two active groups, chunk 32,
+and seeds 73/101/199 for the main comparison. After a warm-up,
+build order was rotated between pairs. The metric is child user plus
+system CPU time including model load and save, not isolated kernel
+time. The non-chunk-aligned input exercises the final partial window.
+
+| Width | Route interval (bytes) | Faster candidate pairs | Median CPU saving | Pair range |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 32 | 15/15 | 46.2% | 41.5% to 48.7% |
+| 32 | 1 | 13/13 | 42.2% | 38.0% to 48.6% |
+| 8 | 1 | 15/15 | 35.2% | 28.6% to 39.1% |
+
+At the actual default (width 32, route interval 32), median CPU time
+was 1.416 s before and 0.773 s after. Two width-32,
+one-byte-route repetitions were excluded from timing because they
+overlapped a local build or its startup. A separately instrumented
+baseline assigned 78% of elapsed training time to
+backward output-head work at the default configuration; the
+instrumented process used +6.5% CPU at the paired median
+relative to the ordinary baseline. These timers locate the hotspot
+approximately and do not enter the before/after times.
+
+All completed matched runs produced identical checkpoint bytes, including
+both checkpoint versions, plus a width-13 / chunk-29 smoke comparison.
+Held-out BPB and next-byte accuracy matched at CLI precision on
+Shakespeare's separate 16 KiB block 42 (zero-indexed). This is a
+runtime change for offline BPTT, not a learning-quality, memory,
+inference, or cross-platform speed claim.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
