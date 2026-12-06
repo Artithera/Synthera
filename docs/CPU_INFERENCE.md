@@ -241,7 +241,7 @@ about 1% in the first run, within the spread of paired results.
 
 ## Fixed-width CPU readout
 
-At widths 8 and 32, the readout now exposes the row width to the
+At widths 8, 16, and 32, the readout exposes the row width to the
 compiler. It uses the same dot-product order and weight layout, with no
 new allocation or checkpoint change. Other widths use the general loop.
 
@@ -269,3 +269,22 @@ All compared loss and accuracy reports matched. For each width, a
 separate two-epoch run starting from the same seed-73 checkpoint and
 training on 4 KiB produced byte-identical weights. A release unit test
 also compares every output logit's bits with the general loop.
+
+### Width 16 follow-up
+
+Specializing width 16 increased throughput by **22–50%** with all
+eight groups resident and **11–13%** with a two-group cache in the
+seed-73 runs. Width 64 did not justify a specialization: its results
+were mixed, and the experimental build that specialized both widths
+also slowed the existing width-8 path. It remains on the general loop.
+
+Repeat the procedure above with the first 32 KiB as the fit stream
+for two epochs and use blocks 48–51 as a 64 KiB evaluation stream.
+Use five alternating pairs after warmup. Measure bytes per CPU
+second (user plus system CPU time for each CLI process), then
+take the median paired change. Results span three seeds and two
+pinned EPYC 9V74 cores for the eight-group cache, and one seed on
+those same cores for the two-group cache. Wall-clock results were
+similar in these runs. Single-seed controls at widths 8, 13, and 32
+showed no slowdown with the width-16-only change. Held-out reports
+and a short training checkpoint matched before and after.

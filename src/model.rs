@@ -843,6 +843,8 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
             add_fixed_logits(&mut logits, &b.head, v, factor);
         } else if let Ok(v) = <&[f32; 32]>::try_from(voltages) {
             add_fixed_logits(&mut logits, &b.head, v, factor);
+        } else if let Ok(v) = <&[f32; 16]>::try_from(voltages) {
+            add_fixed_logits(&mut logits, &b.head, v, factor);
         } else {
             for (y, logit) in logits.iter_mut().enumerate() {
                 let row = &b.head[y * width..(y + 1) * width];
@@ -895,6 +897,7 @@ mod plasticity_tests {
             }
         }
         check::<8>();
+        check::<16>();
         check::<32>();
     }
 
