@@ -890,6 +890,59 @@ excerpt independently and to count assignments on `timing-stream`.
 The frozen arm's router bytes match its initialization exactly.
 Do not run online updates in this experiment.
 
+#### Which router update helps?
+
+The frozen-router comparison removes two update signals at once.
+The usual router step contains a prediction-loss gradient through
+each selected group's readout gain, and a small usage penalty for
+selected groups on the first byte of the training window. Separate
+them in a three-arm fit: both terms, gain gradient only, and usage
+penalty only. All arms still compute both terms for the global
+clipping norm so the clipping rule itself is unchanged. The norm
+may still diverge when the arms follow different state trajectories.
+
+| Epochs | Held-out source | Both BPB | Gain only BPB | Usage only BPB |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | rustc | 3.978 | 3.983 | 4.160 |
+| 3 | syn | 3.913 | 3.921 | 4.119 |
+| 12 | rustc | 3.413 | 3.420 | 3.835 |
+| 12 | syn | 3.425 | 3.443 | 3.829 |
+
+Each cell averages three seeds and four excerpts. At epoch 12, gain-only
+was 0.013 BPB worse on average than the usual update, compared
+with 0.286 BPB worse when freezing both terms in the previous test.
+That recovers about 96% of the average improvement over freezing.
+Gain-only beat the usual update on 10 of 24 pairs, but one syn
+Type 0 comparison lost 0.119 BPB. Usage-only worsened all 24
+comparisons by 0.329–0.526 BPB.
+
+On the combined timing stream at epoch 12, the two busiest groups
+accounted for 44.8–47.9% with both terms, 43.8–49.4% with
+gain-only, and 32.2–43.9% with usage-only of assignments. This is an exposure statistic,
+not a quality metric: the most even arm had the worst loss. The gain gradient changes the same logits
+used for group selection; the ablation does not show that training
+the gains alone, without changes to selection, would be sufficient.
+
+Repeat the preceding compiler setup and evaluate the same
+unmodified `route_usage` release example. Use the exact same
+initial files for all three training arms. In one scratch build
+for gain-only, add `let router_update = gr.clone();` immediately
+before the first-window balancing block and change `zip(gr)` in
+the router SGD update to `zip(router_update)`. In a separate
+scratch build for usage-only, replace just the router SGD loop:
+
+```rust
+if let Some(first) = window.first() {
+    for cell in &first.cells {
+        model.router[first.input as usize * cfg.groups + cell.index] -= eta * 0.01;
+    }
+}
+```
+
+Both scratch builds leave the gradient accumulation and the
+norm calculation unchanged. Do not enable online updates or
+use the scratch checkpoints as release artifacts.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
