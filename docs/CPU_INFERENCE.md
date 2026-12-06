@@ -195,6 +195,53 @@ Use the same CPU affinity for all timing runs if available.
 Ignore the first rate per setting and take the median of the
 remaining five.
 
+### Where a larger cache recovers the sparse speed advantage
+
+In the [equal-size compiler benchmark](ARCHITECTURE.md#two-versus-eight-active-groups-at-equal-stored-capacity),
+keep the two-active checkpoint fixed and test cache limits of 2, 4, 6,
+and 8. Compare against the all-active model with eight resident groups.
+Both have eight groups of width eight and run with the same stored
+parameter count. The second timing stream uses Shakespeare, a different
+input domain for the same Rust-trained checkpoints.
+
+| Two-active cache slots | Weight budget | Rust excerpts, speed ratio | Shakespeare, speed ratio |
+| ---: | ---: | ---: | ---: |
+| 2 | 32.6 KiB | 0.77–0.83× | 0.62–0.65× |
+| 4 | 65.1 KiB | 0.99–1.05× | 0.79–0.87× |
+| 6 | 97.7 KiB | 1.40–1.45× | 1.13–1.37× |
+| 8 | 130.3 KiB | 2.07–2.18× | 2.10–2.15× |
+
+Ratios compare sparse to all-active throughput; each range spans the
+three per-seed medians. With four slots, sparse was roughly tied on Rust and slower on
+Shakespeare. Six was the smallest tested limit that won every paired
+trial on both inputs.
+The reported sparse loss and accuracy were identical across all
+four limits for each stream and seed. Weight budgets exclude router,
+session, allocator and process overhead; they aren't peak RSS.
+
+A separate instrumented run counted lazy group loads, including first
+loads. On the Rust stream, the 2-, 4-, 6-, and 8-slot limits incurred
+137,821–144,603, 85,353–93,556, 35,491–42,925, and 8 loads,
+respectively. At six slots, Shakespeare still needed 51,571–72,737 loads. The all-active model loaded only eight groups. These were
+warmed runs; reloads do not imply physical disk reads.
+
+Recreate the epoch-12 checkpoints and 128 KiB `timing-stream` with
+the linked recipe. For the literary stream, extract zero-based blocks
+40–47 from the pinned Shakespeare file used above:
+
+```bash
+dd if=shakespeare of=timing-literary bs=16384 skip=40 count=8
+```
+
+Use the Rust 1.85.0 release CLI, Linux and one pinned EPYC 9V74 CPU.
+Warm each arm once per seed and stream. In five rounds, rotate the
+order of the all-active arm followed by the four sparse limits in
+ascending order, starting one slot later for each round. Compare user
+plus system CPU seconds with the all-active run from the same round.
+To reproduce the load counts, use a separate scratch build with a
+zeroed counter on `LazyModel`, increment it only on a miss inside
+`ensure`, and print after `eval`. Do not time the instrumented binary.
+
 ## Reuse routing energy between consecutive byte decisions
 
 Every-byte routing now updates the mean absolute voltage for the
