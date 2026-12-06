@@ -636,6 +636,47 @@ and run `context_reset --once` using both sets of checkpoints.
 Do not use online adaptation, which has a separate update rule.
 No defaults or file formats were changed.
 
+### Bounding voltage self-feedback reduced some dense failures
+
+Repeat the matched dense and sparse retraining, but keep the relay
+and limit each learned electrical self-feedback weight to
+`[-0.6, 0.6]` after each offline SGD update. Start both arms from the
+same checkpoint. This limits one feedback pathway, not the combined
+recurrent dynamics.
+
+| Epoch 12 comparison | Unbounded | Bounded |
+| --- | ---: | ---: |
+| Dense, syn mean BPB | 3.844 | 3.503 |
+| Dense, rustc mean BPB | 3.560 | 3.527 |
+| Dense single-reset shifts over 0.1 BPB (absolute) | 14 / 72 | 4 / 72 |
+| Sparse, syn mean BPB | 3.425 | 3.439 |
+| Sparse, rustc mean BPB | 3.413 | 3.417 |
+
+The dense mean gain is concentrated in a few cases: only 11 of 24
+unreset comparisons improved, and the median change was small.
+The seed-101 syn Item 1 outlier fell from 7.184 to 4.017 BPB without
+an evaluation reset. On rustc Type 0, a single reset after 32 bytes
+still sent the bounded model from 3.852 to 11.651. No sparse reset
+moved loss by 0.1 BPB at either setting. This cap is a candidate
+stability control for the dense model, not a general default.
+
+To reproduce, add this loop in a scratch copy of `src/train.rs` at
+the end of the `if let Some(gradient) = gradient` block, immediately
+after applying the weights' SGD updates in the backward pass:
+
+```rust
+for w in &mut model.groups[g].electrical {
+    *w = w.clamp(-0.6, 0.6);
+}
+```
+
+Rebuild the training CLI and repeat the same 3+9 epochs and
+`context_reset --once` evaluations as in the relay experiment,
+without disabling the relay. Use the unmodified CLI for evaluation.
+At epoch 12 the dense baseline's largest electrical weight magnitude
+was 1.328–1.393 across seeds, versus 0.6 in the bounded checkpoints.
+These are frozen evaluations and do not exercise online updates.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
