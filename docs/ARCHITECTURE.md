@@ -677,6 +677,64 @@ At epoch 12 the dense baseline's largest electrical weight magnitude
 was 1.328–1.393 across seeds, versus 0.6 in the bounded checkpoints.
 These are frozen evaluations and do not exercise online updates.
 
+### The dense feedback cap made little difference on literary text
+
+Apply the same preselected 0.6 cap to a new fit domain, without
+tuning it on the evaluation text. Fit the first 128 KiB of the
+pinned Shakespeare input and score disjoint Shakespeare blocks
+42 and 60 and cross-author Austen blocks 12 and 28. Keep the
+width, routing, seeds, 3+9 epochs, rate, and reset offsets from
+the compiler experiment.
+
+| Epoch 12 score | Unbounded BPB | Bounded BPB |
+| --- | ---: | ---: |
+| Dense, Shakespeare | 4.0921 | 4.0865 |
+| Dense, Austen | 4.1712 | 4.1694 |
+| Sparse, Shakespeare | 4.1129 | 4.1118 |
+| Sparse, Austen | 4.2445 | 4.2500 |
+
+Each cell averages six frozen excerpt scores (two excerpts and three
+seeds). In the dense runs at epoch 12, none of the 36 single-reset
+comparisons in either arm shifted by 0.1 BPB. The largest absolute
+shift was 0.00262 BPB without the cap and 0.00136 with it. The largest
+unbounded dense electrical weights were 1.236–1.338, so the cap
+was active despite its small effect on held-out loss (less than
+0.010 BPB on every dense seed/excerpt pair). Across the sparse pairs, the largest absolute reset shift in either
+arm was 0.00379 BPB. The large compiler
+reset failures did not recur here even without the cap. This does
+not establish stability on other literary checkpoints or make the
+cap a default.
+
+Use the [pinned literary inputs and zero-based splits above](#does-more-stored-capacity-help-at-fixed-active-width).
+Set `S` and `T` to the unmodified and scratch capped release CLIs,
+respectively, and `C` to the unmodified release `context_reset`
+example. Run with a fresh output directory:
+
+```bash
+set -e
+head -c 131072 shakespeare > fit
+for seed in 73 101 199; do
+  for groups in 2 8; do
+    interval=32; if [ "$groups" = 8 ]; then interval=1; fi
+    dir="literary-$groups-$seed"; mkdir "$dir"
+    "$S" init --groups "$groups" --active 2 --width 8 --chunk 32 \
+      --route-every "$interval" --seed "$seed" --out "$dir/init.synthera"
+    for arm in base cap; do
+      trainer="$S"; if [ "$arm" = cap ]; then trainer="$T"; fi
+      model="$dir/init.synthera"
+      for epoch in 3 12; do
+        n=3; if [ "$epoch" = 12 ]; then n=9; fi
+        next="$dir/$arm-$epoch.synthera"
+        "$trainer" train --model "$model" --data fit --out "$next" \
+          --epochs "$n" --lr 0.04
+        "$C" --once "$next" shakespeare-42 shakespeare-60 austen-12 austen-28
+        model="$next"
+      done
+    done
+  done
+done
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
