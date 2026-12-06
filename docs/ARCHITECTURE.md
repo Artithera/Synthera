@@ -1373,6 +1373,67 @@ This is a short CPU-limited prose test. It does not establish an
 architecture-wide advantage, measure peak RSS, or test Windows CPU
 time. No default changes follow from this benchmark alone.
 
+#### How much loss reduction comes from the recurrent readout?
+
+The preceding equal-epoch grouping result does not by itself show
+whether either model learned to use sequence context. On the same
+trained 8×32, two-active checkpoints, compare frozen streaming
+predictions with the softmax of the checkpoint's global byte bias
+alone. This removes the entire state-dependent logit contribution,
+including the previous byte and routing-dependent gains, for scoring
+only. It does not replace predictions fed to `Session::observe` or
+alter the trained recurrence. Separately, score the full model
+with a fresh session before each prediction, still passing the
+previous observed byte; this also resets the routing clock and
+surprise trace, so it is not an isolated synaptic-memory ablation.
+
+| Epochs | Held-out author | Full | Bias only | Reset every byte | Fit unigram | Fit bigram |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Shakespeare | 8.000006 | 8.000000 | 7.999959 | 4.792460 | 3.865223 |
+| 0 | Austen | 8.000008 | 8.000000 | 7.999961 | 4.793236 | 4.157633 |
+| 8 | Shakespeare | 4.980465 | 4.980787 | 4.980557 | 4.792460 | 3.865223 |
+| 8 | Austen | 4.815591 | 4.815944 | 4.815725 | 4.793236 | 4.157633 |
+| 15 | Shakespeare | 4.895884 | 4.896419 | 4.895994 | 4.792460 | 3.865223 |
+| 15 | Austen | 4.762096 | 4.762673 | 4.762265 | 4.793236 | 4.157633 |
+
+Entries are mean BPB across seeds 73/101/199 and both 16 KiB
+excerpts per author, each scored from a fresh session. At epoch 15
+the full model beats its bias by 0.000465–0.000623 BPB across
+the 12 pairs. Resetting every byte costs 0.000061–0.000201 BPB
+relative to full; mean costs for resets every 32 and 256 bytes
+are 0.000067 and 0.000023 BPB. Three seeds share the same text
+and are not independent datasets. The bias reproduces nearly all
+the measured training gain in this short fit, not all the model's
+predictive distribution. The frozen bigram beats the full model
+by 0.596–1.083 BPB at epoch 15 in every pair. The unigram beats
+all six Shakespeare pairs, but none of the six Austen pairs
+at that epoch, so it is not a uniform floor across domains.
+
+**Reproduce:** Use the checksummed Shakespeare and Austen files
+and pinned splits from the two preceding benchmarks. Train the
+default 8×32, two-active, 32-byte chunk and routing interval on
+the first 32,779 Shakespeare bytes, at rate .04, one CLI epoch
+per invocation to new checkpoints, retaining init and epochs
+8 and 15. Use the same seed list above. Build with
+`cargo build --release --locked --bin synthera --example context_reset`
+(Rust 1.85.0 here), then run `context_reset MODEL EXCERPT...`
+without `--once`; compare `reset_every=0` and `reset_every=1`.
+For these v3 checkpoints, verify `SYNTHR03` and load the 256
+little-endian float32 global logits using
+`struct.unpack_from("<256f", checkpoint_bytes, 44)`. Subtract
+the largest logit, exponentiate, normalize and average negative
+log-base-2 probability over targets. Both count references are
+fit-only and frozen: unigram `u[b]=(count[b]+1)/(N+256)`;
+bigram `(count[a,b]+16*u[b])/(count_out[a]+16)`. Use unigram
+for the first byte of an excerpt and unseen predecessors.
+
+This result isolates the contribution of the learned readout
+on one short run family, not what recurrent models can learn with
+longer training, different data or alternative losses. It does
+not change any runtime defaults. Test whether a larger fit or a
+readout-specific training control grows the gain over the static
+baselines before spending more compute on group sizing.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
