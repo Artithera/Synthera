@@ -987,6 +987,44 @@ The replay with original gains must match `predict` bit for bit.
 Record each distribution against the next observed byte, then
 call `observe` once with only the original distribution.
 
+#### Is one calibrated gain enough?
+
+Repeat the fixed-trajectory replay with a fourth arm: one positive
+constant gain per checkpoint, shared across groups and bytes.
+Choose it on a disjoint calibration excerpt (the first 16 KiB of
+rustc's `stmt.rs` at the same pinned Rust 1.85.0 commit;
+excerpt SHA-256
+`23dcc0c9ff94b496334ab4d267127b2182788cf0bb16fb9fe9e80a250b41658e`).
+Try gains from 0.800 through 2.500 in steps of 0.025 and select
+the minimum calibration BPB. The ordinary model alone determines
+routing, voltages, and surprise for each calibration and test
+trajectory. Calibration changes no checkpoint weights. Score
+the winning constant on the eight existing, separate held-out
+16 KiB excerpts, restarting the session for each. Leave the
+unscaled bias, accumulation order, and projection scale unchanged.
+
+| Epochs | Held-out source | Learned BPB | Unit BPB | Equal-mean BPB | Constant BPB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3 | rustc | 3.978 | 4.133 | 3.986 | 3.968 |
+| 3 | syn | 3.913 | 4.079 | 3.920 | 3.916 |
+| 12 | rustc | 3.413 | 3.643 | 3.437 | 3.463 |
+| 12 | syn | 3.425 | 3.633 | 3.446 | 3.485 |
+
+In seed order 73/101/199 the calibrated gains were
+1.925/1.875/1.625 at epoch 3 and 1.725/1.700/1.500 at epoch 12.
+The constant beat unit gain on all 24 pairs at both checkpoints.
+At epoch 3 it beat the per-byte equal mean in 22 of 24 pairs
+and the learned gains in 16 of 24, averaging 0.004 BPB better
+than learned. At epoch 12 it kept about 75% of the mean advantage
+of learned over unit gain but lost to both the per-byte mean
+and learned gains in all 24 pairs. The mean gap to the per-byte
+mean was 0.033 BPB, and to learned gains 0.055 BPB.
+This supports a contextual contribution beyond a fixed scalar
+for these later checkpoints. It does not rule out fit-domain
+mismatch from the single calibration file, test a different
+training rule, or show that replacing gains in the live feedback
+loop would preserve those scores.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
