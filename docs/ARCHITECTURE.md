@@ -809,6 +809,44 @@ time taskset -c 0 "$S" eval --model matched-2-73/12.synthera --data timing-strea
 time taskset -c 0 "$S" eval --model matched-8-73/12.synthera --data timing-stream --cache-groups 8
 ```
 
+#### Equal-capacity replication on literary text
+
+Repeat the two-active versus eight-active comparison on a new fit
+domain. Keep the same eight width-eight groups, identical seeded
+weights, 32-byte training windows, every-byte routing, and 3+9 epoch
+schedule at rate 0.04. Replace the compiler fit stream with the first
+128 KiB of the pinned Shakespeare input. Score fresh sessions on
+Shakespeare blocks 42 and 60 and Austen blocks 12 and 28.
+
+| Epochs | Held-out author | Two active BPB | Eight active BPB |
+| ---: | --- | ---: | ---: |
+| 3 | Shakespeare | 4.620 | 4.968 |
+| 3 | Austen | 4.479 | 4.793 |
+| 12 | Shakespeare | 4.113 | 4.490 |
+| 12 | Austen | 4.245 | 4.472 |
+
+Each cell averages both excerpts over seeds 73, 101 and 199.
+The two-active model won all 12 pairs at both stages. At epoch
+12, the gains were 0.191–0.414 BPB (median 0.292). A single
+reset after 1, 32, or 256 bytes moved no score by more than
+0.0021 BPB in either arm at either stage. The adaptive order-2
+count reference, which learns from previous evaluation bytes
+after scoring them, still scored better on every excerpt
+(3.250–3.302 BPB).
+
+The fit budget and stored parameter count are matched, not active
+compute or the output scaling. Neither arm was tuned separately.
+This measures one literary fit stream and these four test excerpts,
+not the best achievable quality of either routing mode.
+
+Use the [pinned literary files and zero-based splits above](#does-more-stored-capacity-help-at-fixed-active-width).
+Repeat the preceding initialization and training loop using
+`head -c 131072 shakespeare > fit` and `--data fit` instead of
+`item.rs`. In the `context_reset --once` calls, replace the Rust
+excerpts with `shakespeare-42 shakespeare-60 austen-12 austen-28`
+and compare `reset_after=0` for the table. For each new excerpt,
+the count reference uses `byte_bigram --recent-order2 "$excerpt" fit`.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
