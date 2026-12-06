@@ -1329,6 +1329,50 @@ prose benchmark. The equal-epoch comparison is distinct from the
 fixed-budget result. Neither tests long-training behavior, other
 corpora, Windows timing or a different routing rule.
 
+### Narrower groups at matched active and stored unit counts
+
+Compare 8 groups of width 32 (2 active) with 16 groups of width 16
+(4 active). Both have 256 stored and 64 active recurrent units,
+25% group activation and the same projection scale. Routing and
+truncation remain at 32 bytes. This changes the group boundaries,
+shared relay width and candidate pool together, so it cannot isolate
+why a layout wins. The 16-group model has 2,056 more router weights;
+its checkpoint is 551,028 bytes versus 542,804. Matching seed does
+not match each initial weight across layouts.
+
+Use main `cf59512`, Rust 1.85.0 release and one pinned AMD EPYC
+9V74 logical CPU. Keep the pinned first 32,779 Shakespeare bytes,
+.04 learning rate, seeds 73/101/199, separate held-out blocks
+(Shakespeare 33/55 and Austen 14/34) and checkpoint-per-epoch CPU
+timing from the preceding benchmark. Compare two post-warm-up
+timing repeats with reversed arm order for each seed. Choose the
+latest whole checkpoint within each budget using CPU time alone.
+Independently score checkpoints at four and eight epochs.
+
+| Comparison | 8×32 epochs | 16×16 epochs | BPB (16×16 minus 8×32) | Wins (8×32 / 16×16) |
+| ---: | ---: | ---: | ---: | ---: |
+| 6 s | 7–8 | 7 | +0.0153 | 24 / 0 |
+| 12 s | 15–16 | 15 | +0.0022 | 24 / 0 |
+| 4 epochs | 4 | 4 | +0.0000 | 10 / 8 |
+| 8 epochs | 8 | 8 | +0.0000 | 16 / 4 |
+
+Positive differences favor 8×32. The 24 comparisons per row reuse
+three seeds, four blocks and two timing repeats. They are not
+independent samples. Median CPU time for eight completed epochs
+was 5.987 s at 8×32 and 6.151 s at 16×16
+(median paired CPU saving for 16×16: -2.67%). Both layouts gave
+matching checkpoint hashes across timing repeats at matched
+same-seed epochs within that layout. The narrower layout did not
+improve held-out loss at either CPU cap on average.
+Giving 16×16 its first full epoch beyond the cap changes the mean
+gaps to -0.0076 and -0.0021 BPB, respectively. At matched epochs,
+all score differences were within 0.00004 BPB. On this fit, the
+CPU-cap result is sensitive to the whole-epoch cutoff.
+
+This is a short CPU-limited prose test. It does not establish an
+architecture-wide advantage, measure peak RSS, or test Windows CPU
+time. No default changes follow from this benchmark alone.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
