@@ -595,6 +595,47 @@ the two partial resets in the table, 8 for the bus alone, and 6 for
 the slow traces. Keep the unmodified example as the full-reset control.
 Discard the scratch changes afterwards.
 
+### Preventing the relay from learning did not stabilize the dense model
+
+A partial reset can involve the relay without the relay being necessary
+for the failure. To separate those questions, retrain from scratch with
+the relay weights fixed at zero, rather than dropping the relay only
+at evaluation. Use the same seeds, compiler fit stream, twelve-epoch
+0.04 schedule and eight held-out blocks as above.
+
+| Model | rustc BPB, baseline → no relay | syn BPB, baseline → no relay |
+| --- | ---: | ---: |
+| Dense, two groups | 3.560 → 3.775 | 3.844 → 4.352 |
+| Sparse, eight groups, every-byte routing | 3.413 → 3.500 | 3.425 → 3.516 |
+
+Each mean covers three seeds and four excerpts without resetting.
+Removing the relay worsened all 24 sparse comparisons, by
+0.006–0.215 BPB. In the dense model, the number of single-reset scores
+moving by more than 0.1 BPB rose from 14 to 16 out of 72.
+On rustc Type 0 (seed 101), the 32-byte reset raised loss from 3.905
+to 11.798 BPB even with no learned relay. The large response therefore
+can occur without that pathway. This does not show that the relay is
+irrelevant: it helped held-out prediction in this sparse setup.
+
+For a scratch build, replace the relay initialization inside
+`Model::new` with the following. Consuming the same draw keeps the
+other initial weights aligned with the baseline.
+
+```rust
+let _ = rng.float();
+g.relay[j] = 0.0;
+```
+
+In `src/train.rs`, remove only
+`grad.relay[j] += drive_grad * step.old_bus[j];`. This rules out
+offline relay learning, and the checkpoint's relay weights remain at
+zero. It also removes that gradient from global clipping, so this
+tests training without a learned relay, not just its forward effect.
+Keep the rest unchanged, run the dense and every-byte arms above,
+and run `context_reset --once` using both sets of checkpoints.
+Do not use online adaptation, which has a separate update rule.
+No defaults or file formats were changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
