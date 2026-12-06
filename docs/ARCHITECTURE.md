@@ -1251,6 +1251,43 @@ Shakespeare's separate 16 KiB block 42 (zero-indexed). This is a
 runtime change for offline BPTT, not a learning-quality, memory,
 inference, or cross-platform speed claim.
 
+### Does the output-gradient speedup improve held-out loss at equal CPU budgets?
+
+Compare the pre-change build `c138b0e` with `bd5f854` after the
+contiguous-row rewrite. Both use the exact default configuration
+(eight groups, two active, width 32, 32-byte routing/truncation)
+and Rust 1.85.0 release on one pinned AMD EPYC 9V74 logical CPU.
+For each of seeds 73, 101 and 199, do two timing pairs in opposite
+launch orders after warming up both builds. Fit the first 32,779
+Shakespeare bytes at learning rate .04. Each measured command loads
+the preceding checkpoint, fits one epoch and writes a new file;
+sum child user plus system CPU, including load/save but excluding
+init, warm-up and evaluation. For each 4 s or 8 s cap use the last
+whole epoch that fits, selected on CPU time only. Score separate
+unseen 16 KiB blocks 42 and 60 of Shakespeare and 12 and 28 of
+Austen (zero-indexed; pinned corpora above).
+
+| CPU cap | Original epochs | Contiguous-row epochs | Shakespeare BPB gain | Austen BPB gain | Overall BPB gain | Lower-loss comparisons |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 s | 2 | 4–5 | 0.343 | 0.359 | 0.351 | 24/24 |
+| 8 s | 4–5 | 9–10 | 0.146 | 0.119 | 0.133 | 24/24 |
+
+Gains are original minus optimized BPB, averaged over seeds,
+timing repeats and blocks; the comparisons reuse the same three
+seeds and four blocks, not independent samples. At every jointly
+observed epoch the checkpoint hashes matched, so the quality
+difference comes from fitting more of the same epochs, not
+changing the learning rule. Giving the original build its first
+whole checkpoint *above* the cap still left the optimized build
+ahead in all 24 comparisons at each cap; mean gains were
+0.144 BPB at 4 s and 0.087 BPB at 8 s. This guards against a
+result
+driven only by how the whole-epoch cutoff rounds.
+
+This is a short, CPU-limited literary benchmark. It does not
+measure general training quality, asymptotic loss, wall time
+under concurrent load or Windows performance.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
