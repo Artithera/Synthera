@@ -1288,6 +1288,47 @@ This is a short, CPU-limited literary benchmark. It does not
 measure general training quality, asymptotic loss, wall time
 under concurrent load or Windows performance.
 
+### Default-width two versus four active groups at equal CPU budgets
+
+The earlier narrow-model result does not establish that four active
+groups are worth their cost at the default width and route interval.
+Compare two and four active groups from the same initialized
+parameters (verified equal serialized weights and biases), with
+eight stored groups, width 32 and 32-byte routing/truncation.
+Active count also changes the existing readout scaling and routing;
+this is not a readout-scale-matched ablation.
+
+Use main `b2c0235`, Rust 1.85.0 release and one pinned AMD EPYC
+9V74 logical CPU. Fit the first 32,779 bytes of the pinned Shakespeare
+source above at learning rate .04. Use seeds 73, 101 and 199 with
+two timing pairs in opposite launch orders, after a warm-up. Each
+measured command loads the last checkpoint, fits one epoch and
+saves a new checkpoint. At each CPU cap, score the latest whole
+epoch that fits, using accumulated process user plus system CPU
+time including load/save but not init, warm-up or evaluation.
+Evaluate separate zero-indexed 16 KiB Shakespeare blocks 33/55
+and Austen blocks 14/34, with session reset per block.
+
+| Comparison | Two-active epochs | Four-active epochs | BPB difference (four minus two) | Two-active wins |
+| ---: | ---: | ---: | ---: | ---: |
+| 6 s | 7 | 3–4 | +0.1733 | 24/24 |
+| 12 s | 15 | 7–8 | +0.0726 | 24/24 |
+| 4 epochs | 4 | 4 | -0.0002 | 0/24 |
+| 8 epochs | 8 | 8 | -0.0003 | 0/24 |
+
+Positive differences favor two groups. The 24 paired comparisons
+per row reuse three seeds across four blocks and two timing repeats;
+they are not independent samples. With four groups given their first
+whole epoch beyond each cap, two still won 24/24
+and 24/24 comparisons, with mean BPB gaps of
+0.0954 and 0.0542. Each arm's same-seed checkpoint
+hashes matched between its timed repeats at every jointly observed epoch.
+
+Keep two active groups as the default for this short CPU-limited
+prose benchmark. The equal-epoch comparison is distinct from the
+fixed-budget result. Neither tests long-training behavior, other
+corpora, Windows timing or a different routing rule.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
