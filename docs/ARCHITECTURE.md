@@ -1157,6 +1157,56 @@ constant. It does not show how changing the live feedback
 trajectory, fitting on more calibration text, or training
 without the gains would affect loss.
 
+### Packing recorded recurrent state: measured tradeoff
+
+Training records per-cell state for the backward pass. The candidate
+packed old voltage, chemical and protein state, new chemical state,
+activation, slope, gate and both decay factors into a vector of
+per-neuron records. It kept the new-voltage vector separate and
+contiguous for repeated reads by the output head. This reduced vector
+constructions from nine to two per recorded cell in ordinary training.
+Checkpoint layout and unrecorded prediction were unchanged.
+
+The release A/B compared against `1c82cf4` with Rust 1.85.0 on one
+pinned AMD EPYC 9V74 logical CPU. Each invocation started from the same
+seeded checkpoint and trained one epoch at learning rate .04 on the
+first 128 KiB of the Shakespeare data used above. Eight groups, width
+eight, chunk 32, one-byte routing, seeds 73/101/199. The five timed pairs
+per seed and active count alternated launch order after warm-up. CPU
+time was child user plus system time, including model load and save.
+Held-out scores agreed at CLI precision on Shakespeare blocks 42/60
+and Austen blocks 12/28 concatenated in that order, and the checkpoint
+bytes matched on every pair.
+
+| Active groups | Faster candidate pairs | Median paired CPU saving | Pair range |
+| ---: | ---: | ---: | ---: |
+| 2 | 10/15 | 0.985% | −4.893% to +7.937% |
+| 4 | 15/15 | 4.756% | +1.282% to +9.392% |
+
+The width-eight result is clearer with four groups. The two-active
+difference is small relative to variation. Separately, an instrumented
+Linux run on the first 32,779 training bytes (a partial final chunk)
+counted process calls to malloc/calloc/realloc: at width eight and two
+active groups, 972,672 to 513,766 for offline training and 754,036 to
+229,572 for online adaptation. This shows allocator traffic, not a
+proportional runtime or memory improvement; those instrumented runs
+are excluded from the timing table. No new corpus or checkpoint is
+part of the change.
+
+The secondary comparison used the same 32,779-byte training prefix
+and seed 73 in five uninstrumented alternating pairs. The default
+width 32, two active groups, chunk 32 was slower in all five pairs
+(median 4.905% more CPU). At width 32, four active groups and chunk
+1024, candidate CPU saving was 0.688% at the median; no peak RSS
+difference was resolved by the process high-water measurement.
+Width 13 offline and online smoke tests also matched checkpoint bytes.
+
+**Decision:** Keep the existing layout. Fewer allocations and a
+width-eight improvement did not prevent a regression at the default
+width. A future implementation should first profile the default shape
+and preserve its runtime, not promote the narrow result to a general
+training speedup.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
