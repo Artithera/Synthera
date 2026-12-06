@@ -995,6 +995,47 @@ in block order 42, 60, 12, 28, warm each arm, then rotate and reverse arm
 order across five repeats pinned to one core. Measure CPU
 time of the whole eval process, including checkpoint load.
 
+#### Does four active still win under a training CPU cap?
+
+Keep the preceding literary setup, but compare the latest
+completed whole-epoch checkpoint under each pre-set cap
+(10 and 20 CPU seconds) rather than equal epoch counts.
+Train with successive one-epoch CLI invocations at the same
+rate, alternated by arm within seed, with each pair pinned
+to the same EPYC 9V74 vCPU. Sum child user and system CPU
+time of the training commands, including checkpoint I/O and
+process overhead; exclude initialization and evaluation.
+Select checkpoints by CPU time before scoring the held-out
+excerpts, not by BPB. For seed 73 with two active, three
+one-epoch invocations gave a byte-identical checkpoint to
+one three-epoch invocation.
+
+| CPU cap | Held-out author | Two active BPB | Four active BPB |
+| ---: | --- | ---: | ---: |
+| 10 s | Shakespeare | 4.408 | 4.953 |
+| 10 s | Austen | 4.330 | 4.768 |
+| 20 s | Shakespeare | 4.139 | 4.411 |
+| 20 s | Austen | 4.246 | 4.343 |
+
+Means pool two excerpts per author and three seeds.
+In seed order 73/101/199, two active completed 4/5/4 epochs
+at the 10 s cap and 10/10/10 at 20 s. Four active completed
+3/2/2 and 5/5/5. The 20 s checkpoints used
+19.268/18.234/19.318 s and 16.951/18.582/17.388 s,
+respectively; a shared ceiling does not imply identical time.
+Two active won all 12 at the 10 s cap (mean 0.491 BPB advantage)
+and 11 of 12 at 20 s (mean 0.185). As a sensitivity check,
+granting four active its first checkpoint over the 20 s cap
+(20.421–22.068 s) reduced that mean gap to 0.094 BPB; two
+active still won 10 of 12.
+
+The earlier equal-epoch result and this comparison answer
+different questions: four active can improve loss after the same
+number of passes, but under these CPU caps two active saw more
+training bytes and achieved lower loss. This does not locate a
+crossover at larger budgets or establish the best budget for
+other corpora or CPUs. No default changes.
+
 #### What do learned gains contribute at inference?
 
 Replay the output projection after each ordinary prediction, using
