@@ -847,6 +847,49 @@ excerpts with `shakespeare-42 shakespeare-60 austen-12 austen-28`
 and compare `reset_after=0` for the table. For each new excerpt,
 the count reference uses `byte_bigram --recent-order2 "$excerpt" fit`.
 
+#### Freezing the router weights
+
+For the compiler-trained, eight-group, two-active model above,
+freeze the initial per-byte router weights while training every
+other parameter normally. Route selection still depends on voltage
+and the initial byte scores. The router weights also scale each
+selected group's contribution at the readout, so this test changes
+both the learned score and gain, not just the hard selection.
+
+| Epochs | Held-out source | Updated router BPB | Frozen router BPB |
+| ---: | --- | ---: | ---: |
+| 3 | rustc | 3.978 | 4.079 |
+| 3 | syn | 3.913 | 4.015 |
+| 12 | rustc | 3.413 | 3.711 |
+| 12 | syn | 3.425 | 3.699 |
+
+Cells average four 16 KiB excerpts across three seeds. Freezing increased
+loss in all 24 pairs at both stages. At epoch 12 the difference
+was 0.212–0.338 BPB (median 0.289).
+
+On the combined 128 KiB stream at epoch 12, the two busiest groups
+handled 44.8–47.9% with router updates and 51.5–57.6% with fixed logits of all group assignments. The exposure counts
+come from one continuous session and are not used to compute the
+loss table. These results do not isolate the readout gain signal
+from usage balancing, and the route is not static when logits are
+frozen.
+
+To reproduce, in a scratch `src/train.rs` remove only the update
+of `model.router` after calculating `eta`:
+
+```rust
+for (v, d) in model.router.iter_mut().zip(gr) { *v -= eta * d; }
+```
+
+Leave router gradient calculation and its contribution to the
+global clipping norm intact. Initialize both arms from the same
+seed file and use the compiler fit and scoring recipe above, with
+seeds 73, 101 and 199, 3+9 epochs at 0.04 and no inference reset.
+Use the unmodified release `route_usage` example to score each
+excerpt independently and to count assignments on `timing-stream`.
+The frozen arm's router bytes match its initialization exactly.
+Do not run online updates in this experiment.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
