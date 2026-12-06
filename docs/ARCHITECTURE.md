@@ -1025,6 +1025,45 @@ mismatch from the single calibration file, test a different
 training rule, or show that replacing gains in the live feedback
 loop would preserve those scores.
 
+#### Does the gain result transfer to prose?
+
+Repeat the fixed-trajectory comparison with the ordinary
+two-active literary checkpoints above (seeds 73, 101, 199,
+8 groups of width 8, 3+9 epochs). Fit on the first 128 KiB of
+Shakespeare. Select the one constant per checkpoint using the
+same 0.800–2.500 grid on Shakespeare block 25 (zero-based 16 KiB
+blocks; SHA-256
+`539854bdbafcf89e52f64a6db1d62673e02bb3fc37602fbe246a3b73ab24d6a7`).
+Evaluate Shakespeare blocks 42 and 60 and Austen blocks 12 and
+28, using fresh sessions and no online updates. Check that
+replaying the learned gains reproduces every predicted
+probability bit for bit. Only the original prediction drives
+the recurrence and surprise.
+
+| Epochs | Held-out author | Learned BPB | Unit BPB | Equal-mean BPB | Constant BPB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3 | Shakespeare | 4.620 | 4.674 | 4.625 | 4.607 |
+| 3 | Austen | 4.479 | 4.533 | 4.485 | 4.471 |
+| 12 | Shakespeare | 4.113 | 4.274 | 4.140 | 4.197 |
+| 12 | Austen | 4.245 | 4.347 | 4.269 | 4.312 |
+
+Each cell averages three seeds and two excerpts. In seed order
+73/101/199, the calibrated gains were 1.575/1.525/1.900 at
+epoch 3 and 1.350/1.450/1.450 at epoch 12. The constant beat
+learned gains in 8 of 12 pairs at epoch 3 (mean advantage
+0.010 BPB) and lost all 12 at epoch 12 (mean cost 0.076 BPB,
+range 0.057–0.106). At epoch 12 the constant retained 42%
+of the learned improvement over unit gain, versus 75% in the
+compiler run; the per-byte equal mean retained 81% on prose.
+Both late effects were present on Shakespeare itself as well
+as on Austen, so author mismatch alone cannot explain them.
+
+This replicates the early-to-late change in which readout
+works best, but not the amount of benefit retained by the
+constant. It does not show how changing the live feedback
+trajectory, fitting on more calibration text, or training
+without the gains would affect loss.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
