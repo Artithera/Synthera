@@ -67,6 +67,25 @@ fn examples(model: &Model, bytes: &[u8], reset: bool) -> Vec<Example> {
     result
 }
 
+fn selected_pair(e: &Example) -> u16 {
+    (1 << e.group[0]) | (1 << e.group[1])
+}
+
+fn routing_stats(es: &[Example], baseline: &[u16]) -> (usize, usize, usize) {
+    assert_eq!(es.len(), baseline.len());
+    let mut seen = [false; 1 << GROUPS];
+    let (mut changes, mut mismatches) = (0, 0);
+    let mut previous = None;
+    for (e, &default) in es.iter().zip(baseline) {
+        let pair = selected_pair(e);
+        seen[pair as usize] = true;
+        changes += usize::from(previous.is_some_and(|p| p != pair));
+        mismatches += usize::from(pair != default);
+        previous = Some(pair);
+    }
+    (seen.into_iter().filter(|&x| x).count(), changes, mismatches)
+}
+
 fn common_rms(a: &[Example], b: &[Example]) -> [f32; INPUTS] {
     let mut scale = [0.0f64; INPUTS];
     for e in a.iter().chain(b) {
@@ -272,38 +291,72 @@ fn frozen_next_byte_probe() {
     let root = Path::new(&root);
     let fit = fs::read(root.join("fit")).unwrap();
     assert_eq!(fit.len(), 32779);
+    let compare_cadence = env::var_os("SYNTHERA_PROBE_CADENCE").is_some();
     let r = RefCounts::new(&fit);
     println!("PROBE_CLASSES,{}", r.classes.len());
+    let heldouts: Vec<_> = ["shakespeare-33", "shakespeare-55", "austen-14", "austen-34"]
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(root.join(name)).unwrap();
+            assert_eq!(bytes.len(), 16384);
+            (name, bytes)
+        })
+        .collect();
     for seed in [73, 101, 199] {
-        let model = Model::load(&root.join(format!("{seed}.synthera"))).unwrap();
+        let path = root.join(format!("{seed}.synthera"));
+        let model = Model::load(&path).unwrap();
         assert_eq!(model.config.seed, seed);
         assert_eq!(model.trained_bytes, 524464);
         assert_eq!(model.routing_interval(), 32);
-        let mut full = examples(&model, &fit, false);
-        let mut reset = examples(&model, &fit, true);
+        let full = examples(&model, &fit, false);
+        let reset = examples(&model, &fit, true);
+        // Keep the original two-arm fit scaler, so earlier scores remain comparable.
         let rms = common_rms(&full, &reset);
-        for (name, es, reset_each_byte) in [("full", &mut full, false), ("reset", &mut reset, true)]
-        {
-            normalize(es, &rms);
-            let mut heldouts = Vec::new();
-            for name in ["shakespeare-33", "shakespeare-55", "austen-14", "austen-34"] {
-                let text = fs::read(root.join(name)).unwrap();
-                assert_eq!(text.len(), 16384);
-                let mut held = examples(&model, &text, reset_each_byte);
+        let mut arms = vec![
+            ("full", &model, full, false),
+            ("reset", &model, reset, true),
+        ];
+        let mut route1;
+        if compare_cadence {
+            route1 = Model::load(&path).unwrap();
+            route1.set_routing_interval(1).unwrap();
+            assert_eq!(route1.routing_interval(), 1);
+            arms.push(("route1", &route1, examples(&route1, &fit, false), false));
+        }
+        let mut default_pairs = Vec::<Vec<u16>>::new();
+        for (name, model, mut es, reset_each_byte) in arms {
+            normalize(&mut es, &rms);
+            let mut scored = Vec::new();
+            for (i, (heldout, bytes)) in heldouts.iter().enumerate() {
+                let mut held = examples(model, bytes, reset_each_byte);
+                if compare_cadence {
+                    if name == "full" {
+                        default_pairs.push(held.iter().map(selected_pair).collect());
+                    }
+                    let (unique, switches, mismatches) = routing_stats(&held, &default_pairs[i]);
+                    println!(
+                        "PROBE_ROUTES,{seed},{name},{heldout},{unique},{switches},{mismatches}"
+                    );
+                }
                 normalize(&mut held, &rms);
-                heldouts.push((name, held));
+                scored.push((heldout, held));
             }
-            for order in ["ordered", "shuffled"] {
+            let orders: &[_] = if compare_cadence {
+                &["shuffled"]
+            } else {
+                &["ordered", "shuffled"]
+            };
+            for &order in orders {
                 let mut probe = Probe::new(&r);
-                let before = probe.scores(es);
+                let before = probe.scores(&es);
                 assert!((before[0] - before[2]).abs() < 0.00001);
-                probe.fit(es, order == "shuffled");
-                let after = probe.scores(es);
+                probe.fit(&es, order == "shuffled");
+                let after = probe.scores(&es);
                 println!(
                     "PROBE_FIT,{seed},{name},{order},{:.8},{:.8}",
                     before[0], after[0]
                 );
-                for (heldout, held) in &heldouts {
+                for (heldout, held) in &scored {
                     let [probe, original, unigram, bigram] = probe.scores(held);
                     println!("PROBE_SCORE,{seed},{name},{order},{heldout},{probe:.8},{original:.8},{unigram:.8},{bigram:.8}");
                 }
