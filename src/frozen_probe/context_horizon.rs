@@ -114,9 +114,13 @@ fn checked_input(root: &Path, name: &str, len: usize, sha: &str) -> Vec<u8> {
     bytes
 }
 
-#[test]
-#[ignore = "bounded single-CPU documentation benchmark; requires SYNTHERA_HORIZON_DIR"]
-fn heldout_native_context_horizon() {
+struct PinnedCorpus {
+    fit_path: std::path::PathBuf,
+    fit: Vec<u8>,
+    test: [(&'static str, Vec<u8>); 2],
+}
+
+fn pinned_corpus() -> PinnedCorpus {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
     let fit = checked_input(
@@ -145,6 +149,21 @@ fn heldout_native_context_horizon() {
             ),
         ),
     ];
+    PinnedCorpus {
+        fit_path: root.join("fit"),
+        fit,
+        test,
+    }
+}
+
+#[test]
+#[ignore = "bounded single-CPU documentation benchmark; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_native_context_horizon() {
+    let PinnedCorpus {
+        fit_path,
+        fit,
+        test,
+    } = pinned_corpus();
     let reference = RefCounts::new(&fit);
     let trigram = TriCounts::new(&fit);
     for seed in [73, 101, 199] {
@@ -154,7 +173,7 @@ fn heldout_native_context_horizon() {
         })
         .unwrap();
         model.set_routing_interval(32).unwrap();
-        train(&mut model, &root.join("fit"), 15, 0.04).unwrap();
+        train(&mut model, &fit_path, 15, 0.04).unwrap();
         assert_eq!(model.trained_bytes, 15 * fit.len() as u64);
         for (name, bytes) in &test {
             for (
@@ -173,6 +192,56 @@ fn heldout_native_context_horizon() {
                 println!(
                     "HORIZON,{seed},{name},{band},{count},{full:.9},{cut16:.9},{cut64:.9},{tri:.9},{full_acc:.9},{cut16_acc:.9},{cut64_acc:.9}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "matched 32/64-step gradient credit on pinned documentation; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_matched_credit_span() {
+    use crate::train::credit_span::fit_partitioned;
+
+    let PinnedCorpus { fit, test, .. } = pinned_corpus();
+    let reference = RefCounts::new(&fit);
+    let trigram = TriCounts::new(&fit);
+    for seed in [73, 101, 199] {
+        let mut initial = Model::new(Config {
+            seed,
+            chunk: 64,
+            ..Config::default()
+        })
+        .unwrap();
+        initial.set_routing_interval(32).unwrap();
+        for span in [32, 64] {
+            let mut model = initial.clone();
+            let (metrics, steps, clipped) = if span == 32 {
+                fit_partitioned::<32>(&mut model, &fit, 15, 0.04)
+            } else {
+                fit_partitioned::<64>(&mut model, &fit, 15, 0.04)
+            };
+            assert_eq!(metrics.bytes, 15 * fit.len() as u64);
+            assert_eq!(model.trained_bytes, metrics.bytes);
+            assert_eq!(steps, metrics.bytes / 64);
+            println!(
+                "CREDIT_TRAIN,{seed},{span},{steps},{clipped},{:.9}",
+                metrics.bits_per_byte()
+            );
+            for (name, bytes) in &test {
+                let [all, _, _, late] = score_horizons(&model, bytes, &reference, &trigram);
+                for (
+                    band,
+                    Score {
+                        count,
+                        loss,
+                        correct,
+                    },
+                ) in [("all", all), ("16-63", late)]
+                {
+                    let [full, cut16, cut64, tri] = loss.map(|l| l / count as f64);
+                    let [full_acc, cut16_acc, cut64_acc] = correct.map(|n| n as f64 / count as f64);
+                    println!("CREDIT_TEST,{seed},{span},{name},{band},{count},{full:.9},{cut16:.9},{cut64:.9},{tri:.9},{full_acc:.9},{cut16_acc:.9},{cut64_acc:.9}");
+                }
             }
         }
     }
