@@ -1375,3 +1375,7 @@ mod plasticity_tests {
         assert_eq!(model.trained_bytes, before);
     }
 }
+
+#[cfg(test)]
+#[path = "frozen_probe.rs"]
+mod frozen_probe;

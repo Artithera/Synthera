@@ -1,0 +1,336 @@
+//! Test-only next-byte probe. Never changes model weights or the feedback path.
+use super::{Model, START};
+use std::{env, fs, path::Path};
+
+const GROUPS: usize = 8;
+const WIDTH: usize = 32;
+const ACTIVE: usize = 2;
+const INPUTS: usize = GROUPS * WIDTH;
+const VOCAB: usize = 256;
+const BATCH: usize = 128;
+const EPOCHS: usize = 8;
+const LR: f32 = 0.015;
+const L2: f32 = 0.001;
+
+struct Example {
+    group: [usize; ACTIVE],
+    feature: [[f32; WIDTH]; ACTIVE],
+    previous: u16,
+    target: u8,
+    original_p: f32,
+}
+
+fn examples(model: &Model, bytes: &[u8], reset: bool) -> Vec<Example> {
+    assert_eq!(
+        (model.config.groups, model.config.width, model.config.active),
+        (GROUPS, WIDTH, ACTIVE)
+    );
+    let mut s = model.session();
+    let mut check = model.session();
+    let mut input = START;
+    let mut result = Vec::with_capacity(bytes.len());
+    for (index, &target) in bytes.iter().enumerate() {
+        if reset {
+            s = model.session();
+            if index < 256 {
+                check = model.session();
+            }
+        }
+        let trace = model.trace(&mut s, input, target);
+        if index < 256 {
+            let predicted = model.predict(&mut check, input);
+            assert_eq!(
+                predicted.map(f32::to_bits),
+                trace.probabilities.map(f32::to_bits)
+            );
+            check.observe(&predicted, target);
+        }
+        let mut e = Example {
+            group: [0; ACTIVE],
+            feature: [[0.0; WIDTH]; ACTIVE],
+            previous: input,
+            target,
+            original_p: trace.probabilities[target as usize],
+        };
+        for (k, cell) in trace.cells.iter().enumerate() {
+            e.group[k] = cell.index;
+            for (v, &voltage) in e.feature[k].iter_mut().zip(&cell.new_v) {
+                *v = (cell.gain * ((ACTIVE * WIDTH) as f32).sqrt().recip()) * voltage;
+            }
+        }
+        assert_eq!(trace.cells.len(), ACTIVE);
+        assert_ne!(e.group[0], e.group[1]);
+        s.observe(&trace.probabilities, target);
+        input = target.into();
+        result.push(e);
+    }
+    result
+}
+
+fn common_rms(a: &[Example], b: &[Example]) -> [f32; INPUTS] {
+    let mut scale = [0.0f64; INPUTS];
+    for e in a.iter().chain(b) {
+        for (&group, values) in e.group.iter().zip(&e.feature) {
+            for (s, &x) in scale[group * WIDTH..][..WIDTH].iter_mut().zip(values) {
+                *s += f64::from(x).powi(2);
+            }
+        }
+    }
+    scale.map(|x| ((x / (a.len() + b.len()) as f64).sqrt() as f32).max(0.001))
+}
+
+fn normalize(es: &mut [Example], rms: &[f32; INPUTS]) {
+    for e in es {
+        for (&group, values) in e.group.iter().zip(&mut e.feature) {
+            for (v, &s) in values.iter_mut().zip(&rms[group * WIDTH..][..WIDTH]) {
+                *v /= s;
+            }
+        }
+    }
+}
+
+struct RefCounts {
+    unigram: [f64; VOCAB],
+    counts: [[u32; VOCAB]; VOCAB],
+    previous: [u32; VOCAB],
+    classes: Vec<usize>,
+}
+impl RefCounts {
+    fn new(bytes: &[u8]) -> Self {
+        let mut counts = [[0; VOCAB]; VOCAB];
+        let mut previous = [0; VOCAB];
+        let mut marginal = [0; VOCAB];
+        for &b in bytes {
+            marginal[b as usize] += 1;
+        }
+        for e in bytes.windows(2) {
+            counts[e[0] as usize][e[1] as usize] += 1;
+            previous[e[0] as usize] += 1;
+        }
+        Self {
+            unigram: marginal.map(|n| (n + 1) as f64 / (bytes.len() + VOCAB) as f64),
+            counts,
+            previous,
+            classes: (0..VOCAB).filter(|&i| marginal[i] > 0).collect(),
+        }
+    }
+    fn bigram(&self, e: &Example) -> f64 {
+        let u = self.unigram[e.target as usize];
+        if e.previous == START {
+            u
+        } else {
+            let a = e.previous as usize;
+            (f64::from(self.counts[a][e.target as usize]) + 16.0 * u)
+                / (f64::from(self.previous[a]) + 16.0)
+        }
+    }
+}
+
+fn dot(w: &[f32], x: &[f32; WIDTH]) -> f32 {
+    let mut acc = [0.0; 8];
+    for (wc, xc) in w.chunks_exact(8).zip(x.chunks_exact(8)) {
+        for j in 0..8 {
+            acc[j] += wc[j] * xc[j];
+        }
+    }
+    acc.into_iter().sum()
+}
+
+struct Probe<'a> {
+    reference: &'a RefCounts,
+    weights: Vec<f32>,
+    bias: [f32; VOCAB],
+    missing_mass: f32,
+}
+impl<'a> Probe<'a> {
+    fn new(reference: &'a RefCounts) -> Self {
+        Self {
+            reference,
+            weights: vec![0.0; reference.classes.len() * INPUTS],
+            bias: reference.unigram.map(|p| p.ln() as f32),
+            missing_mass: ((VOCAB - reference.classes.len()) as f64
+                * reference
+                    .unigram
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min)) as f32,
+        }
+    }
+
+    fn distribution(&self, e: &Example, p: &mut [f32; VOCAB]) -> f32 {
+        let mut largest = f32::NEG_INFINITY;
+        for ((row, &class), v) in self
+            .weights
+            .chunks_exact(INPUTS)
+            .zip(&self.reference.classes)
+            .zip(&mut *p)
+        {
+            let mut logit = self.bias[class];
+            for (&g, x) in e.group.iter().zip(&e.feature) {
+                logit += dot(&row[g * WIDTH..][..WIDTH], x);
+            }
+            *v = logit;
+            largest = largest.max(logit);
+        }
+        let mut sum = self.missing_mass * (-largest).exp();
+        let fitted = &mut p[..self.reference.classes.len()];
+        for v in &mut *fitted {
+            *v = (*v - largest).exp();
+            sum += *v;
+        }
+        for v in fitted {
+            *v /= sum;
+        }
+        largest + sum.ln()
+    }
+
+    fn fit(&mut self, ex: &[Example], shuffled: bool) {
+        let mut gradient = vec![0.0; self.weights.len()];
+        let mut first = gradient.clone();
+        let mut second = gradient.clone();
+        let mut b1: f32 = 1.0;
+        let mut b2: f32 = 1.0;
+        let mut p = [0.0; VOCAB];
+        let mut order: Vec<_> = (0..ex.len()).collect();
+        let mut rng = super::Rng::new(741257);
+        for _ in 0..EPOCHS {
+            if shuffled {
+                for i in (1..order.len()).rev() {
+                    order.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+                }
+            }
+            for batch in order.chunks(BATCH) {
+                gradient.fill(0.0);
+                for &i in batch {
+                    let e = &ex[i];
+                    self.distribution(e, &mut p);
+                    for ((grad, &class), &z) in gradient
+                        .chunks_exact_mut(INPUTS)
+                        .zip(&self.reference.classes)
+                        .zip(&p)
+                    {
+                        let g = z - u8::from(e.target as usize == class) as f32;
+                        for (&index, x) in e.group.iter().zip(&e.feature) {
+                            for (v, &feature) in grad[index * WIDTH..][..WIDTH].iter_mut().zip(x) {
+                                *v += g * feature;
+                            }
+                        }
+                    }
+                }
+                b1 *= 0.9;
+                b2 *= 0.999;
+                let rate = LR * (1.0 - b2).sqrt() / (1.0 - b1);
+                for (((w, m), v), &g) in self
+                    .weights
+                    .iter_mut()
+                    .zip(&mut first)
+                    .zip(&mut second)
+                    .zip(&gradient)
+                {
+                    let g = g / batch.len() as f32 + L2 * *w;
+                    *m = 0.9 * *m + 0.1 * g;
+                    *v = 0.999 * *v + 0.001 * g * g;
+                    *w -= rate * *m / (v.sqrt() + 1.0e-8);
+                    assert!(w.is_finite());
+                }
+            }
+        }
+    }
+
+    fn scores(&self, es: &[Example]) -> [f64; 4] {
+        let mut sum = [0.0; 4];
+        let mut p = [0.0; VOCAB];
+        for e in es {
+            let log_z = self.distribution(e, &mut p);
+            let prob_loss = self
+                .reference
+                .classes
+                .binary_search(&(e.target as usize))
+                .map(|y| -f64::from(p[y]).log2())
+                .unwrap_or_else(|_| {
+                    f64::from(log_z - self.bias[e.target as usize]) / std::f64::consts::LN_2
+                });
+            let terms = [
+                prob_loss,
+                -f64::from(e.original_p).log2(),
+                -self.reference.unigram[e.target as usize].log2(),
+                -self.reference.bigram(e).log2(),
+            ];
+            for (s, x) in sum.iter_mut().zip(terms) {
+                assert!(x.is_finite());
+                *s += x;
+            }
+        }
+        sum.map(|s| s / es.len() as f64)
+    }
+}
+
+#[test]
+#[ignore = "explicit same-corpus, frozen-checkpoint benchmark; requires SYNTHERA_PROBE_DIR"]
+fn frozen_next_byte_probe() {
+    let root = env::var_os("SYNTHERA_PROBE_DIR").expect("probe input directory");
+    let root = Path::new(&root);
+    let fit = fs::read(root.join("fit")).unwrap();
+    assert_eq!(fit.len(), 32779);
+    let r = RefCounts::new(&fit);
+    println!("PROBE_CLASSES,{}", r.classes.len());
+    for seed in [73, 101, 199] {
+        let model = Model::load(&root.join(format!("{seed}.synthera"))).unwrap();
+        assert_eq!(model.config.seed, seed);
+        assert_eq!(model.trained_bytes, 524464);
+        assert_eq!(model.routing_interval(), 32);
+        let mut full = examples(&model, &fit, false);
+        let mut reset = examples(&model, &fit, true);
+        let rms = common_rms(&full, &reset);
+        for (name, es, reset_each_byte) in [("full", &mut full, false), ("reset", &mut reset, true)]
+        {
+            normalize(es, &rms);
+            let mut heldouts = Vec::new();
+            for name in ["shakespeare-33", "shakespeare-55", "austen-14", "austen-34"] {
+                let text = fs::read(root.join(name)).unwrap();
+                assert_eq!(text.len(), 16384);
+                let mut held = examples(&model, &text, reset_each_byte);
+                normalize(&mut held, &rms);
+                heldouts.push((name, held));
+            }
+            for order in ["ordered", "shuffled"] {
+                let mut probe = Probe::new(&r);
+                let before = probe.scores(es);
+                assert!((before[0] - before[2]).abs() < 0.00001);
+                probe.fit(es, order == "shuffled");
+                let after = probe.scores(es);
+                println!(
+                    "PROBE_FIT,{seed},{name},{order},{:.8},{:.8}",
+                    before[0], after[0]
+                );
+                for (heldout, held) in &heldouts {
+                    let [probe, original, unigram, bigram] = probe.scores(held);
+                    println!("PROBE_SCORE,{seed},{name},{order},{heldout},{probe:.8},{original:.8},{unigram:.8},{bigram:.8}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn probe_learns_a_simple_feature_with_unobserved_classes() {
+    let reference = RefCounts::new(b"aabb");
+    let mut features = Vec::new();
+    for i in 0..256 {
+        let mut x = [[0.0; WIDTH]; ACTIVE];
+        x[0][0] = if i % 2 == 0 { 1.0 } else { -1.0 };
+        features.push(Example {
+            group: [0, 1],
+            feature: x,
+            previous: START,
+            target: if i % 2 == 0 { b'a' } else { b'b' },
+            original_p: 1.0 / VOCAB as f32,
+        });
+    }
+    let mut p = Probe::new(&reference);
+    let initial = p.scores(&features)[0];
+    p.fit(&features, true);
+    assert!(p.scores(&features)[0] + 0.25 < initial);
+    features[0].target = b'c';
+    assert!(p.scores(&features[..1])[0].is_finite());
+}

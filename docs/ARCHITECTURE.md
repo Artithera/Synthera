@@ -1577,6 +1577,83 @@ loss a separately fitted readout can recover from them. Compare
 against the byte-only baselines and a previous-byte-only control
 so a better readout cannot be mistaken for longer memory.
 
+#### Can a separate readout recover information from frozen state?
+
+The default short-fit model barely beats its learned byte bias, so
+test whether the existing state contains useful information that
+the native head does not read out. Freeze the full model at each
+of the three short-prefix 16-pass checkpoints above (524,464
+bytes seen). A test-only probe reconstructs its features: active
+group voltages multiplied by the native gain and readout scale,
+with zeros for inactive groups. Trace the ordinary session and a
+fresh session before each prediction. Both get the previous
+observed byte; only the ordinary session carries state, its routing
+clock and surprise history. Feed each trajectory's original native
+predictions into its observe step, never the probe's predictions.
+Trace probabilities matched the corresponding native path bit for
+bit on the first 256 bytes of each fit and holdout stream.
+
+Fit two equal-size softmax heads on frozen features from the same
+32,779-byte fit prefix. Both use the same fit-only per-coordinate
+RMS from the two trajectories (floor .001), fixed log add-one
+unigram logits and zero residual weights. Only the 58 fit-observed
+output rows have learnable weights; probabilities still normalize
+over all 256 bytes. Train for eight passes with batch size 128,
+Adam (.015, .9/.999, epsilon 1e-8) and L2 gradient .001 × weight.
+As an order sensitivity check after the ordered pilot, repeat with
+a deterministic shuffle of already-traced fit rows each pass. That
+doesn't change the input order or any feature on either trajectory.
+Score the final fixed heads; no held-out sample fits or selects
+weights or scales.
+
+| Fit row order | Held-out author | Native full | Full-state probe | Previous-byte reset probe | Fit-only bigram |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Ordered | Shakespeare | 4.88976 | 5.48583 | 4.30473 | 3.86522 |
+| Ordered | Austen | 4.75961 | 5.63104 | 4.48304 | 4.15763 |
+| Shuffled | Shakespeare | 4.88976 | 5.03919 | 4.27433 | 3.86522 |
+| Shuffled | Austen | 4.75961 | 5.21471 | 4.46818 | 4.15763 |
+
+Values are bits per byte; each author row averages three seeds
+and two unseen excerpts. Shuffling improves the full-state probe,
+but it still loses to the ordinary native full model in all 12
+comparisons (mean cost 0.302 BPB). The shuffled reset probe beats
+native full on all 12 (mean gain 0.453 BPB) and the corresponding
+full-state probe on all 12 (mean gain 0.756 BPB), but loses to
+the fit-only bigram on all 12 (mean cost 0.360 BPB). Native scores
+themselves change only about 0.00015 BPB with the reset, so the
+probe gap is not an improvement in native scoring caused by reset
+alone. The ordered results give the same ranking. The ordered full
+fit even fails to beat its initialization for one seed; shuffling
+lowers fit loss in all arms and seeds, but does not remove the
+held-out gap.
+
+This is evidence that the immediately preceding byte contributes
+decodable information under the reset condition and that the
+linear probe did not generalize from the default full-state
+trajectory in this setup. Reset changes routing and surprise as
+well as history; this does not show that stored history is
+intrinsically harmful or that the probe would improve a deployed
+model. The shared text and selected optimizer limit generalization.
+Next isolate routing cadence from history retention, then check
+whether retained state helps a residual probe over the fit bigram.
+
+**Reproduce:** Use the previous benchmark's three `short-16`
+checkpoints named `73.synthera`, `101.synthera` and
+`199.synthera`, the 32,779-byte training prefix named `fit`,
+and held-out files `shakespeare-33`, `shakespeare-55`,
+`austen-14` and `austen-34` in one directory. Use the pinned raw
+corpora and verified v3 weights above. Run from the repository:
+
+```bash
+SYNTHERA_PROBE_DIR=/path/to/inputs cargo test --release --locked --lib \
+  frozen_next_byte_probe -- --ignored --nocapture
+```
+
+The test-only harness prints `PROBE_FIT` and `PROBE_SCORE` rows.
+The optional diagnostic is ignored by normal CI; the corresponding
+synthetic unit test still runs. No runtime API, production model,
+or portable checkpoint format changes.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
