@@ -126,7 +126,7 @@ fn train_mixed(
     cues: &[u8],
     alphabet: &[u8],
     mut rng: u64,
-    frozen: Option<&Model>,
+    frozen: Option<(&Model, Freeze)>,
 ) {
     for &cue in cues {
         let distractors = filler(&mut rng, 3, alphabet);
@@ -420,42 +420,68 @@ fn report_cue_probe(seed: u64, lag: usize, arms: &[(&str, &str, &Model, bool)], 
     }
 }
 
-fn cue_update(model: &mut Model, window: &[Trace], frozen: Option<&Model>) {
+#[derive(Clone, Copy)]
+enum Freeze {
+    Both,
+    Router,
+    Groups,
+}
+
+impl Freeze {
+    fn router(self) -> bool {
+        matches!(self, Self::Both | Self::Router)
+    }
+
+    fn groups(self) -> bool {
+        matches!(self, Self::Both | Self::Groups)
+    }
+}
+
+// Group::arrays() and arrays_mut() both put the output head at index 1.
+const HEAD_ARRAY: usize = 1;
+
+fn cue_update(model: &mut Model, window: &[Trace], frozen: Option<(&Model, Freeze)>) {
     super::update_with_temporal_credit::<true>(model, window, super::LR).unwrap();
-    if let Some(initial) = frozen {
-        // Project the update onto head and bias before tracing another window.
-        // This retains the same objective and optimizer, not the same traces:
-        // learned logits can change the session's surprise signal.
-        model.router.copy_from_slice(&initial.router);
-        for (group, base) in model.groups.iter_mut().zip(&initial.groups) {
-            const HEAD: usize = 1; // Group::arrays() and arrays_mut() order.
-            for (index, (array, frozen)) in group
-                .arrays_mut()
-                .into_iter()
-                .zip(base.arrays())
-                .enumerate()
-            {
-                if index != HEAD {
-                    array.copy_from_slice(frozen);
+    if let Some((initial, freeze)) = frozen {
+        // Keep the same sequence loss and optimizer, but project each update
+        // before tracing again. The forward trajectories need not match.
+        if freeze.router() {
+            model.router.copy_from_slice(&initial.router);
+        }
+        if freeze.groups() {
+            for (group, base) in model.groups.iter_mut().zip(&initial.groups) {
+                for (index, (array, frozen)) in group
+                    .arrays_mut()
+                    .into_iter()
+                    .zip(base.arrays())
+                    .enumerate()
+                {
+                    if index != HEAD_ARRAY {
+                        array.copy_from_slice(frozen);
+                    }
                 }
             }
         }
     }
 }
 
-fn assert_frozen_upstream(updated: &Model, initial: &Model) {
+fn assert_cue_mask(updated: &Model, initial: &Model, freeze: Option<Freeze>) {
     let exact = |a: &[f32], b: &[f32]| {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
     };
-    assert!(exact(&updated.router, &initial.router));
     assert_eq!(updated.route_every, initial.route_every);
-    assert!(updated.groups.iter().zip(&initial.groups).all(|(a, b)| {
+    assert_eq!(
+        exact(&updated.router, &initial.router),
+        freeze.is_some_and(Freeze::router)
+    );
+    let same_groups = updated.groups.iter().zip(&initial.groups).all(|(a, b)| {
         a.arrays()
             .into_iter()
             .zip(b.arrays())
             .enumerate()
-            .all(|(i, (x, y))| i == 1 || exact(x, y))
-    }));
+            .all(|(i, (x, y))| i == HEAD_ARRAY || exact(x, y))
+    });
+    assert_eq!(same_groups, freeze.is_some_and(Freeze::groups));
     assert!(updated
         .groups
         .iter()
@@ -470,9 +496,9 @@ fn cue_readout_updates_preserve_full_step_heads_and_bias() {
     let mut readout = initial.clone();
     let mut full = initial.clone();
     let window = super::traces(&initial, 0, 2);
-    cue_update(&mut readout, &window, Some(&initial));
+    cue_update(&mut readout, &window, Some((&initial, Freeze::Both)));
     cue_update(&mut full, &window, None);
-    assert_frozen_upstream(&readout, &initial);
+    assert_cue_mask(&readout, &initial, Some(Freeze::Both));
     assert_eq!(readout.bias, full.bias);
     for (a, b) in readout.groups.iter().zip(&full.groups) {
         assert_eq!(a.head, b.head);
@@ -495,7 +521,7 @@ fn delayed_cue_readout_only_probe() {
         train_lag(&mut full, 2, &warm);
         for cue in warm {
             let window = super::traces(&readout, cue, 2);
-            cue_update(&mut readout, &window, Some(&initial));
+            cue_update(&mut readout, &window, Some((&initial, Freeze::Both)));
         }
         let continuation = cue_order(seed + 200_000, TRIALS);
         train_with_filler(&mut full, &continuation, WITH_CUES, seed + 700_000);
@@ -504,9 +530,9 @@ fn delayed_cue_readout_only_probe() {
             &continuation,
             WITH_CUES,
             seed + 700_000,
-            Some(&initial),
+            Some((&initial, Freeze::Both)),
         );
-        assert_frozen_upstream(&readout, &initial);
+        assert_cue_mask(&readout, &initial, Some(Freeze::Both));
         for lag in [5, 17, 33] {
             let arms = [
                 ("init", "retain", &initial, true),
@@ -517,6 +543,94 @@ fn delayed_cue_readout_only_probe() {
                 ("full", "reset", &full, false),
             ];
             report_cue_probe(seed, lag, &arms, "READOUT_ABLATION");
+        }
+    }
+}
+
+#[test]
+fn cue_partial_masks_keep_only_the_permitted_full_step_updates() {
+    let initial = model(73);
+    let window = super::traces(&initial, 0, 2);
+    let mut full = initial.clone();
+    cue_update(&mut full, &window, None);
+    // Same initial traces: every permitted array must match the full step,
+    // while the frozen array must match the seed values.
+    for freeze in [Freeze::Router, Freeze::Groups] {
+        let mut partial = initial.clone();
+        cue_update(&mut partial, &window, Some((&initial, freeze)));
+        assert_cue_mask(&partial, &initial, Some(freeze));
+        assert_eq!(partial.bias, full.bias);
+        assert_eq!(
+            partial.router,
+            if freeze.router() {
+                &initial.router
+            } else {
+                &full.router
+            }
+            .as_slice()
+        );
+        for ((actual, trained), seeded) in
+            partial.groups.iter().zip(&full.groups).zip(&initial.groups)
+        {
+            for (i, ((a, b), c)) in actual
+                .arrays()
+                .into_iter()
+                .zip(trained.arrays())
+                .zip(seeded.arrays())
+                .enumerate()
+            {
+                assert_eq!(
+                    a,
+                    if i != HEAD_ARRAY && freeze.groups() {
+                        c
+                    } else {
+                        b
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "matched cue routing and group-parameter factorial; run explicitly in release mode"]
+fn delayed_cue_router_group_factorial() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let checkpoints = [
+            ("readout", Some(Freeze::Both)),
+            ("router", Some(Freeze::Groups)),
+            ("groups", Some(Freeze::Router)),
+            ("full", None),
+        ]
+        .map(|(name, mask)| {
+            let mut arm = initial.clone();
+            let freeze = mask.map(|m| (&initial, m));
+            for &cue in &warm {
+                let window = super::traces(&arm, cue, 2);
+                cue_update(&mut arm, &window, freeze);
+            }
+            train_mixed(&mut arm, &continuation, WITH_CUES, seed + 700_000, freeze);
+            assert_cue_mask(&arm, &initial, mask);
+            (name, arm)
+        });
+        for lag in [5, 17, 33] {
+            let arms: Vec<_> = [true, false]
+                .into_iter()
+                .flat_map(|retain| {
+                    checkpoints.iter().map(move |(name, model)| {
+                        (
+                            *name,
+                            if retain { "retain" } else { "reset" },
+                            model,
+                            retain,
+                        )
+                    })
+                })
+                .collect();
+            report_cue_probe(seed, lag, &arms, "ROUTER_GROUP");
         }
     }
 }

@@ -2006,6 +2006,54 @@ On one cloud CPU, the benchmark finished in about 3.6 seconds after
 compilation. A repeat matched all 54 output rows; the prior four-arm
 probe also reproduced its original 36 rows.
 
+#### Where do the useful delayed-cue updates occur?
+
+Keep output heads and bias trainable in all four arms. Independently
+allow or freeze the router and non-head group arrays at initialization.
+The latter include embeddings and recurrent parameters. Use the same
+episode order, learning rate and scoring procedure as the readout-only
+comparison. A frozen router still routes; only its weights are fixed.
+The benchmark checks the frozen arrays bitwise, and the unit test
+checks that all unfrozen arrays match the first full update.
+
+| Cue-to-reply steps | Readout only | + Router | + Group arrays | + Both |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 0.99747 / 64.58% | 0.99853 / 61.46% | 0.04506 / 100.00% | 0.01495 / 100.00% |
+| 17 | 0.99966 / 51.17% | 0.99980 / 51.56% | 0.94981 / 83.33% | 0.02437 / 99.87% |
+| 33 | 0.99991 / 50.13% | 0.99994 / 50.26% | 0.95801 / 83.20% | 0.04166 / 99.48% |
+
+Cells are mean native conditional bits per reply and accuracy, over
+seeds 73, 101 and 199. The means for group updates hide an important
+split: at lag 33 with the router frozen, native loss was 2.78371 bits
+for seed 73 (50% accuracy), but only 0.03329 and 0.05703 bits for
+101 and 199 (100% and 99.61%). Adding router updates reduced the
+seed-73 loss to 0.00897 bits; in seed 199, it raised loss to 0.10881.
+Training router weights without non-head group updates did not match
+the long-lag gain in any seed.
+
+The separate, dev-selected logistic probe scored 0.99886 bits with
+router updates alone, 0.30801 with group updates, and 0.03509 with
+both at lag 33 (same seeds, common fit-only scaling within this table).
+In seed 73 the group-updated model's probe scored 0.85996 bits: some
+cue information was recoverable even while its native head performed
+worse than the 1-bit null. Reset controls lost the cue across all arms.
+
+Group-parameter learning supported long recall with a fixed router in
+two seeds. The effect of learning the router depended on the seed and
+the other trainable weights. This comparison does not separate
+embeddings from recurrent dynamics or explain why the seed-73
+combination failed. It does not measure text BPB. Next test whether
+a router swap at evaluation transfers the gain or whether it depends
+on training the weights together.
+
+```bash
+cargo test --release --locked --lib delayed_cue_router_group_factorial -- --ignored --nocapture
+```
+
+About 6.5 seconds on one cloud CPU after compilation. A repeat
+reproduced all 72 rows. The prior readout benchmark also reproduced
+all 54 rows; native scores for the overlapping arms matched exactly.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
