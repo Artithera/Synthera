@@ -1,6 +1,6 @@
 //! Test-only next-byte probe. Never changes model weights or the feedback path.
 use super::{evolve, Model, START};
-use std::{env, fs, path::Path};
+use std::{collections::BTreeMap, env, fs, path::Path};
 
 const GROUPS: usize = 8;
 const WIDTH: usize = 32;
@@ -16,6 +16,7 @@ struct Example {
     group: [usize; ACTIVE],
     feature: [[f32; WIDTH]; ACTIVE],
     previous: u16,
+    previous2: u16,
     target: u8,
     original_p: f32,
 }
@@ -77,6 +78,11 @@ fn extract_examples(
             group: [0; ACTIVE],
             feature: [[0.0; WIDTH]; ACTIVE],
             previous: input,
+            previous2: if index < 2 {
+                START
+            } else {
+                bytes[index - 2].into()
+            },
             target,
             original_p: trace.probabilities[target as usize],
         };
@@ -179,6 +185,57 @@ impl RefCounts {
     }
 }
 
+type History = (u16, u16);
+
+struct TriCounts(BTreeMap<History, ([u32; VOCAB], u32)>);
+
+impl TriCounts {
+    fn new(bytes: &[u8]) -> Self {
+        let mut counts = BTreeMap::new();
+        for w in bytes.windows(3) {
+            let (row, total) = counts
+                .entry((w[0].into(), w[1].into()))
+                .or_insert(([0; VOCAB], 0));
+            row[w[2] as usize] += 1;
+            *total += 1;
+        }
+        Self(counts)
+    }
+
+    fn probability(&self, reference: &RefCounts, history: History, byte: usize) -> f64 {
+        let backoff = reference.bigram_probability(history.1, byte);
+        self.0.get(&history).map_or(backoff, |(row, total)| {
+            (f64::from(row[byte]) + 16.0 * backoff) / (f64::from(*total) + 16.0)
+        })
+    }
+
+    fn prior(&self, reference: &RefCounts) -> BTreeMap<History, PriorRow> {
+        self.0
+            .keys()
+            .map(|&key| {
+                (
+                    key,
+                    PriorRow::new(
+                        reference,
+                        std::array::from_fn(|b| self.probability(reference, key, b)),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn bpb(&self, reference: &RefCounts, es: &[Example]) -> f64 {
+        es.iter()
+            .map(|e| {
+                -self
+                    .probability(reference, (e.previous2, e.previous), e.target.into())
+                    .log2()
+            })
+            .sum::<f64>()
+            / es.len() as f64
+    }
+}
+
 fn dot(w: &[f32], x: &[f32; WIDTH]) -> f32 {
     let mut acc = [0.0; 8];
     for (wc, xc) in w.chunks_exact(8).zip(x.chunks_exact(8)) {
@@ -210,6 +267,7 @@ struct Probe<'a> {
     reference: &'a RefCounts,
     weights: Vec<f32>,
     prior: Vec<PriorRow>,
+    trigram: Option<&'a BTreeMap<History, PriorRow>>,
 }
 impl<'a> Probe<'a> {
     fn new(reference: &'a RefCounts) -> Self {
@@ -233,6 +291,24 @@ impl<'a> Probe<'a> {
             reference,
             weights: vec![0.0; reference.classes.len() * INPUTS],
             prior,
+            trigram: None,
+        }
+    }
+
+    fn with_trigram(reference: &'a RefCounts, prior: &'a BTreeMap<History, PriorRow>) -> Self {
+        let mut probe = Self::with_prior(reference, true);
+        probe.trigram = Some(prior);
+        probe
+    }
+
+    fn context_row(&self, e: &Example) -> &PriorRow {
+        if let Some(row) = self
+            .trigram
+            .and_then(|rows| rows.get(&(e.previous2, e.previous)))
+        {
+            row
+        } else {
+            self.prior_row(e.previous)
         }
     }
 
@@ -245,7 +321,7 @@ impl<'a> Probe<'a> {
     }
 
     fn distribution(&self, e: &Example, p: &mut [f32; VOCAB]) -> f32 {
-        let prior = self.prior_row(e.previous);
+        let prior = self.context_row(e);
         let mut largest = f32::NEG_INFINITY;
         for ((row, &class), v) in self
             .weights
@@ -335,7 +411,7 @@ impl<'a> Probe<'a> {
             .binary_search(&(e.target as usize))
             .map(|y| -f64::from(p[y]).ln())
             .unwrap_or_else(|_| {
-                let fixed_logp = self.prior_row(e.previous).logp[e.target as usize];
+                let fixed_logp = self.context_row(e).logp[e.target as usize];
                 f64::from(log_z - fixed_logp)
             })
     }
@@ -421,7 +497,7 @@ impl<'a> Probe<'a> {
                 .binary_search(&(e.target as usize))
                 .map(|y| -f64::from(p[y]).log2())
                 .unwrap_or_else(|_| {
-                    let fixed_logp = self.prior_row(e.previous).logp[e.target as usize];
+                    let fixed_logp = self.context_row(e).logp[e.target as usize];
                     f64::from(log_z - fixed_logp) / std::f64::consts::LN_2
                 });
             let terms = [
@@ -531,7 +607,10 @@ fn assert_replay_parity(native: &[Example], replay: &[Example]) {
     assert_eq!(native.len(), replay.len());
     for (a, b) in native.iter().zip(replay) {
         assert_eq!(a.group, b.group);
-        assert_eq!((a.previous, a.target), (b.previous, b.target));
+        assert_eq!(
+            (a.previous2, a.previous, a.target),
+            (b.previous2, b.previous, b.target)
+        );
         assert_eq!(a.original_p.to_bits(), b.original_p.to_bits());
         assert_eq!(
             a.feature.map(|row| row.map(f32::to_bits)),
@@ -670,12 +749,113 @@ fn monotone_bigram_residual_probe() {
 }
 
 #[test]
+#[ignore = "trigram-offset comparison on fresh excerpts; requires SYNTHERA_PROBE_DIR"]
+fn fresh_trigram_residual_probe() {
+    let root = env::var_os("SYNTHERA_PROBE_DIR").expect("probe input directory");
+    let root = Path::new(&root);
+    let fit = fs::read(root.join("fit")).unwrap();
+    assert_eq!(fit.len(), 32779);
+    let block = |name: &str| {
+        let bytes = fs::read(root.join(name)).unwrap();
+        assert_eq!(bytes.len(), 16384);
+        bytes
+    };
+    let dev = block("shakespeare-3");
+    let reference = RefCounts::new(&fit);
+    let trigram = TriCounts::new(&fit);
+    let prior = trigram.prior(&reference);
+    for seed in [73, 101, 199] {
+        let model = Model::load(&root.join(format!("{seed}.synthera"))).unwrap();
+        assert_eq!(model.config.seed, seed);
+        assert_eq!(model.trained_bytes, 524464);
+        assert_eq!(model.routing_interval(), 32);
+        let mut fitted = crossed_routes(&model, &fit);
+        let rms = common_rms(&fitted[0], &fitted[3]);
+        let mut development = crossed_routes(&model, &dev);
+        let heads: Vec<_> = ["stream", "reset"]
+            .into_iter()
+            .zip(fitted.iter_mut().zip(&mut development))
+            .map(|(name, (fit, dev))| {
+                normalize(fit, &rms);
+                normalize(dev, &rms);
+                let mut probes = [Probe::with_prior(&reference, true), Probe::with_trigram(&reference, &prior)];
+                for (offset, probe) in ["bigram", "trigram"].into_iter().zip(&mut probes) {
+                    let baseline = |es: &[Example]| if offset == "bigram" {probe.scores(es)[3]} else {trigram.bpb(&reference, es)};
+                    let fit_baseline = baseline(fit);
+                    assert!((probe.scores(fit)[0] - fit_baseline).abs() < 1e-5);
+                    assert!((probe.scores(dev)[0] - baseline(dev)).abs() < 1e-5);
+                    let (step, history) = probe.fit_monotone(fit, dev);
+                    let score = probe.scores(fit)[0];
+                    println!("TRIGRAM_SELECTED,{seed},{name},{offset},{step},{fit_baseline:.9},{score:.9},{:.9},{:.9}", history[0][1], history[step][1]);
+                }
+                (name, probes)
+            })
+            .collect();
+        let zero = Probe::with_trigram(&reference, &prior);
+        for heldout in ["shakespeare-27", "shakespeare-59", "austen-15", "austen-32"] {
+            for ((name, probes), mut es) in
+                heads.iter().zip(crossed_routes(&model, &block(heldout)))
+            {
+                normalize(&mut es, &rms);
+                let trigram_score = trigram.bpb(&reference, &es);
+                assert!((zero.scores(&es)[0] - trigram_score).abs() < 1e-5);
+                let [bigram_residual, _, _, bigram_score] = probes[0].scores(&es);
+                let trigram_residual = probes[1].scores(&es)[0];
+                println!("TRIGRAM_SCORE,{seed},{name},{heldout},{bigram_score:.9},{bigram_residual:.9},{trigram_score:.9},{trigram_residual:.9}");
+            }
+        }
+    }
+}
+
+#[test]
+fn trigram_offset_uses_exact_backoff_and_normalizes() {
+    let fit = [0, 1, 2, 0, 1, 2, 0, 1, 3];
+    let reference = RefCounts::new(&fit);
+    let trigram = TriCounts::new(&fit);
+    let row = trigram.prior(&reference);
+    let mut probe = Probe::with_trigram(&reference, &row);
+    assert_eq!(
+        trigram.probability(&reference, (0, 1), 2),
+        (2.0 + 16.0 * reference.bigram_probability(1, 2)) / 19.0
+    );
+    // Observed pair, unseen pair, one-byte history and excerpt start.
+    for (a, b) in [(0, 1), (1, 0), (START, 1), (START, START)] {
+        let e = Example {
+            group: [0, 1],
+            feature: [[0.5; WIDTH]; ACTIVE],
+            previous: b,
+            previous2: a,
+            target: 2,
+            original_p: 0.1,
+        };
+        let mut p = [0.0; VOCAB];
+        probe.weights.fill(0.0);
+        probe.distribution(&e, &mut p);
+        for (i, &c) in reference.classes.iter().enumerate() {
+            assert!((f64::from(p[i]) - trigram.probability(&reference, (a, b), c)).abs() < 1e-6);
+        }
+        assert!(
+            (probe.mean_loss(std::slice::from_ref(&e)) / std::f64::consts::LN_2
+                - trigram.bpb(&reference, std::slice::from_ref(&e)))
+            .abs()
+                < 1e-6
+        );
+        probe.weights[0] = 0.5;
+        let log_z = probe.distribution(&e, &mut p);
+        let mass = p[..reference.classes.len()].iter().sum::<f32>()
+            + probe.context_row(&e).missing_mass * (-log_z).exp();
+        assert!((mass - 1.0).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn monotone_residual_keeps_zero_when_fit_does_not_generalize() {
     let reference = RefCounts::new(&[0, 1].repeat(32));
     let example = |target| Example {
         group: [0, 1],
         feature: [[0.125; WIDTH]; ACTIVE],
         previous: START,
+        previous2: START,
         target,
         original_p: 0.5,
     };
@@ -731,6 +911,7 @@ fn probe_learns_a_simple_feature_with_unobserved_classes() {
             group: [0, 1],
             feature: x,
             previous: START,
+            previous2: START,
             target: if i % 2 == 0 { b'a' } else { b'b' },
             original_p: 1.0 / VOCAB as f32,
         });
@@ -751,6 +932,7 @@ fn bigram_probe_starts_at_reference_and_preserves_total_mass() {
         group: [0, 1],
         feature: [[0.25; WIDTH]; ACTIVE],
         previous: START,
+        previous2: START,
         target: b'a',
         original_p: 1.0 / VOCAB as f32,
     };

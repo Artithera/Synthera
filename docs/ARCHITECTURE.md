@@ -1855,6 +1855,61 @@ compilation. The ordinary test suite checks that the optimizer
 keeps the baseline when fit improvement does not generalize.
 No production change.
 
+#### Does the retained-state gain survive a fit-only trigram?
+
+Keep the same checkpoints, training prefix, shared feature scales,
+12-step solver, development block 3 and ordered streaming route
+donors. Give the readout an explicit two-byte history through a
+frozen trigram offset. Its probabilities interpolate each pair's
+fit counts with 16 pseudocounts from the fit-only bigram; unseen
+pairs and one-byte histories fall back to bigram, and excerpt
+start uses unigram. The reset and retained arms receive identical
+offsets. Verify that zero residual agrees with the exact
+comparator, including normalization over all 256 output bytes.
+Select steps separately on development, including zero.
+
+| Fresh test excerpts | Bigram | Bigram + retained | Trigram | Trigram + retained | Trigram + reset |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shakespeare | 3.77286 | 3.72855 | 3.35176 | 3.35499 | 3.35199 |
+| Austen | 4.24808 | 4.20961 | 3.87575 | 3.87549 | 3.87561 |
+
+Values are BPB, averaged over three seeds and two new 16 KiB
+excerpts per author. Retained state beat bigram on 12/12 rows
+(mean gain 0.04139 BPB); reset state with bigram was 0.00028 BPB
+worse than bigram on average. Trigram alone beat the best
+bigram-based head on all 12 paired rows by 0.35533 BPB on
+average. With a trigram offset, retained state improved
+development by 0.00379–0.00462 BPB (selected steps 10/10/12),
+but worsened test by 0.00149 BPB on average (paired range
+−0.00224 to +0.00459 BPB, 3/12 wins). Reset test was essentially
+level (+0.00005 BPB average).
+
+The gain over bigram replicates, but this readout does not add
+reliable predictive value over the stronger explicit short-context
+baseline. The result does not prove that two-byte history is the
+only information in the features, or that the model cannot learn
+longer dependencies. Excerpts are disjoint but reuse the same
+books, and seeds share test rows. No production changes.
+
+**Reproduce:** Use the preceding fixed inputs, plus the following
+zero-based 16 KiB blocks from the same pinned files:
+
+| Input filename | SHA-256 |
+| --- | --- |
+| shakespeare-27 | `439afddcc5b937053218385c4a8827551a58f0ce2ffae434fe87320556349ef1` |
+| shakespeare-59 | `a14c9811826da5ccb3f9c9afeb373e7507c740fef3bbadb67cede236677e9a83` |
+| austen-15 | `78dd227b167a2bd657ff385d9e3c4315fa627216796b9c6ff317de28e80708af` |
+| austen-32 | `f6d7084d59187aec3ee78db7fb259d40da8bf5ebc253acbf5eb7bb449979a43b` |
+
+```bash
+SYNTHERA_PROBE_DIR=/path/to/inputs cargo test --release --locked --lib \
+  fresh_trigram_residual_probe -- --ignored --nocapture
+```
+
+The benchmark took 34 seconds on one cloud CPU, excluding
+compilation. The ordinary suite checks exact smoothing,
+fall-back behavior and normalization after a nonzero residual.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
