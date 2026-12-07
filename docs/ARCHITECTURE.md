@@ -2144,6 +2144,54 @@ About 6.1 seconds on one cloud CPU after compilation. The repeat
 matched all 216 score rows and 36 route records; the earlier
 whole-router comparison also reproduced all 72 rows.
 
+#### Do shorter routing intervals produce cross-group recall?
+
+Train with routing decisions every 4 or 64 byte steps at identical
+seeds, update budgets and episode order, with one of two groups active.
+Cross both training intervals with both evaluation intervals without
+changing weights. Trace the active group on every step through the
+reply. An independent prediction pass checks the traced native loss
+and accuracy. A unit test forces a group change at step 4 to verify
+the switch counter.
+
+| Cue-to-reply steps | Trained at 64 | Trained at 4 |
+| ---: | ---: | ---: |
+| 5 | 0.01495 / 100.00% | 0.02434 / 100.00% |
+| 17 | 0.02437 / 99.87% | 0.82401 / 83.33% |
+| 33 | 0.04166 / 99.48% | 0.83665 / 83.33% |
+
+Cells show mean native conditional bits per reply and accuracy
+across seeds 73, 101 and 199. For each trained checkpoint, both
+evaluation intervals gave identical native and probe scores on these
+patterns. At interval 4, **none of 3,264 traced episode evaluations**
+changed group, including the reply step. The count includes both
+cue classes and repeats the same test patterns across checkpoints;
+it is not a count of independent samples. Thus more opportunities
+to reselect did not actually exercise cross-group transfer here.
+
+At lag 33, training at interval 4 kept 100% native accuracy for
+seeds 73 and 101 but reduced seed 199 from 98.44% to 50%.
+A separately fitted probe for the latter recovered 78.91% at
+0.73672 bits per reply, versus its native 2.41956 bits. It uses
+the common fit/dev/test partitions, not training on the test
+labels. Reset controls gave 50% accuracy and 1-bit probe loss.
+
+The interval affected how the checkpoints learned under this
+curriculum, but a shorter evaluation interval alone neither induced
+switches nor changed recall. The routing audit is at evaluation,
+not a claim that training never switched. This is not evidence
+for or against memory across a verified switch. Next force a
+mid-episode group change under matched inputs and compare a
+return-to-original-group arm with a reply in the other group.
+
+```bash
+cargo test --release --locked --lib delayed_cue_routing_interval_report -- --ignored --nocapture
+```
+
+About 4.3 seconds on one cloud CPU after compilation. A repeat
+matched all 72 probe rows and 108 route-stratum rows. Native
+interval-64 controls matched the earlier fully trained benchmark.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
