@@ -2054,6 +2054,52 @@ About 6.5 seconds on one cloud CPU after compilation. A repeat
 reproduced all 72 rows. The prior readout benchmark also reproduced
 all 54 rows; native scores for the overlapping arms matched exactly.
 
+#### Does the trained router transfer at evaluation?
+
+For each seed, reproduce the group-trained (seeded router) and
+fully trained checkpoints above. Cross the two same-seed router
+arrays with the two recipients. The recipient's heads, bias,
+embeddings, recurrent weights and routing interval remain bitwise
+unchanged. No training occurs after the swap. Both originals are
+evaluated alongside both transplants, on identical paired fillers.
+
+| Seed, lag 33 | Group-trained, seeded router | Group-trained, learned router | Full-trained, seeded router | Full-trained, learned router |
+| ---: | ---: | ---: | ---: | ---: |
+| 73 | 2.78371 / 50.00% | 1.02323 / 50.00% | 1.00181 / 50.00% | 0.00897 / 100.00% |
+| 101 | 0.03329 / 100.00% | 0.00104 / 100.00% | 0.09077 / 100.00% | 0.00720 / 100.00% |
+| 199 | 0.05703 / 99.61% | 1.08730 / 50.00% | 1.03884 / 50.00% | 0.10881 / 98.44% |
+
+Cells are native conditional bits per reply and accuracy. The
+learned router alone didn't restore accurate recall in seed 73:
+loss fell but accuracy remained at chance. In seed 199 either swap
+removed accurate recall, while seed 101 retained 100% accuracy in
+all four pairings. The same two seeds lost accurate long-lag recall
+when the fully trained checkpoint received the seeded router at lag 17.
+
+For seeds 73 and 199, both swaps also brought the separately fitted
+lag-33 probe to about 0.999 bits, rather than merely making the native
+readout miss an intact, easy-to-decode cue. The probe uses the same
+fit/dev/test patterns and one shared fit-only scale across the four
+pairings and reset arms. All resets returned probe loss to 1 bit
+and both accuracies to 50%.
+
+The learned router is not a drop-in explanation of the training
+gain. Two seeds showed a strong dependence on which router was
+paired with the remaining checkpoint; the third tolerated the swap.
+This does not rule out other training schedules or prove simultaneous
+training is required. It is a synthetic task, not text BPB evidence.
+Next split the router's START row from the other rows: the 64-step
+routing interval in this setup lets START determine the selected
+group over each tested episode, while later rows can still scale gains.
+
+```bash
+cargo test --release --locked --lib delayed_cue_router_graft_report -- --ignored --nocapture
+```
+
+About 3.6 seconds on one cloud CPU after compilation. A repeat
+matched all 72 rows, the prior factorial matched all 72 rows,
+and the original arms' native scores matched the prior factorial.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
