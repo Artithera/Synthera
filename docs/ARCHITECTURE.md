@@ -2280,6 +2280,49 @@ About 2.4 seconds on one cloud CPU after compilation. All 72 score
 rows matched on repeat, and all 72 prior forced-switch rows were
 unchanged. No production code or checkpoint format changed.
 
+#### Does the receiving group follow the relay's cue?
+
+Replace the outgoing bus at the midpoint switch with the bus
+from a run with the **opposite cue**, using the same frozen
+checkpoint, filler bytes and route. Copy nothing else: the
+recipient retains its own state and surprise at the switch.
+The intact control copies its own bus the same way. Fit and
+select one probe per seed and lag exclusively on intact
+fit/dev data; freeze it for both held-out arms.
+
+| Lag | Intact: actual cue accuracy | Swapped: actual cue accuracy | Swapped: donor cue accuracy |
+| ---: | ---: | ---: | ---: |
+| 5 | 80.21% | 19.79% | 80.21% |
+| 17 | 72.92% | 28.13% | 71.88% |
+| 33 | 58.72% | 46.35% | 53.65% |
+
+Means over seeds 73, 101 and 199 with identical test pairs.
+The mean paired probe margin (cue-1 minus cue-0 logit) reversed
+in all three seeds at lags 5 and 17. At lag 33 it reversed in
+two seeds only; the mean log loss against the donor labels
+was 0.99881 bits, near the 1-bit chance reference. At lag 17,
+loss against the donor was 0.97191 bits after the swap, versus
+0.97031 bits for intact predictions against the actual cue.
+The two accuracies within a swapped arm are complements, not
+independent results. The native head stayed at 50% throughout.
+
+A matched nonzero bus can make the same probe follow the donor,
+not just disrupt the recipient's cue. This identifies cue-dependent
+information carried across the tested switch. It does not show
+native use, exclusive mediation, or robust transfer at lag 33.
+Lag-5 suffixes can overlap model training. Probe scaling differs
+from the cut experiment, so compare scores within this experiment.
+Next test whether recipient surprise accounts for part of the
+small long-lag signal by crossing bus and surprise donors.
+
+```bash
+cargo test --release --locked --lib delayed_cue_relay_donor_report -- --ignored --nocapture
+```
+
+About 1.6 seconds on one cloud CPU after compilation. All 18
+score rows repeated exactly; the 72 relay-cut rows were unchanged.
+Only test code and documentation changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
