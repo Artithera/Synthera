@@ -2323,6 +2323,53 @@ About 1.6 seconds on one cloud CPU after compilation. All 18
 score rows repeated exactly; the 72 relay-cut rows were unchanged.
 Only test code and documentation changed.
 
+#### Does the global surprise signal carry cue information too?
+
+At the same forced switch, independently choose same-cue or
+opposite-cue donors for the incoming bus and for the scalar
+surprise used by the gate. Keep the original recipient and
+resume normal dynamics immediately after that boundary.
+The intact-trained probe is fixed across all four arms.
+Compare the paired logit gap (cue 1 minus cue 0) on each
+held-out suffix; each donor effect averages its contrast
+across the two settings of the other donor.
+
+| Lag | Opposite bus: mean gap change | Opposite surprise: mean gap change |
+| ---: | ---: | ---: |
+| 5 | −0.60815 | −0.00045 |
+| 17 | −0.17264 | −0.00451 |
+| 33 | −0.02064 | −0.01229 |
+
+Means over seeds 73, 101 and 199; smaller gaps favor the
+opposite cue. At lag 33 both channel effects were negative
+on all 128 matched suffixes in each seed. The bus had the
+larger effect in seeds 73 and 101; surprise had the larger
+effect in seed 199 (−0.02017 versus −0.00392). Absolute
+decoding was weak: lag-33 original-cue probe accuracy was
+58.72% intact, 53.65% with only surprise swapped, 46.35%
+with only bus swapped, and 41.28% with both swapped. The
+native head stayed at 50% in every arm.
+
+The relay carried the stronger signal at 17 steps, but the
+surprise input also contributed to the weak 33-step signal.
+The effects are scoped to these frozen checkpoints and the
+forced route; subsequent surprise evolves normally and can
+differ. Complementary swaps exchange cue assignments, so
+the paired-gap interaction cancels here by construction,
+not because the dynamics are generally additive. Short
+suffixes can overlap model training. Next test whether
+training only the destination readout under matched forced
+switches lets the native predictor use the available signal.
+
+```bash
+cargo test --release --locked --lib delayed_cue_relay_surprise_factorial -- --ignored --nocapture
+```
+
+About 1.7 seconds on one cloud CPU after compilation. All 36
+score rows and 3,264 per-suffix gap rows repeated exactly.
+All 18 prior donor rows were unchanged. No production code
+or serialized model state changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
