@@ -272,6 +272,21 @@ impl<'a> Probe<'a> {
         largest + sum.ln()
     }
 
+    fn add_gradient(&self, e: &Example, p: &[f32; VOCAB], gradient: &mut [f32]) {
+        for ((grad, &class), &z) in gradient
+            .chunks_exact_mut(INPUTS)
+            .zip(&self.reference.classes)
+            .zip(p)
+        {
+            let g = z - u8::from(e.target as usize == class) as f32;
+            for (&index, x) in e.group.iter().zip(&e.feature) {
+                for (v, &feature) in grad[index * WIDTH..][..WIDTH].iter_mut().zip(x) {
+                    *v += g * feature;
+                }
+            }
+        }
+    }
+
     fn fit(&mut self, ex: &[Example], shuffled: bool) {
         let mut gradient = vec![0.0; self.weights.len()];
         let mut first = gradient.clone();
@@ -292,18 +307,7 @@ impl<'a> Probe<'a> {
                 for &i in batch {
                     let e = &ex[i];
                     self.distribution(e, &mut p);
-                    for ((grad, &class), &z) in gradient
-                        .chunks_exact_mut(INPUTS)
-                        .zip(&self.reference.classes)
-                        .zip(&p)
-                    {
-                        let g = z - u8::from(e.target as usize == class) as f32;
-                        for (&index, x) in e.group.iter().zip(&e.feature) {
-                            for (v, &feature) in grad[index * WIDTH..][..WIDTH].iter_mut().zip(x) {
-                                *v += g * feature;
-                            }
-                        }
-                    }
+                    self.add_gradient(e, &p, &mut gradient);
                 }
                 b1 *= 0.9;
                 b2 *= 0.999;
@@ -323,6 +327,87 @@ impl<'a> Probe<'a> {
                 }
             }
         }
+    }
+
+    fn loss(&self, e: &Example, p: &[f32; VOCAB], log_z: f32) -> f64 {
+        self.reference
+            .classes
+            .binary_search(&(e.target as usize))
+            .map(|y| -f64::from(p[y]).ln())
+            .unwrap_or_else(|_| {
+                let fixed_logp = self.prior_row(e.previous).logp[e.target as usize];
+                f64::from(log_z - fixed_logp)
+            })
+    }
+
+    fn mean_loss(&self, es: &[Example]) -> f64 {
+        let mut p = [0.0; VOCAB];
+        es.iter()
+            .map(|e| {
+                let log_z = self.distribution(e, &mut p);
+                self.loss(e, &p, log_z)
+            })
+            .sum::<f64>()
+            / es.len() as f64
+    }
+
+    fn penalty(&self) -> f64 {
+        0.5 * f64::from(L2)
+            * self
+                .weights
+                .iter()
+                .map(|&w| f64::from(w).powi(2))
+                .sum::<f64>()
+    }
+
+    // Return (fit objective, development BPB, accepted rate) at each step,
+    // including zero. Development only selects a checkpoint, not step sizes.
+    fn fit_monotone(&mut self, fit: &[Example], dev: &[Example]) -> (usize, Vec<[f64; 3]>) {
+        assert!(self.weights.iter().all(|&w| w == 0.0));
+        let mut best = self.weights.clone();
+        let mut gradient = best.clone();
+        let mut p = [0.0; VOCAB];
+        let mut objective = self.mean_loss(fit);
+        let mut best_dev = self.mean_loss(dev) / std::f64::consts::LN_2;
+        let mut best_step = 0;
+        let mut history = vec![[objective, best_dev, 0.0]];
+        let mut rate = 1.0_f32;
+        for step in 1..=12 {
+            gradient.fill(0.0);
+            for e in fit {
+                self.distribution(e, &mut p);
+                self.add_gradient(e, &p, &mut gradient);
+            }
+            for (g, &w) in gradient.iter_mut().zip(&self.weights) {
+                *g = *g / fit.len() as f32 + L2 * w;
+            }
+            let old = self.weights.clone();
+            let mut accepted = false;
+            for _ in 0..=8 {
+                for ((w, &prior), &g) in self.weights.iter_mut().zip(&old).zip(&gradient) {
+                    *w = prior - rate * g;
+                }
+                let candidate = self.mean_loss(fit) + self.penalty();
+                if candidate < objective - 1e-9 {
+                    objective = candidate;
+                    accepted = true;
+                    break;
+                }
+                rate *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+            let dev_loss = self.mean_loss(dev) / std::f64::consts::LN_2;
+            history.push([objective, dev_loss, f64::from(rate)]);
+            if dev_loss < best_dev - 1e-7 {
+                best_dev = dev_loss;
+                best.clone_from(&self.weights);
+                best_step = step;
+            }
+        }
+        self.weights = best;
+        (best_step, history)
     }
 
     fn scores(&self, es: &[Example]) -> [f64; 4] {
@@ -532,6 +617,85 @@ fn replay_ordered_groups_probe() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "development-selected residual benchmark; requires SYNTHERA_PROBE_DIR"]
+fn monotone_bigram_residual_probe() {
+    let root = env::var_os("SYNTHERA_PROBE_DIR").expect("probe input directory");
+    let root = Path::new(&root);
+    let (fit, heldouts) = probe_inputs(root);
+    let dev = fs::read(root.join("shakespeare-3")).unwrap();
+    assert_eq!(dev.len(), 16384);
+    let reference = RefCounts::new(&fit);
+    for seed in [73, 101, 199] {
+        let model = Model::load(&root.join(format!("{seed}.synthera"))).unwrap();
+        assert_eq!(model.config.seed, seed);
+        assert_eq!(model.trained_bytes, 524464);
+        assert_eq!(model.routing_interval(), 32);
+        let mut fitted = crossed_routes(&model, &fit);
+        let rms = common_rms(&fitted[0], &fitted[3]);
+        let mut development = crossed_routes(&model, &dev);
+        let heads: Vec<_> = ["stream-stream", "reset-stream"]
+            .into_iter()
+            .zip(fitted.iter_mut().zip(&mut development))
+            .map(|(name, (fit, dev))| {
+                normalize(fit, &rms);
+                normalize(dev, &rms);
+                let mut probe = Probe::with_prior(&reference, true);
+                let init = probe.scores(fit);
+                assert!((init[0] - init[3]).abs() < 0.00001);
+                let init_dev = probe.scores(dev);
+                assert!((init_dev[0] - init_dev[3]).abs() < 0.00001);
+                let (step, history) = probe.fit_monotone(fit, dev);
+                for (i, &[objective, dev, rate]) in history.iter().enumerate() {
+                    println!("MONOTONE_PATH,{seed},{name},{i},{objective:.9},{dev:.9},{rate:.9}");
+                }
+                let score = probe.scores(fit)[0];
+                println!(
+                    "MONOTONE_SELECTED,{seed},{name},{step},{:.9},{score:.9}",
+                    init[0]
+                );
+                (name, probe)
+            })
+            .collect();
+        for (heldout, bytes) in &heldouts {
+            for ((name, probe), mut es) in heads.iter().zip(crossed_routes(&model, bytes)) {
+                normalize(&mut es, &rms);
+                let [probe, _, _, bigram] = probe.scores(&es);
+                println!("MONOTONE_SCORE,{seed},{name},{heldout},{probe:.9},{bigram:.9}");
+            }
+        }
+    }
+}
+
+#[test]
+fn monotone_residual_keeps_zero_when_fit_does_not_generalize() {
+    let reference = RefCounts::new(&[0, 1].repeat(32));
+    let example = |target| Example {
+        group: [0, 1],
+        feature: [[0.125; WIDTH]; ACTIVE],
+        previous: START,
+        target,
+        original_p: 0.5,
+    };
+    let fit = [example(0)];
+    let mut probe = Probe::with_prior(&reference, true);
+    let initial = probe.mean_loss(&fit);
+    let (step, history) = probe.fit_monotone(&fit, &[example(1)]);
+    assert_eq!(step, 0);
+    assert!(history.len() > 1);
+    assert!(history.windows(2).all(|w| w[1][0] < w[0][0]));
+    assert_eq!(probe.mean_loss(&fit), initial);
+
+    let (step, history) = probe.fit_monotone(&fit, &fit);
+    assert!(step > 0);
+    assert!(history.iter().all(|row| history[step][1] <= row[1] + 1e-7));
+    assert_eq!(
+        probe.mean_loss(&fit) / std::f64::consts::LN_2,
+        history[step][1]
+    );
+    assert!(probe.mean_loss(&fit) < initial);
 }
 
 #[test]

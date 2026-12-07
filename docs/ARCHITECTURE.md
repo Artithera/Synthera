@@ -1800,6 +1800,61 @@ four final holdouts untouched.
 test checks conditional probabilities and normalization at
 initialization and after fitting. No production change.
 
+#### Does a stable residual fit recover a streaming-state advantage?
+
+Keep the same three frozen checkpoints, fit prefix, fit-only RMS
+scales and frozen bigram. Compare retained and reset state with
+the **same ordered streaming donor routes**. Fit the linear
+residual from zero using at most 12 deterministic full-batch
+gradient steps on mean cross-entropy (nats) plus
+`0.001 / 2 * sum(weight^2)`. Start at rate 1; halve it up to
+eight times per step until the fit objective falls by more than
+`1e-9`, reusing the accepted rate at the next step. Stop if none
+passes. Select the checkpoint with the best development BPB,
+including step zero and preferring the earlier step for
+improvements no larger than `1e-7` BPB. Development uses a
+separate 16 KiB Shakespeare block 3, outside the probe and model
+fit prefix. The final four blocks do not select weights or steps.
+
+| Held-out author | Retained / stream routes | Reset / stream routes | Frozen bigram |
+| --- | ---: | ---: | ---: |
+| Shakespeare | 3.82196 | 3.86538 | 3.86522 |
+| Austen | 4.12193 | 4.15773 | 4.15763 |
+
+Values are BPB, averaged over three seeds and two excerpts per
+author. All six fit objectives decreased at every accepted step.
+Retained state selected step 12 for every seed: fit BPB moved
+from 3.44260 to 3.33946–3.35899 and development BPB from 3.51568
+to 3.45407–3.46364. Retained state beat the bigram on all 12
+paired test rows by a mean 0.03948 BPB (range 0.02892–0.05157).
+Reset state selected steps 1, 1, and 0 (seeds 73, 101, 199).
+It was essentially level with the bigram (0.00012 BPB worse on
+average; paired differences −0.00019 to +0.00052 BPB).
+
+The large loss with the previous solver hid a modest predictive
+signal in the retained features. This is an offline readout,
+not an improvement to the shipping model. The rows share
+checkpoints and text; the same four holdouts were used in earlier
+exploratory runs. These measurements do not distinguish learned
+long-range structure from readily decodable recent-byte context.
+A stronger next check is a fit-only smoothed trigram on a fresh
+test split, with the same streaming/reset comparison.
+
+**Reproduce:** Add `shakespeare-3` to the existing fixed inputs
+using zero-based 16 KiB block 3 of the pinned Shakespeare file
+(`dd bs=16384 skip=3 count=1`; SHA-256
+`965b4b110b0536f8ff59582b1a80a232df3650d3e9caf1fd15718586c1194496`).
+
+```bash
+SYNTHERA_PROBE_DIR=/path/to/inputs cargo test --release --locked --lib \
+  monotone_bigram_residual_probe -- --ignored --nocapture
+```
+
+The benchmark took 24 seconds on one cloud CPU, excluding
+compilation. The ordinary test suite checks that the optimizer
+keeps the baseline when fit improvement does not generalize.
+No production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
