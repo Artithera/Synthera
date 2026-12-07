@@ -289,7 +289,7 @@ fn delayed_cue_receiving_head_report() {
 enum CalibrationCase {
     Cue,
     Reset,
-    NoLeadingCue,
+    NeutralLeading(u8),
 }
 
 impl CalibrationCase {
@@ -297,7 +297,7 @@ impl CalibrationCase {
         // The neutral leading byte is identical across the two labels.
         // The held-out filler still comes from the same symbol alphabet.
         let leading = match self {
-            Self::NoLeadingCue => b'C' - b'A',
+            Self::NeutralLeading(byte) => byte - b'A',
             _ => cue,
         };
         forced_cue_prefix(
@@ -321,6 +321,27 @@ fn with_balanced_reset(retained: &[Example], reset: Example) -> Vec<Example> {
     mixed
 }
 
+fn with_varied_negatives(
+    retained: &[Example],
+    reset: Example,
+    model: &Model,
+    first: usize,
+    patterns: &[Vec<u8>],
+) -> Vec<Example> {
+    assert_eq!(retained.len(), 2 * patterns.len());
+    assert_eq!(patterns.len() % 2, 0);
+    let mut mixed = retained.to_vec();
+    mixed.resize(retained.len() + patterns.len(), reset);
+    for suffix in patterns.iter().take(patterns.len() / 2) {
+        let (mut session, input, group) =
+            CalibrationCase::NeutralLeading(b'C').prefix(model, first, 0, suffix);
+        let neutral = native_example(&model.trace_on_group(&mut session, input, b'0', group));
+        mixed.extend([neutral, neutral]);
+    }
+    assert_eq!(mixed.len(), 2 * retained.len());
+    mixed
+}
+
 #[test]
 fn reset_pairs_and_neutral_history_contain_no_label_signal() {
     let checkpoint = model(73);
@@ -333,18 +354,37 @@ fn reset_pairs_and_neutral_history_contain_no_label_signal() {
     };
     let reset = values(CalibrationCase::Reset, b",A.");
     assert_eq!(reset[0], reset[1]);
-    let neutral = values(CalibrationCase::NoLeadingCue, b",A.");
+    let neutral = values(CalibrationCase::NeutralLeading(b'C'), b",A.");
     assert_eq!(neutral[0], neutral[1]);
     assert_ne!(reset[0], neutral[0]);
     let retained = values(CalibrationCase::Cue, b",A.");
     let mixed = with_balanced_reset(&retained, reset[0]);
     assert_eq!(&mixed[..2], &retained);
     assert_eq!(&mixed[2..], &reset);
+    let fit_patterns = [b",A.".to_vec(), b".,B".to_vec()];
+    let fit = readout_examples(&checkpoint, first, &fit_patterns);
+    let mixed = with_varied_negatives(&fit, reset[0], &checkpoint, first, &fit_patterns);
+    assert_eq!(&mixed[..4], &fit);
+    assert_eq!(&mixed[4..6], &reset);
+    assert_eq!(&mixed[6..], &neutral);
+    let unseen = values(CalibrationCase::NeutralLeading(b'D'), b",A.");
+    assert_eq!(unseen[0], unseen[1]);
+    assert_ne!(neutral[0], unseen[0]);
 }
 
 #[test]
 #[ignore = "matched reset-aware readout fit; run explicitly in release mode"]
 fn delayed_cue_receiving_reset_calibration() {
+    report_reset_calibration(false);
+}
+
+#[test]
+#[ignore = "matched reset vs varied neutral prefixes; run explicitly in release mode"]
+fn delayed_cue_receiving_varied_calibration() {
+    report_reset_calibration(true);
+}
+
+fn report_reset_calibration(varied: bool) {
     for seed in [73, 101, 199] {
         let initial = model(seed);
         let warm = cue_order(seed, TRIALS);
@@ -357,29 +397,52 @@ fn delayed_cue_receiving_reset_calibration() {
             let [fit, dev, test] = cue_parts(lag - 2);
             let fit_rows = readout_examples(&trained, first, &fit);
             let dev_rows = readout_examples(&trained, first, &dev);
-            let plain = select_delta(
-                &fit_rows,
-                &dev_rows,
-                &vec![false; fit.len()],
-                &vec![false; dev.len()],
-            );
             let balanced = select_delta(
                 &with_balanced_reset(&fit_rows, reset),
                 &with_balanced_reset(&dev_rows, reset),
                 &vec![false; 2 * fit.len()],
                 &vec![false; 2 * dev.len()],
             );
-            for (arm, (delta, ridge)) in [
-                ("unmodified", (ZERO, 0.0)),
-                ("retained", plain),
-                ("mixed", balanced),
-            ] {
+            let c = CalibrationCase::NeutralLeading(b'C');
+            let mut strata = vec![
+                ("cue", CalibrationCase::Cue),
+                ("reset", CalibrationCase::Reset),
+            ];
+            let (tag, arms) = if varied {
+                strata.extend([
+                    ("neutral-c", c),
+                    ("neutral-d", CalibrationCase::NeutralLeading(b'D')),
+                ]);
+                let diversified = select_delta(
+                    &with_varied_negatives(&fit_rows, reset, &trained, first, &fit),
+                    &with_varied_negatives(&dev_rows, reset, &trained, first, &dev),
+                    &vec![false; 2 * fit.len()],
+                    &vec![false; 2 * dev.len()],
+                );
+                (
+                    "CUE_VARIED",
+                    vec![("reset-only", balanced), ("varied", diversified)],
+                )
+            } else {
+                strata.push(("no-leading-cue", c));
+                let plain = select_delta(
+                    &fit_rows,
+                    &dev_rows,
+                    &vec![false; fit.len()],
+                    &vec![false; dev.len()],
+                );
+                (
+                    "CUE_CAL",
+                    vec![
+                        ("unmodified", (ZERO, 0.0)),
+                        ("retained", plain),
+                        ("mixed", balanced),
+                    ],
+                )
+            };
+            for (arm, (delta, ridge)) in arms {
                 let fitted = install_delta(&trained, group, delta);
-                for (name, case) in [
-                    ("cue", CalibrationCase::Cue),
-                    ("reset", CalibrationCase::Reset),
-                    ("no-leading-cue", CalibrationCase::NoLeadingCue),
-                ] {
+                for &(name, case) in &strata {
                     let logits = test.iter().flat_map(|suffix| {
                         [0, 1].map(|cue| {
                             let (mut session, input, reply) =
@@ -393,7 +456,7 @@ fn delayed_cue_receiving_reset_calibration() {
                     if !matches!(case, CalibrationCase::Cue) {
                         assert_eq!(acc, 0.5);
                     }
-                    println!("CUE_CAL,{seed},{lag},{arm},{name},{ridge:.8},{bits:.8},{acc:.8}");
+                    println!("{tag},{seed},{lag},{arm},{name},{ridge:.8},{bits:.8},{acc:.8}");
                 }
             }
         }
