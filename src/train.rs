@@ -186,6 +186,16 @@ fn update_with_temporal_credit<const THROUGH_TIME: bool>(
     window: &[Trace],
     learning_rate: f32,
 ) -> Option<f64> {
+    update_with_credit_span::<THROUGH_TIME, { usize::MAX }>(model, window, learning_rate)
+}
+
+// The default span has no internal detach. A shorter research span
+// partitions only the reverse pass, not the optimizer or forward trace.
+fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
+    model: &mut Model,
+    window: &[Trace],
+    learning_rate: f32,
+) -> Option<f64> {
     if window.is_empty() { return None; }
     let cfg = &model.config;
     let width = cfg.width;
@@ -200,8 +210,8 @@ fn update_with_temporal_credit<const THROUGH_TIME: bool>(
     let mut dp = vec![0.0f32; units];
     let mut dbus = vec![0.0f32; width];
 
-    for step in window.iter().rev() {
-        if !THROUGH_TIME {
+    for (index, step) in window.iter().enumerate().rev() {
+        if !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0) {
             // Detach incoming state gradients, not forward state, local
             // derivatives, loss normalization, or optimizer updates.
             dv.fill(0.0);
@@ -667,3 +677,7 @@ mod corpus_security_tests {
 #[cfg(test)]
 #[path = "train/delayed_credit.rs"]
 mod delayed_credit;
+
+#[cfg(test)]
+#[path = "train/credit_span.rs"]
+pub(crate) mod credit_span;

@@ -2608,6 +2608,58 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_native_context_horizon -- --ignored --nocapture
 ```
 
+### Does longer training credit make the older state more useful?
+
+Keep the previous pinned fit and held-outs, now with fixed
+64-byte optimizer windows and a 32-byte routing interval.
+Both arms use identical seeded starts, 15 passes at 0.04,
+full forward state, and one gradient normalization, clipping
+decision and update per 64 bytes. In the shorter-credit arm
+only, detach reverse voltage, chemical, protein and relay
+gradients at the midpoint of each update. Hard routing and
+surprise are stop-gradient in both arms. Each seed/arm saw
+491,520 training bytes, 7,680 updates and no clipped steps.
+
+| Held-out document | Native BPB: 32 credit | Native BPB: 64 credit | Reset-64 loss penalty: 32 / 64 credit | Fit-only trigram BPB |
+| --- | ---: | ---: | ---: | ---: |
+| CPU inference | 5.130553872 | 5.130552837 | 0.000029607 / 0.000030048 | 3.195787467 |
+| Online adaptation | 5.341426549 | 5.341425045 | 0.000019373 / 0.000019629 | 3.285260291 |
+
+Means over seeds 73, 101 and 199. The longer credit reduced
+native loss in all six comparisons, by 0.000000801 to
+0.000001882 BPB, with unchanged top-1 accuracy. Its gain
+in the within-model full-history advantage over the
+matched-route 64-byte reset was at most 0.000000600 BPB.
+The trigram still led by over 1.93 BPB on both documents.
+
+This is a practical null for extending credit from 32 to
+64 under this training budget. Longer credit alone did
+not make retained state substantially more useful. It
+does not exclude a different objective, longer exposure
+or stronger training signal. The 64-byte optimizer
+cadence differs from the previous experiment's 32-byte
+cadence, so compare credit lengths within this table, not
+across the two experiments. The next useful question is
+whether training the recurrent component to predict what
+a fixed short-context model misses makes it more useful
+than simply lengthening the gradient horizon.
+
+Use the exact pinned inputs from the preceding benchmark:
+
+```bash
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_matched_credit_span -- --ignored --nocapture
+```
+
+About 71 seconds on one cloud CPU after compilation. All
+30 result rows matched exactly on a second run.
+The full-span arm matches ordinary streaming training
+bitwise on a test file with a partial last window. A second
+test verifies the cut prevents a late loss from changing
+the first input embedding without cutting the forward
+state. The ordinary update retains its original uncut
+behavior; model format and application defaults are unchanged.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
