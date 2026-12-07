@@ -2454,6 +2454,48 @@ About 1.9 seconds on one cloud CPU after compilation. All 81
 score rows repeated; the 72 original head-fit rows were
 unchanged. No production behavior or format changes.
 
+#### Does calibration transfer to an unseen neutral prefix?
+
+Keep the cue half of the fit and development objectives
+unchanged. Instead of assigning the entire other half to
+the exact reset state, assign one quarter to the reset and
+one quarter to cue-free prefixes beginning with `C`.
+Both labels receive the same features for each such prefix.
+Use disjoint fit/development/test suffixes and keep `D` out
+of both readout fit and selection. Both arms use the same
+head, ridge grid and frozen histories.
+
+| Lag | Cue bits: reset-only → varied | Held-out C bits | Unseen D bits |
+| ---: | ---: | ---: | ---: |
+| 5 | 0.19669 → 0.25054 | 1.54969 → 1.04989 | 1.58458 → 1.06120 |
+| 17 | 0.48250 → 0.56790 | 1.33276 → 1.12099 | 1.33035 → 1.11801 |
+| 33 | 0.87006 → 0.88924 | 1.05737 → 1.02961 | 1.05707 → 1.02944 |
+
+Means over three seeds. Cue accuracy was 100% in both arms
+at lag 5, 92.19% → 93.10% at lag 17, and 70.18% → 69.01%
+at lag 33. The varied fit was worse on cue log loss at
+every lag despite the small accuracy gain at lag 17.
+Calibrated reset loss was within 0.00009 bits of 1 on
+average at each lag. Both neutral tests are at 50% accuracy
+by construction; 1 bit is the calibrated loss reference.
+
+Neutral examples reduced overconfidence on both test bytes
+in all three seeds at all three lags, without more fit
+weight or a new readout feature. This generalizes across
+two related cue-free prefixes, not arbitrary contexts.
+The frozen reservoir may have seen related suffixes in
+training. Next compare reply-only application with running
+the same fitted head throughout the forced-route episode;
+changing byte predictions can feed back through surprise.
+
+```bash
+cargo test --release --locked --lib delayed_cue_receiving_varied_calibration -- --ignored --nocapture
+```
+
+About 1.9 seconds on one cloud CPU after compilation. All 72
+score rows reproduced, and all 81 prior calibration rows
+were unchanged. No production behavior or model format changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
