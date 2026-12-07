@@ -1962,6 +1962,50 @@ The benchmark takes about two seconds on one cloud CPU, excluding
 compilation. A regular test checks disjoint filler splits and
 verifies that resetting yields identical features for both cues.
 
+#### Can readout training alone explain the delayed-cue gain?
+
+Hold the router, embeddings and recurrent parameters at their seeded
+values. After each production sequence update, keep only the output
+heads and bias in the readout-only arm. Compare with the full update
+and the untrained initialization on the same curriculum above. The
+two trained arms share episode order, filler draws, learning rate
+and objective (8,192 episodes at each training lag, 2 and 5).
+Forward trajectories need not match: head changes can affect the
+session's surprise signal. A unit test verifies identical first-step
+heads and bias and unchanged upstream weights; the benchmark checks
+upstream weights bitwise after the curriculum.
+
+| Cue-to-reply steps | Initialized probe bits | Readout-only probe bits | Full probe bits | Readout-only native bits / accuracy | Full native bits / accuracy |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 0.81176 | 0.80858 | 0.00772 | 0.99747 / 64.58% | 0.01495 / 100.00% |
+| 17 | 0.99179 | 0.99092 | 0.02107 | 0.99966 / 51.17% | 0.02437 / 99.87% |
+| 33 | 0.99915 | 0.99905 | 0.03571 | 0.99991 / 50.13% | 0.04166 / 99.48% |
+
+Means over seeds 73, 101 and 199. Use the same paired fillers,
+fit/dev/test partitions and step-selection rule as above; the shared
+fit-only scale now includes the readout-only arm, so compare offline
+probe bits within this table. The native scores do not depend on that
+scale. Full training beat readout-only on both scores at every
+seed and lag; at lag 33 the native gap ranged from 0.89115 to
+0.99267 bits per reply. Resetting erased the cue signal in all three
+arms (probe: 1 bit, 50%; native: 50%, with arm-specific bias).
+
+Readout-only learned a weak native reply preference at lag 5 but
+did not reproduce the large out-of-training-length gain. The
+matched procedure needed upstream parameter updates for this
+result. This does not isolate routing from recurrent changes,
+rule out all other training procedures, or measure a text BPB gain.
+No production code or checkpoint format changed. Next compare
+router-only and group-parameter updates at the same training budget.
+
+```bash
+cargo test --release --locked --lib delayed_cue_readout_only_probe -- --ignored --nocapture
+```
+
+On one cloud CPU, the benchmark finished in about 3.6 seconds after
+compilation. A repeat matched all 54 output rows; the prior four-arm
+probe also reproduced its original 36 rows.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
