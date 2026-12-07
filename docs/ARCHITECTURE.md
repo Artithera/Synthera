@@ -1434,6 +1434,75 @@ not change any runtime defaults. Test whether a larger fit or a
 readout-specific training control grows the gain over the static
 baselines before spending more compute on group sizing.
 
+#### Does fitting the byte bias first free up contextual learning?
+
+The previous audit found that a global byte bias explained nearly
+all the short-fit loss improvement. Could the model learn more
+context if it started with a good bias instead of learning byte
+frequencies from scratch? Compare three matched arms: the standard
+zero-initialized trainable bias, a fit-only add-one unigram bias that
+remains trainable, and the same fit-only bias held fixed. All other
+starting weights are identical within each seed. The frozen arm
+suppresses only the offline bias update, retaining the bias gradient
+in the shared clipping norm so no other optimizer rule changes.
+This is a control for the bias update, not a test of every optimizer
+or bias-specific learning rate.
+
+| Epochs | Held-out author | Zero bias, learned | Fit bias, learned | Fit bias, fixed | Fit unigram | Fit bigram |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | Shakespeare | 4.98046 | 4.79272 | 4.79222 | 4.79246 | 3.86522 |
+| 8 | Austen | 4.81559 | 4.79345 | 4.79298 | 4.79324 | 4.15763 |
+| 15 | Shakespeare | 4.89588 | 4.79271 | 4.79201 | 4.79246 | 3.86522 |
+| 15 | Austen | 4.76210 | 4.79450 | 4.79276 | 4.79324 | 4.15763 |
+
+Means in bits per byte (lower is better) across three seeds and two
+16 KiB blocks per author. At epoch 15, pre-fitting and fixing the
+bias reduces Shakespeare loss by 0.104 BPB relative to the standard
+arm, but raises Austen loss by 0.031 BPB. Relative to the
+fit-initialized trainable arm, fixing the bias wins 12/12 pairs,
+by 0.00122 BPB on average. The mean gains over each arm's own
+bias-only score are 0.00056, 0.00047 and 0.00046 BPB respectively
+(table order). The fixed arm's gain over its bias differs from
+the fit-initialized trainable arm's by less than 0.00003 BPB in every
+pair. These scores combine the
+preceding-byte and recurrent contributions and do not isolate either.
+
+The fit-only bigram beats all 36 epoch-15 model/seed/excerpt
+comparisons by 0.596–1.083 BPB. The median epoch-15 CPU costs
+are 11.43, 11.32 and 11.47 s respectively. The seeds share the
+same fit corpus and excerpts; these comparisons are not independent
+samples. The results do not support the claim that fitting the global
+bias from scratch is the primary reason for weak contextual gains
+under this short training budget. They do not establish that
+longer training, a more diverse fit, or a different optimizer
+cannot improve the state-dependent readout.
+
+**Reproduce:** Use Rust 1.85.0 on the base of this comparison
+(`a963c3c`), default 8×32 groups/width, two active groups, 32-byte
+chunk and routing interval, and seeds 73, 101, 199. Use the pinned
+corpus hashes and four test excerpts above. Fit only the first
+32,779 Shakespeare bytes, at learning rate .04, one CLI epoch per
+invocation, writing separate checkpoints for 15 epochs. Keep epochs
+0, 8 and 15. For the two fit-initialized arms, change only the 256
+little-endian float32 bias logits at v3 byte offset 44 to
+`ln((count[b]+1)/(N+256))`. Recompute the trailing little-endian u64
+FNV-1a over bytes preceding the checksum (offset basis
+`0xcbf29ce484222325`, prime `0x100000001b3`). For the frozen arm,
+build a scratch copy with only the `model.bias` update loop removed
+from `src/train.rs`; use unchanged code to score all arms.
+Verify the fixed bias bytes at each scored checkpoint and compare
+full evaluation against a softmax of the stored bias alone and the
+fit-only bigram above. The standard arm matched the earlier
+checkpoints byte for byte. Timing uses cumulative child user plus
+system CPU on one logical core, with a warm-up and rotating arm
+order; it is not a replicated speed benchmark.
+
+Next test whether a longer **fit prefix** improves over each
+model's own bias when total bytes processed are matched (more unique
+bytes versus more passes), without changing width, routing or the
+held-out blocks. The older 128 KiB result also used a narrower
+model and a different routing schedule, so it does not settle this.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
