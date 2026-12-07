@@ -1503,6 +1503,80 @@ bytes versus more passes), without changing width, routing or the
 held-out blocks. The older 128 KiB result also used a narrower
 model and a different routing schedule, so it does not settle this.
 
+#### More unique fit bytes versus more passes at the same budget
+
+The short fit produced very little gain over the learned byte bias,
+even when the bias began near its fitted value. Test whether more
+unique text helps the context channel without increasing the number
+of training bytes seen. Compare the first 32,779 Shakespeare bytes
+for 8 and 16 passes against the first 131,116 Shakespeare bytes for
+2 and 4 passes. Both arms see 262,232 and 524,464 bytes at the scored
+checkpoints. In each seed they start from the same v3 checkpoint,
+including router, recurrent weights and zero bias. No held-out
+scores are used to select a checkpoint.
+
+| Bytes seen | Held-out author | Short full | Long full | Short own-bias gain | Long own-bias gain |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 262,232 | Shakespeare | 4.980465 | 4.976899 | 0.000322 | 0.000330 |
+| 262,232 | Austen | 4.815591 | 4.821762 | 0.000353 | 0.000365 |
+| 524,464 | Shakespeare | 4.889759 | 4.884883 | 0.000576 | 0.000591 |
+| 524,464 | Austen | 4.759613 | 4.767894 | 0.000620 | 0.000639 |
+
+Loss is in bits per byte; entries average three seeds and two
+16 KiB excerpts per author. At the final budget the longer arm's
+full loss changes by -0.00488 BPB on Shakespeare and +0.00828 on
+Austen (long minus short, so positive is worse). Its gain over
+its own global bias changes by +0.000017 BPB on average
+(range -0.000001 to +0.000030). Keeping only the preceding byte
+and resetting the rest of the session before each prediction costs
+0.000150 BPB in the short arm and 0.000169 in the long arm on
+average. This reset also removes routing and surprise history, so
+it is not a selective measure of recurrent memory alone.
+
+Each frozen count reference uses only its arm's fit prefix:
+
+| Held-out author | Short unigram | Long unigram | Short bigram | Long bigram |
+| --- | ---: | ---: | ---: | ---: |
+| Shakespeare | 4.79246 | 4.78067 | 3.86522 | 3.88060 |
+| Austen | 4.79324 | 4.84717 | 4.15763 | 4.23748 |
+
+The matching-prefix bigram beats every final model/excerpt/seed
+pair (24/24) by 0.520–1.077 BPB. The bigram gap is smaller for the
+long arm, but its count baseline is worse on both authors. The
+longer prefix has different byte and transition frequencies, not
+just more observations of the same distribution. At an equal number of seen bytes, this
+particular text expansion did not materially improve context gain.
+The test does not rule out gains from a different corpus, corpus
+ordering or more optimization. The seeds share the same texts.
+
+Median final training CPU costs were 12.21 s short and 11.99 s
+long. Long and short have four versus sixteen file starts and
+16,392 versus 16,400 optimizer windows (one partial window per
+pass). CPU totals include different numbers of checkpoint saves and
+are descriptive, not a separate matched-time performance claim.
+
+**Reproduce:** Use base `0982cb0`, Rust 1.85.0 release, seeds
+73/101/199 and the previous default 8×32, two-active,
+32-byte chunk and routing interval. Use the pinned Shakespeare and
+Austen sources and held-out blocks 33/55 and 14/34 respectively.
+Take the literal prefixes described above, using the shorter
+prefix as the start of the longer one. Train at .04, each pass a
+separate CLI invocation that loads the last checkpoint and writes
+a new one. Score frozen with `context_reset` (no `--once`); use
+`reset_every=0` for full. Check that the trained-byte counter and
+v3 checksum match and that the short arm reproduces the archived
+same-seed checkpoints at epochs 8 and 15 byte for byte. Score the
+same excerpt against the checkpoint's static bias softmax and the
+add-one unigram and smoothed bigram independently fitted to each
+prefix by the formulas above. Child user plus system CPU is
+accumulated per training arm on one pinned logical core, in
+alternating order after warm-up; this includes loading and saving.
+
+Next, keep the sequence features fixed and test how much held-out
+loss a separately fitted readout can recover from them. Compare
+against the byte-only baselines and a previous-byte-only control
+so a better readout cannot be mistaken for longer memory.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
