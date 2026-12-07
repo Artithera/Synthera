@@ -230,3 +230,6 @@ fn delayed_cue_relay_cut_report() {
         }
     }
 }
+
+#[path = "forced/swap.rs"]
+mod swap;
