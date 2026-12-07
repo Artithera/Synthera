@@ -1755,6 +1755,51 @@ In `REPLAY_SCORE`, the label names state policy first and route
 donor second. The benchmark is ignored by default; a synthetic
 matched-route test runs in ordinary CI. No production change.
 
+#### Do frozen features improve a fixed bigram?
+
+Reuse the four matched-route arms above. Replace each probe's
+unigram intercept with the log probability from the same frozen,
+fit-only smoothed bigram used as its comparator. The learned
+linear residual starts at zero and changes only fit-observed
+output rows; all 256 bytes still normalize, including the
+predecessor-specific probability mass of unseen targets. START
+and unseen predecessors use unigram backoff. Verify zero
+residual agrees with the exact bigram on fit and holdout streams
+within 0.00001 BPB. Keep the checkpoints, donor routes, fit-only
+feature scale, shuffled order, optimizer and eight fit passes
+unchanged. No held-out row adjusts or selects a weight.
+
+| Held-out author | Retained / stream routes | Reset / stream routes | Retained / reset routes | Reset / reset routes | Frozen bigram |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shakespeare | 4.76503 | 4.30128 | 5.46264 | 4.32837 | 3.86522 |
+| Austen | 5.01642 | 4.53087 | 5.58564 | 4.56688 | 4.15763 |
+
+Values are BPB, averaged over three seeds and two held-out
+excerpts for each author. None of the 48 fitted residual
+comparisons beats the zero-residual bigram. The best average arm
+(reset state with streaming donor routes) still loses by
+0.40465 BPB (paired range 0.35507–0.44372). Across all 12
+seed/arm combinations, the final residual also worsens the
+fit-prefix score relative to its 3.44260 BPB initialization. The
+mean fit penalties by table arm are 0.36003, 0.26839, 0.98041
+and 0.37837 BPB respectively.
+
+This rejects the tested fixed-solver readout as an improvement
+over the bigram, but does not show that the features contain no
+predictive information. Because even fit loss worsens, the earlier
+unigram-probe optimizer is not a fair test of the best attainable
+residual. A lower-variance fit or a dev-selected shrinkage path
+that includes zero is the next discriminating test. It should
+use a separate development block for selection and leave all
+four final holdouts untouched.
+
+**Reproduce:** Use the preceding ordered route replay command with
+`SYNTHERA_PROBE_BIGRAM=1`. It adds `RESIDUAL_FIT` and
+`RESIDUAL_SCORE` rows. The default replay mode reproduces all
+48 earlier score rows at the printed precision. A synthetic
+test checks conditional probabilities and normalization at
+initialization and after fitting. No production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

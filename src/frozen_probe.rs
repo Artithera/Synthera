@@ -165,13 +165,16 @@ impl RefCounts {
         }
     }
     fn bigram(&self, e: &Example) -> f64 {
-        let u = self.unigram[e.target as usize];
-        if e.previous == START {
+        self.bigram_probability(e.previous, e.target as usize)
+    }
+
+    fn bigram_probability(&self, previous: u16, target: usize) -> f64 {
+        let u = self.unigram[target];
+        if previous == START {
             u
         } else {
-            let a = e.previous as usize;
-            (f64::from(self.counts[a][e.target as usize]) + 16.0 * u)
-                / (f64::from(self.previous[a]) + 16.0)
+            let a = previous as usize;
+            (f64::from(self.counts[a][target]) + 16.0 * u) / (f64::from(self.previous[a]) + 16.0)
         }
     }
 }
@@ -186,28 +189,63 @@ fn dot(w: &[f32], x: &[f32; WIDTH]) -> f32 {
     acc.into_iter().sum()
 }
 
+struct PriorRow {
+    logp: [f32; VOCAB],
+    missing_mass: f32,
+}
+
+impl PriorRow {
+    fn new(reference: &RefCounts, probabilities: [f64; VOCAB]) -> Self {
+        // Fit-unseen targets all have the same smoothed probability in a row:
+        // no unigram or bigram observations. That value is also the row minimum.
+        let minimum = probabilities.iter().copied().fold(f64::INFINITY, f64::min);
+        Self {
+            logp: probabilities.map(|p| p.ln() as f32),
+            missing_mass: ((VOCAB - reference.classes.len()) as f64 * minimum) as f32,
+        }
+    }
+}
+
 struct Probe<'a> {
     reference: &'a RefCounts,
     weights: Vec<f32>,
-    bias: [f32; VOCAB],
-    missing_mass: f32,
+    prior: Vec<PriorRow>,
 }
 impl<'a> Probe<'a> {
     fn new(reference: &'a RefCounts) -> Self {
+        Self::with_prior(reference, false)
+    }
+
+    fn with_prior(reference: &'a RefCounts, bigram: bool) -> Self {
+        let prior = if bigram {
+            (0..=START)
+                .map(|previous| {
+                    PriorRow::new(
+                        reference,
+                        std::array::from_fn(|b| reference.bigram_probability(previous, b)),
+                    )
+                })
+                .collect()
+        } else {
+            vec![PriorRow::new(reference, reference.unigram)]
+        };
         Self {
             reference,
             weights: vec![0.0; reference.classes.len() * INPUTS],
-            bias: reference.unigram.map(|p| p.ln() as f32),
-            missing_mass: ((VOCAB - reference.classes.len()) as f64
-                * reference
-                    .unigram
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min)) as f32,
+            prior,
         }
     }
 
+    fn prior_row(&self, previous: u16) -> &PriorRow {
+        &self.prior[if self.prior.len() == 1 {
+            0
+        } else {
+            previous as usize
+        }]
+    }
+
     fn distribution(&self, e: &Example, p: &mut [f32; VOCAB]) -> f32 {
+        let prior = self.prior_row(e.previous);
         let mut largest = f32::NEG_INFINITY;
         for ((row, &class), v) in self
             .weights
@@ -215,14 +253,14 @@ impl<'a> Probe<'a> {
             .zip(&self.reference.classes)
             .zip(&mut *p)
         {
-            let mut logit = self.bias[class];
+            let mut logit = prior.logp[class];
             for (&g, x) in e.group.iter().zip(&e.feature) {
                 logit += dot(&row[g * WIDTH..][..WIDTH], x);
             }
             *v = logit;
             largest = largest.max(logit);
         }
-        let mut sum = self.missing_mass * (-largest).exp();
+        let mut sum = prior.missing_mass * (-largest).exp();
         let fitted = &mut p[..self.reference.classes.len()];
         for v in &mut *fitted {
             *v = (*v - largest).exp();
@@ -298,7 +336,8 @@ impl<'a> Probe<'a> {
                 .binary_search(&(e.target as usize))
                 .map(|y| -f64::from(p[y]).log2())
                 .unwrap_or_else(|_| {
-                    f64::from(log_z - self.bias[e.target as usize]) / std::f64::consts::LN_2
+                    let fixed_logp = self.prior_row(e.previous).logp[e.target as usize];
+                    f64::from(log_z - fixed_logp) / std::f64::consts::LN_2
                 });
             let terms = [
                 prob_loss,
@@ -440,6 +479,15 @@ fn replay_ordered_groups_probe() {
     let root = Path::new(&root);
     let (fit, heldouts) = probe_inputs(root);
     let reference = RefCounts::new(&fit);
+    let residual = env::var_os("SYNTHERA_PROBE_BIGRAM").is_some();
+    let baseline = if residual { 3 } else { 2 };
+    let exact_reference = residual.then(|| Probe::with_prior(&reference, true));
+    let arm_names = [
+        "stream-stream",
+        "reset-stream",
+        "stream-reset",
+        "reset-reset",
+    ];
     for seed in [73, 101, 199] {
         let model = Model::load(&root.join(format!("{seed}.synthera"))).unwrap();
         assert_eq!(model.config.seed, seed);
@@ -449,30 +497,38 @@ fn replay_ordered_groups_probe() {
         let rms = common_rms(&fitted[0], &fitted[3]);
         let heads: Vec<_> = fitted
             .iter_mut()
-            .map(|es| {
+            .zip(arm_names)
+            .map(|(es, name)| {
                 normalize(es, &rms);
-                let mut probe = Probe::new(&reference);
+                let mut probe = Probe::with_prior(&reference, residual);
                 let init = probe.scores(es);
-                assert!((init[0] - init[2]).abs() < 0.00001);
+                assert!((init[0] - init[baseline]).abs() < 0.00001);
                 probe.fit(es, true);
+                if residual {
+                    println!(
+                        "RESIDUAL_FIT,{seed},{name},{:.8},{:.8}",
+                        init[baseline],
+                        probe.scores(es)[0]
+                    );
+                }
                 probe
             })
             .collect();
         for (heldout, bytes) in &heldouts {
             let streams = crossed_routes(&model, bytes);
-            for ((name, mut es), probe) in [
-                "stream-stream",
-                "reset-stream",
-                "stream-reset",
-                "reset-reset",
-            ]
-            .into_iter()
-            .zip(streams)
-            .zip(&heads)
-            {
+            for ((name, mut es), probe) in arm_names.into_iter().zip(streams).zip(&heads) {
                 normalize(&mut es, &rms);
+                if let Some(p) = &exact_reference {
+                    let init = p.scores(&es);
+                    assert!((init[0] - init[3]).abs() < 0.00001);
+                }
                 let [probe, original, unigram, bigram] = probe.scores(&es);
-                println!("REPLAY_SCORE,{seed},{name},{heldout},{probe:.8},{original:.8},{unigram:.8},{bigram:.8}");
+                let tag = if residual {
+                    "RESIDUAL_SCORE"
+                } else {
+                    "REPLAY_SCORE"
+                };
+                println!("{tag},{seed},{name},{heldout},{probe:.8},{original:.8},{unigram:.8},{bigram:.8}");
             }
         }
     }
@@ -521,4 +577,41 @@ fn probe_learns_a_simple_feature_with_unobserved_classes() {
     assert!(p.scores(&features)[0] + 0.25 < initial);
     features[0].target = b'c';
     assert!(p.scores(&features[..1])[0].is_finite());
+}
+
+#[test]
+fn bigram_probe_starts_at_reference_and_preserves_total_mass() {
+    let reference = RefCounts::new(b"aabbaaabba");
+    let mut probe = Probe::with_prior(&reference, true);
+    let mut e = Example {
+        group: [0, 1],
+        feature: [[0.25; WIDTH]; ACTIVE],
+        previous: START,
+        target: b'a',
+        original_p: 1.0 / VOCAB as f32,
+    };
+    let mut p = [0.0; VOCAB];
+    for trained in [false, true] {
+        if trained {
+            probe.fit(std::slice::from_ref(&e), true);
+        }
+        for previous in [START, b'a'.into(), b'c'.into()] {
+            e.previous = previous;
+            let log_z = probe.distribution(&e, &mut p);
+            let fixed = probe.prior_row(previous);
+            let mut sum = 0.0;
+            for target in 0..VOCAB {
+                let prob = match reference.classes.binary_search(&target) {
+                    Ok(y) => p[y],
+                    Err(_) => (fixed.logp[target] - log_z).exp(),
+                };
+                sum += f64::from(prob);
+                if !trained {
+                    let expected = reference.bigram_probability(previous, target);
+                    assert!((f64::from(prob) - expected).abs() < 0.000001);
+                }
+            }
+            assert!((sum - 1.0).abs() < 0.000001);
+        }
+    }
 }
