@@ -2192,6 +2192,53 @@ About 4.3 seconds on one cloud CPU after compilation. A repeat
 matched all 72 probe rows and 108 route-stratum rows. Native
 interval-64 controls matched the earlier fully trained benchmark.
 
+#### What happens when the group really changes?
+
+Keep each trained interval-64 checkpoint frozen. Force the group
+on every evaluation step using the usual recurrence and learned
+gains. All arms start in the checkpoint's normal group, with the
+same input and cue pairs. At the halfway step, either stay put,
+take one step in the other group, or take a long detour in the
+other group. The two long-detour arms see identical histories
+until the reply, where one returns and one stays. Check the
+observed group and switch count on every episode.
+
+| At lag 33 | Native bits / accuracy | Fitted probe bits / accuracy |
+| --- | ---: | ---: |
+| Fixed control | 0.04166 / 99.48% | 0.04233 / 99.48% |
+| One-step detour, then return | 0.20823 / 95.83% | 0.13527 / 95.83% |
+| Long detour, return at reply | 0.04059 / 99.61% | 0.04634 / 99.61% |
+| Long detour, reply in other group | 1.01887 / 50.00% | 0.97489 / 65.36% |
+
+Means over seeds 73, 101 and 199 using the same test pairs.
+The native head was at chance in the other group at lags 5, 17
+and 33 in every seed. The held-out fitted probe decoded some
+cue information there: 98.96% at lag 5 (filler strings can
+overlap model training), 82.55% at lag 17 and 65.36% at lag 33.
+Probe fits use paired suffixes, a shared fit-only scale and
+dev step selection. Reset uses the very same reply group
+without any history and returns both accuracies to 50%.
+
+Recall survived the long detour when read back from the
+original group. The other group carried weaker decodable
+information, but its native head did not use it on this task.
+A single-step detour also hurt seed 199 at long lags, so the
+effect is not a simple function of time spent away. These
+checkpoints were not trained with forced switches, and this
+test does not isolate the route of the transferred signal.
+Next check whether clearing the shared relay at the switch
+reduces the cue signal in the receiving group.
+
+```bash
+cargo test --release --locked --lib delayed_cue_forced_switch_report -- --ignored --nocapture
+```
+
+About 2.4 seconds on one cloud CPU after compilation. All 72
+score rows repeated exactly; all 180 earlier interval and
+switch-audit rows reproduced as well. The forced-fixed arm
+matched ordinary native scoring. The override is compiled only
+for tests.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
