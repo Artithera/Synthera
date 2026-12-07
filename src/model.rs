@@ -453,6 +453,31 @@ impl Model {
         trace.target = target;
         trace
     }
+    /// Research-only override: control hard selection, not group gains or dynamics.
+    #[cfg(test)]
+    pub(crate) fn trace_on_group(
+        &self,
+        session: &mut Session,
+        input: u16,
+        target: u8,
+        group: usize,
+    ) -> Trace {
+        assert_eq!(self.config.active, 1);
+        assert!(group < self.config.groups);
+        session.selected.clear();
+        session.selected.push(group);
+        session.energy_width = 0;
+        let mut trace = evolve::<true, _>(
+            &self.config,
+            &self.router,
+            &self.bias,
+            session,
+            input,
+            |i| &self.groups[i],
+        );
+        trace.target = target;
+        trace
+    }
 }
 
 /// Only router, output bias, recurrent state and at most cache_groups group blocks

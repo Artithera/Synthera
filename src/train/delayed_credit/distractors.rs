@@ -260,7 +260,10 @@ fn cue_vector(model: &Model, cue: u8, suffix: &[u8], retain: bool) -> (CueVector
     }
     // The synthetic target is constant: neither the reply nor the class is
     // revealed to inference until the feature vector has been extracted.
-    let trace = model.trace(&mut state, input, b'0');
+    cue_trace_vector(model.trace(&mut state, input, b'0'))
+}
+
+fn cue_trace_vector(trace: Trace) -> (CueVector, f64) {
     let mut x = [0.0; CUE_FEATURES];
     for cell in trace.cells {
         let base = cell.index * 8;
@@ -371,8 +374,30 @@ fn delayed_cue_learned_reservoir_probe() {
 }
 
 fn report_cue_probe(seed: u64, lag: usize, arms: &[(&str, &str, &Model, bool)], tag: &str) {
+    let labels: Vec<_> = arms
+        .iter()
+        .map(|&(name, state, _, retain)| (name, state, retain))
+        .collect();
+    report_cue_probe_impl(
+        seed,
+        lag,
+        &labels,
+        tag,
+        |i, patterns| cue_examples(arms[i].2, patterns, arms[i].3),
+        |i, patterns| arms[i].3.then(|| score(arms[i].2, patterns)),
+    );
+}
+
+fn report_cue_probe_impl(
+    seed: u64,
+    lag: usize,
+    arms: &[(&str, &str, bool)],
+    tag: &str,
+    examples: impl Fn(usize, &[Vec<u8>]) -> Vec<(CueVector, f64)>,
+    native_check: impl Fn(usize, &[Vec<u8>]) -> Option<(f64, f64)>,
+) {
     let [fit, dev, test_patterns] = cue_parts(lag - 2);
-    let fit_rows: Vec<_> = arms.iter().map(|a| cue_examples(a.2, &fit, a.3)).collect();
+    let fit_rows: Vec<_> = (0..arms.len()).map(|i| examples(i, &fit)).collect();
     let means: Vec<CueVector> = fit_rows
         .iter()
         .map(|rows| {
@@ -389,16 +414,18 @@ fn report_cue_probe(seed: u64, lag: usize, arms: &[(&str, &str, &Model, bool)], 
             .sqrt()
             .max(1e-4)
     });
-    for ((&(weight, state, model, retain), fit), center) in arms.iter().zip(&fit_rows).zip(means) {
+    for (i, ((&(weight, state, retain), fit), center)) in
+        arms.iter().zip(&fit_rows).zip(means).enumerate()
+    {
         let features = |rows: &[(CueVector, f64)]| -> Vec<CueVector> {
             rows.iter()
                 .map(|(x, _)| std::array::from_fn(|j| (x[j] - center[j]) / scale[j]))
                 .collect()
         };
         let fit = features(fit);
-        let dev = features(&cue_examples(model, &dev, retain));
+        let dev = features(&examples(i, &dev));
         let (w, step, dev_bits) = select_cue_head(&fit, &dev);
-        let raw = cue_examples(model, &test_patterns, retain);
+        let raw = examples(i, &test_patterns);
         let test = features(&raw);
         let (bits, acc) = mean_cue_score(test.iter().map(|x| cue_dot(&w, x)), test.len());
         let (native_bits, native_acc) = mean_cue_score(
@@ -408,11 +435,11 @@ fn report_cue_probe(seed: u64, lag: usize, arms: &[(&str, &str, &Model, bool)], 
             }),
             raw.len(),
         );
-        if retain {
-            let (bits_check, acc_check) = score(model, &test_patterns);
+        if let Some((bits_check, acc_check)) = native_check(i, &test_patterns) {
             assert!((native_bits - bits_check).abs() < 1e-9);
             assert_eq!(native_acc, acc_check);
-        } else {
+        }
+        if !retain {
             assert_eq!(step, 0);
             assert!(raw.chunks_exact(2).all(|pair| pair[0] == pair[1]));
         }
@@ -1003,3 +1030,6 @@ fn delayed_cue_routing_interval_report() {
         }
     }
 }
+
+#[path = "distractors/forced.rs"]
+mod forced;
