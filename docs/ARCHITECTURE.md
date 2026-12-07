@@ -1910,6 +1910,58 @@ The benchmark took 34 seconds on one cloud CPU, excluding
 compilation. The ordinary suite checks exact smoothing,
 fall-back behavior and normalization after a nonzero residual.
 
+#### Does delayed-cue training add information beyond the untrained state?
+
+Compare the same seeded initial and trained checkpoints on the
+[delayed cue task](../src/train/delayed_credit/distractors.rs).
+Train the second checkpoint on 8,192 lag-2 episodes followed by
+8,192 lag-5 episodes with mixed punctuation and competing cue
+letters. Both replies get exactly the same suffix for each
+filler string. The correct class depends only on the initial
+cue, not on the latest A/B in the filler or any suffix-only
+n-gram. Score the conditional reply (0 or 1) before observing
+it. For the no-history control, start a fresh session on the
+same final query byte.
+
+Use a separate linear logistic readout of the final gain-weighted
+voltages, zero-filled for inactive groups. Fit on balanced
+cue pairs with checkpoint-specific fit means and a shared
+fit-only RMS scale. The dev split selects 0, 8, 32 or 128
+full-batch steps (rate .2; L2 .01; zero is the 1-bit null).
+Filler strings are distinct across readout fit, dev and test.
+The model could have seen the lag-5 fillers in training; lags
+17 and 33 use longer sequences than any model training episode.
+
+| Cue-to-reply steps | Initialized, probe bits | Trained, probe bits | Trained, native bits | Trained, native accuracy |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 0.79916 | 0.01093 | 0.01495 | 100.00% |
+| 17 | 0.99062 | 0.01909 | 0.02437 | 99.87% |
+| 33 | 0.99902 | 0.03771 | 0.04166 | 99.48% |
+
+Rows show seed means (73, 101, 199), with 16 filler pairs per
+seed at lag 5 and 128 each at lags 17 and 33. In all nine
+seed/lag comparisons, the trained probe beat its initialized
+counterpart. At lag 33, paired gains were 0.90029–0.99206
+bits per reply. Initialized native accuracy averaged 50.00%
+at lag 33; resetting either checkpoint's session returned the
+probe to exactly 1 bit and 50% at every lag. Native scores
+for retained state match the existing delayed-cue evaluator.
+
+Training the checkpoint made the cue much more recoverable
+under matched suffixes, and the native head could read it.
+This is a two-choice synthetic task with one relevant initial
+cue. It does not isolate which learned parameter changes mediate
+the gain, prove flexible memory updates or improve measured
+text BPB. No production changes.
+
+```bash
+cargo test --release --locked --lib delayed_cue_learned_reservoir_probe -- --ignored --nocapture
+```
+
+The benchmark takes about two seconds on one cloud CPU, excluding
+compilation. A regular test checks disjoint filler splits and
+verifies that resetting yields identical features for both cues.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
