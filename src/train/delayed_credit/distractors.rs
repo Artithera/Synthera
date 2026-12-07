@@ -717,3 +717,165 @@ fn delayed_cue_router_graft_report() {
         }
     }
 }
+
+fn start_group(model: &Model) -> (usize, u32) {
+    let trace = model.trace(&mut model.session(), START, b'A');
+    assert_eq!(trace.cells.len(), 1);
+    (trace.cells[0].index, trace.cells[0].gain.to_bits())
+}
+
+fn split_start_router(recipient: &Model, donor: &Model) -> [Model; 6] {
+    assert_eq!(recipient.config, donor.config);
+    assert_eq!(recipient.routing_interval(), donor.routing_interval());
+    assert_eq!((recipient.config.groups, recipient.config.active), (2, 1));
+    let split = usize::from(START) * 2;
+    let r = &recipient.router[split..split + 2];
+    let d = &donor.router[split..split + 2];
+    let (r_group, r_gain) = start_group(recipient);
+    let (d_group, d_gain) = start_group(donor);
+
+    let mut start_only = recipient.clone();
+    start_only.router[split..split + 2].copy_from_slice(d);
+    let mut bytes_only = recipient.clone();
+    bytes_only.router[..split].copy_from_slice(&donor.router[..split]);
+    let all = cue_router_graft(recipient, donor);
+
+    // Lower only the loser if necessary, keeping the desired winner's
+    // logit unchanged. Hence the active START gain is known, not fitted.
+    let enforce = |router: &mut [f32], winner: usize| {
+        let loser = 1 - winner;
+        if router[split + loser] >= router[split + winner] {
+            router[split + loser] = router[split + winner] - 1.0;
+        }
+    };
+    let mut choice_only = recipient.clone();
+    enforce(&mut choice_only.router, d_group);
+
+    let mut gain_only = recipient.clone();
+    gain_only.router[split + r_group] = d[r_group];
+    enforce(&mut gain_only.router, r_group);
+
+    assert_eq!(start_group(&start_only), (d_group, d_gain));
+    assert_eq!(start_group(&all), (d_group, d_gain));
+    assert_eq!(start_group(&bytes_only), (r_group, r_gain));
+    assert_eq!(start_group(&choice_only).0, d_group);
+    assert!(exact(
+        &choice_only.router[split + d_group..split + d_group + 1],
+        &r[d_group..d_group + 1]
+    ));
+    assert_eq!(start_group(&gain_only).0, r_group);
+    assert!(exact(
+        &gain_only.router[split + r_group..split + r_group + 1],
+        &d[r_group..r_group + 1]
+    ));
+    for arm in [&start_only, &choice_only, &gain_only] {
+        assert!(exact(&arm.router[..split], &recipient.router[..split]));
+    }
+    assert!(exact(&bytes_only.router[..split], &donor.router[..split]));
+    assert!(exact(&bytes_only.router[split..], r));
+    [
+        recipient.clone(),
+        start_only,
+        bytes_only,
+        all,
+        choice_only,
+        gain_only,
+    ]
+}
+
+fn audit_cue_route(model: &Model, suffix: &[u8]) {
+    let (group, gain) = start_group(model);
+    let mut session = model.session();
+    let mut input = START;
+    for target in std::iter::once(b'A')
+        .chain(suffix.iter().copied())
+        .chain([b'?', b'0'])
+    {
+        let trace = model.trace(&mut session, input, target);
+        assert_eq!(trace.cells.len(), 1);
+        assert_eq!(trace.cells[0].index, group);
+        if input == START {
+            assert_eq!(trace.cells[0].gain.to_bits(), gain);
+        }
+        session.observe(&trace.probabilities, target);
+        input = u16::from(target);
+    }
+}
+
+#[test]
+fn split_router_can_change_group_without_copying_its_start_logit() {
+    let recipient = model(73);
+    let winner = start_group(&recipient).0;
+    let mut donor = recipient.clone();
+    let i = usize::from(START) * 2;
+    donor.router[i + (1 - winner)] = 2.0;
+    donor.router[i + winner] = -2.0;
+    donor.router[b'A' as usize * 2] = 0.5;
+    let [_, start, bytes, all, choice, gain] = split_start_router(&recipient, &donor);
+    assert_eq!(start_group(&choice).0, 1 - winner);
+    assert_ne!(start_group(&choice).1, start_group(&start).1);
+    assert_eq!(start_group(&gain).0, winner);
+    assert_ne!(start_group(&gain).1, start_group(&recipient).1);
+    assert!(exact(&all.router, &donor.router));
+    assert!(exact(&bytes.router[..i], &donor.router[..i]));
+    for arm in [start, bytes, all, choice, gain] {
+        audit_cue_route(&arm, b",A.B");
+    }
+}
+
+#[test]
+#[ignore = "matched START vs later router gain ablation; run explicitly in release mode"]
+fn delayed_cue_router_start_split() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let groups = train_cue_arm(&initial, &warm, &continuation, seed, Some(Freeze::Router));
+        let full = train_cue_arm(&initial, &warm, &continuation, seed, None);
+        let into_groups = split_start_router(&groups, &full);
+        let into_full = split_start_router(&full, &groups);
+        let checkpoints = [
+            (
+                "groups-base",
+                "groups-start",
+                "groups-bytes",
+                "groups-all",
+                "groups-choice",
+                "groups-gain",
+                &into_groups,
+            ),
+            (
+                "full-base",
+                "full-start",
+                "full-bytes",
+                "full-all",
+                "full-choice",
+                "full-gain",
+                &into_full,
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(a, b, c, d, e, f, models)| [a, b, c, d, e, f].into_iter().zip(models))
+        .collect::<Vec<_>>();
+        for (name, model) in &checkpoints {
+            let (group, gain) = start_group(model);
+            audit_cue_route(model, &filler(&mut (seed + 12_000), 31, WITH_CUES));
+            println!(
+                "START_ROUTE,{seed},{name},{group},{:.8}",
+                f32::from_bits(gain)
+            );
+        }
+        for lag in [5, 17, 33] {
+            assert!(lag < 64);
+            let arms: Vec<_> = [true, false]
+                .into_iter()
+                .flat_map(|retain| {
+                    checkpoints.iter().map(move |&(name, model)| {
+                        (name, if retain { "retain" } else { "reset" }, model, retain)
+                    })
+                })
+                .collect();
+            report_cue_probe(seed, lag, &arms, "START_SPLIT");
+        }
+    }
+}

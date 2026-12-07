@@ -2100,6 +2100,50 @@ About 3.6 seconds on one cloud CPU after compilation. A repeat
 matched all 72 rows, the prior factorial matched all 72 rows,
 and the original arms' native scores matched the prior factorial.
 
+#### Was the swap failure a wrong group or a different gain?
+
+Split the router transplant into the START row and all byte rows and
+evaluate the same checkpoints and cue pairs as above. With a 64-step
+interval, each episode uses one group from START to reply; a traced
+31-filler episode verifies this for every arm. Byte rows can still
+alter gains on later steps. For a choice-only control, force the
+donor's START winner by changing only the losing logit if needed.
+The new winner uses its own recipient START logit. For a gain-only
+control, copy the donor logit for the recipient winner and keep that
+group selected. Neither control copies later byte rows.
+
+| Fully trained recipient at lag 33 | Original | Donor group choice only | Donor START gain only | Donor byte rows only |
+| ---: | ---: | ---: | ---: | ---: |
+| Seed 73 | 0.00897 / 100.00% | 1.00174 / 50.00% | 0.00897 / 100.00% | 0.09712 / 100.00% |
+| Seed 101 | 0.00720 / 100.00% | 0.00720 / 100.00% | 0.00720 / 100.00% | 0.09077 / 100.00% |
+| Seed 199 | 0.10881 / 98.44% | 1.03888 / 50.00% | 0.10881 / 98.44% | 0.22529 / 98.44% |
+
+Cells show native conditional bits per reply and accuracy. Seed 73
+switched from group 0 to 1 and seed 199 switched from group 1 to 0;
+seed 101 kept group 0. The choice-only control reproduced the whole
+START-row swap within 0.000001 native bits per reply in all 18
+seed/lag/recipient comparisons. Changing only START gain matched
+original accuracy in all 18 and changed native loss by less than
+0.000001 bits. Swapping byte rows changed confidence but not
+accuracy in these comparisons. At lag 33, the separately fitted
+probe also rose to about 1 bit when the choice changed in either
+fully trained seed. All reset controls lost the cue signal.
+
+In this fixed-route synthetic task, the route swap erased recall
+because it changed which group processed the episode, not because
+it copied different gains. This doesn't show that gain is irrelevant
+to training, or that one-group retention transfers to streams that
+reselect groups mid-episode. Next test matched training with shorter
+routing intervals and measure both recall and actual route changes.
+
+```bash
+cargo test --release --locked --lib delayed_cue_router_start_split -- --ignored --nocapture
+```
+
+About 6.1 seconds on one cloud CPU after compilation. The repeat
+matched all 216 score rows and 36 route records; the earlier
+whole-router comparison also reproduced all 72 rows.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
