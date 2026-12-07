@@ -203,3 +203,209 @@ fn delayed_plasticity_report() {
         }
     }
 }
+
+const CUE_FEATURES: usize = 16;
+type CueVector = [f64; CUE_FEATURES];
+
+fn cue_parts(size: usize) -> [Vec<Vec<u8>>; 3] {
+    assert!(size == 3 || size >= 5);
+    // Distinct filler strings, not just different RNG draws. For the small
+    // lag-5 alphabet this uses all 64 possible strings exactly once.
+    let [fit, dev, test] = if size == 3 {
+        [32, 16, 16]
+    } else {
+        [128, 64, 128]
+    };
+    let mut rng = 1_941_313 + size as u64;
+    let mut seen = std::collections::BTreeSet::new();
+    [fit, dev, test].map(|count| {
+        std::iter::from_fn(|| loop {
+            let bytes = filler(&mut rng, size, WITH_CUES);
+            if seen.insert(bytes.clone()) {
+                return Some(bytes);
+            }
+        })
+        .take(count)
+        .collect()
+    })
+}
+
+fn cue_vector(model: &Model, cue: u8, suffix: &[u8], retain: bool) -> (CueVector, f64) {
+    assert_eq!(
+        (model.config.groups, model.config.width, model.config.active),
+        (2, 8, 1)
+    );
+    let mut state = model.session();
+    let mut input = u16::from(b'?');
+    if retain {
+        input = START;
+        for seen in std::iter::once(b'A' + cue)
+            .chain(suffix.iter().copied())
+            .chain([b'?'])
+        {
+            let p = model.predict(&mut state, input);
+            state.observe(&p, seen);
+            input = seen.into();
+        }
+    }
+    // The synthetic target is constant: neither the reply nor the class is
+    // revealed to inference until the feature vector has been extracted.
+    let trace = model.trace(&mut state, input, b'0');
+    let mut x = [0.0; CUE_FEATURES];
+    for cell in trace.cells {
+        let base = cell.index * 8;
+        for (value, v) in x[base..base + 8].iter_mut().zip(cell.new_v) {
+            *value = f64::from(v) * f64::from(cell.gain);
+        }
+    }
+    let p0 = f64::from(trace.probabilities[b'0' as usize]);
+    let p1 = f64::from(trace.probabilities[b'1' as usize]);
+    (x, if p0 + p1 > 0.0 { p1 / (p0 + p1) } else { 0.5 })
+}
+
+fn cue_examples(model: &Model, patterns: &[Vec<u8>], retain: bool) -> Vec<(CueVector, f64)> {
+    patterns
+        .iter()
+        .flat_map(|pattern| (0..=1).map(move |cue| cue_vector(model, cue, pattern, retain)))
+        .collect()
+}
+
+fn cue_score(logit: f64, cue: usize) -> (f64, f64) {
+    let signed = if cue == 1 { logit } else { -logit };
+    let bits = ((-signed).max(0.0) + (-signed.abs()).exp().ln_1p()) / std::f64::consts::LN_2;
+    let accuracy = if signed > 0.0 {
+        1.0
+    } else if signed < 0.0 {
+        0.0
+    } else {
+        0.5
+    };
+    (bits, accuracy)
+}
+
+fn cue_dot(w: &CueVector, x: &CueVector) -> f64 {
+    w.iter().zip(x).map(|(a, b)| a * b).sum()
+}
+
+fn mean_cue_score(logits: impl Iterator<Item = f64>, n: usize) -> (f64, f64) {
+    let (bits, correct) = logits
+        .enumerate()
+        .map(|(i, z)| cue_score(z, i % 2))
+        .fold((0.0, 0.0), |(a, b), (c, d)| (a + c, b + d));
+    (bits / n as f64, correct / n as f64)
+}
+
+fn select_cue_head(fit: &[CueVector], dev: &[CueVector]) -> (CueVector, usize, f64) {
+    let mut w = [0.0; CUE_FEATURES];
+    let mut best = (w, 0, 1.0);
+    for step in 1..=128 {
+        let mut g = [0.0; CUE_FEATURES];
+        for (i, x) in fit.iter().enumerate() {
+            let z = cue_dot(&w, x);
+            let error = 1.0 / (1.0 + (-z).exp()) - (i % 2) as f64;
+            for (grad, v) in g.iter_mut().zip(x) {
+                *grad += error * v;
+            }
+        }
+        for (weight, grad) in w.iter_mut().zip(g) {
+            *weight -= 0.2 * (grad / fit.len() as f64 + 0.01 * *weight);
+        }
+        if [8, 32, 128].contains(&step) {
+            let bpb = mean_cue_score(dev.iter().map(|x| cue_dot(&w, x)), dev.len()).0;
+            if bpb < best.2 - 1e-9 {
+                best = (w, step, bpb);
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn paired_cue_probe_has_disjoint_patterns_and_no_reset_signal() {
+    assert_eq!(cue_score(0.0, 0), (1.0, 0.5));
+    assert_eq!(cue_score(0.0, 1), (1.0, 0.5));
+    let [fit, dev, test] = cue_parts(3);
+    assert_eq!([fit.len(), dev.len(), test.len()], [32, 16, 16]);
+    let unique: std::collections::BTreeSet<_> = fit.iter().chain(&dev).chain(&test).collect();
+    assert_eq!(unique.len(), 64);
+    let checkpoint = model(73);
+    let raw = cue_examples(&checkpoint, &dev, false);
+    assert!(raw.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+    let x: Vec<_> = raw.into_iter().map(|e| e.0).collect();
+    assert_eq!(select_cue_head(&x, &x).1, 0);
+}
+
+#[test]
+#[ignore = "matched frozen delayed-cue readout; run explicitly in release mode"]
+fn delayed_cue_learned_reservoir_probe() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let mut trained = initial.clone();
+        train_lag(&mut trained, 2, &cue_order(seed, TRIALS));
+        train_with_filler(
+            &mut trained,
+            &cue_order(seed + 200_000, TRIALS),
+            WITH_CUES,
+            seed + 700_000,
+        );
+        for lag in [5, 17, 33] {
+            let [fit, dev, test_patterns] = cue_parts(lag - 2);
+            let arms = [
+                ("init", "retain", &initial, true),
+                ("trained", "retain", &trained, true),
+                ("init", "reset", &initial, false),
+                ("trained", "reset", &trained, false),
+            ];
+            let fit_rows: Vec<_> = arms.iter().map(|a| cue_examples(a.2, &fit, a.3)).collect();
+            let means: Vec<CueVector> = fit_rows
+                .iter()
+                .map(|rows| {
+                    std::array::from_fn(|j| {
+                        rows.iter().map(|x| x.0[j]).sum::<f64>() / rows.len() as f64
+                    })
+                })
+                .collect();
+            let scale: CueVector = std::array::from_fn(|j| {
+                let squares: f64 = fit_rows
+                    .iter()
+                    .zip(&means)
+                    .flat_map(|(rows, m)| rows.iter().map(move |x| (x.0[j] - m[j]).powi(2)))
+                    .sum();
+                (squares / (arms.len() * fit_rows[0].len()) as f64)
+                    .sqrt()
+                    .max(1e-4)
+            });
+            for ((&(weight, state, model, retain), fit), center) in
+                arms.iter().zip(&fit_rows).zip(means)
+            {
+                let features = |rows: &[(CueVector, f64)]| -> Vec<CueVector> {
+                    rows.iter()
+                        .map(|(x, _)| std::array::from_fn(|j| (x[j] - center[j]) / scale[j]))
+                        .collect()
+                };
+                let fit = features(fit);
+                let dev = features(&cue_examples(model, &dev, retain));
+                let (w, step, dev_bits) = select_cue_head(&fit, &dev);
+                let raw = cue_examples(model, &test_patterns, retain);
+                let test = features(&raw);
+                let (bits, acc) = mean_cue_score(test.iter().map(|x| cue_dot(&w, x)), test.len());
+                let (native_bits, native_acc) = mean_cue_score(
+                    raw.iter().map(|(_, p)| {
+                        let p = p.clamp(1e-15, 1.0 - 1e-15);
+                        (p / (1.0 - p)).ln()
+                    }),
+                    raw.len(),
+                );
+                if retain {
+                    let (bits_check, acc_check) = score(model, &test_patterns);
+                    assert!((native_bits - bits_check).abs() < 1e-9);
+                    assert_eq!(native_acc, acc_check);
+                } else {
+                    assert_eq!(step, 0);
+                    assert!(raw.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+                }
+                println!("CUE_PROBE,{seed},{lag},{weight},{state},{step},{dev_bits:.8},{bits:.8},{acc:.8},{native_bits:.8},{native_acc:.8}");
+            }
+        }
+    }
+}
