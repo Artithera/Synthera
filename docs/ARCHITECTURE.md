@@ -2545,6 +2545,69 @@ About 2.85 seconds on one cloud CPU after compilation. All
 108 score rows reproduced. All 72 earlier varied calibration
 rows stayed identical. No production or model format changes.
 
+### How much do older recurrent states help predict held-out text?
+
+Use the native 256-way head on all bytes of two held-out
+Synthera documentation excerpts. Train a fresh 8×32 model
+with two active groups, chunk and route interval 32, and
+15 passes at learning rate 0.04 on the same separate
+32 KiB architecture excerpt for each seed (73, 101, 199).
+No readout or cutoff was fitted to the held-out text.
+
+Compare uninterrupted teacher forcing against fresh dynamic
+state every 16 or 64 bytes. Both cutoffs keep the preceding
+observed input byte and replay the uninterrupted model's
+exact ordered group choices. Gains are still computed
+from the same input and selected groups. Each arm observes
+its own predictions, so resetting the state also removes
+its accumulated surprise and relay history. The no-reset
+replay control matches all native probabilities bitwise;
+the 16- and 64-byte cutoffs agree in the first 16 positions
+of every aligned 64-byte block.
+
+| Held-out document | Full BPB | Reset-16 BPB | Reset-64 BPB | Fit-only trigram |
+| --- | ---: | ---: | ---: | ---: |
+| CPU inference | 5.04927093 | 5.04933221 | 5.04930433 | 3.19578747 |
+| Online adaptation | 5.23122982 | 5.23127991 | 5.23125334 | 3.28526029 |
+
+Mean of three seeds per document. Full history beat the
+64-byte cutoff in all six pairs, but by only 0.000023 to
+0.000038 BPB. In positions 16–63 of each aligned block,
+the 64-byte arm beat the 16-byte arm by 0.00003717 BPB on
+CPU inference and 0.00003544 BPB on online adaptation.
+Top-1 accuracy was unchanged (15.12% and 15.70% across
+arms on the two excerpts). The trigram, fitted to exactly
+the same training bytes with the existing 16-pseudocount
+bigram backoff, beat every neural arm by at least 1.85 BPB.
+
+There is a small native loss contribution from older
+state after matching the hard route, not a practical gain
+on this fit. The forced route itself can carry older
+information. This intervention does not measure the total
+effect of removing history from the router and reservoir,
+or identify which trace carries the effect. The two
+held-outs are separate files in the same repository, not
+independent domains, and share a few exact text windows
+with the fit (0 and 11 matching 64-byte windows). Three
+seeds reuse the same excerpts. No output-head changes,
+production changes, or general-corpus claim.
+
+**Reproduce:** Use only the existing Git blobs at the pinned
+revision below. The benchmark verifies SHA-256 and lengths,
+does not write any checkpoints, and takes about 37 seconds
+on one cloud CPU after compilation. All 24 score rows
+reproduced exactly in the second run.
+
+```bash
+pin=67fc790c4c22d65f6a3f1a0c170dfcd79c78215e
+d=$(mktemp -d)
+git show "$pin:docs/ARCHITECTURE.md" | head -c 32768 > "$d/fit"
+git show "$pin:docs/CPU_INFERENCE.md" | head -c 16384 > "$d/cpu"
+git show "$pin:docs/ONLINE_ADAPTATION.md" | head -c 16384 > "$d/online"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_native_context_horizon -- --ignored --nocapture
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

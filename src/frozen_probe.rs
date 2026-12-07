@@ -961,3 +961,6 @@ fn bigram_probe_starts_at_reference_and_preserves_total_mass() {
         }
     }
 }
+
+#[path = "frozen_probe/context_horizon.rs"]
+mod context_horizon;
