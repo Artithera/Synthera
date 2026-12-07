@@ -879,3 +879,127 @@ fn delayed_cue_router_start_split() {
         }
     }
 }
+
+fn routed_cue_score(model: &Model, cue: u8, filler: &[u8]) -> (usize, bool, f64, f64) {
+    let mut session = model.session();
+    let mut input = START;
+    let mut first = None;
+    let mut previous = None;
+    let mut switches = 0;
+    for target in std::iter::once(b'A' + cue)
+        .chain(filler.iter().copied())
+        .chain([b'?', b'0' + cue])
+    {
+        let trace = model.trace(&mut session, input, target);
+        assert_eq!(trace.cells.len(), 1);
+        let group = trace.cells[0].index;
+        if first.is_none() {
+            first = Some(group);
+        }
+        if previous.is_some_and(|old| old != group) {
+            switches += 1;
+        }
+        previous = Some(group);
+        if input == u16::from(b'?') {
+            let actual = f64::from(trace.probabilities[usize::from(target)]);
+            let other = f64::from(trace.probabilities[usize::from(b'1' - cue)]);
+            let sum = actual + other;
+            let p = if sum > 0.0 { actual / sum } else { 0.5 };
+            let accuracy = match actual.total_cmp(&other) {
+                std::cmp::Ordering::Greater => 1.0,
+                std::cmp::Ordering::Equal => 0.5,
+                std::cmp::Ordering::Less => 0.0,
+            };
+            return (switches, first != previous, -p.max(1e-30).log2(), accuracy);
+        }
+        session.observe(&trace.probabilities, target);
+        input = target.into();
+    }
+    unreachable!("the matched filler alphabet has no query byte");
+}
+
+fn report_switch_strata(seed: u64, lag: usize, arm: &str, model: &Model, patterns: &[Vec<u8>]) {
+    let mut strata = [(0, 0, 0.0, 0.0); 3];
+    for pattern in patterns {
+        for cue in 0..=1 {
+            let (switches, displaced, bits, accuracy) = routed_cue_score(model, cue, pattern);
+            let bucket = if switches == 0 {
+                0
+            } else if displaced {
+                2
+            } else {
+                1
+            };
+            let (n, flips, loss, correct) = &mut strata[bucket];
+            *n += 1;
+            *flips += switches;
+            *loss += bits;
+            *correct += accuracy;
+        }
+    }
+    let (native_bits, native_acc) = score(model, patterns);
+    let n = (patterns.len() * 2) as f64;
+    assert!((strata.iter().map(|s| s.2).sum::<f64>() / n - native_bits).abs() < 1e-9);
+    assert_eq!(strata.iter().map(|s| s.3).sum::<f64>() / n, native_acc);
+    if model.routing_interval() > lag {
+        assert_eq!(strata[1].0 + strata[2].0, 0);
+    }
+    for (name, (count, switches, bits, correct)) in
+        ["fixed", "return", "other"].into_iter().zip(strata)
+    {
+        // Emit totals rather than dividing empty strata.
+        println!("CUE_SWITCH,{seed},{lag},{arm},{name},{count},{switches},{bits:.8},{correct:.1}");
+    }
+}
+
+#[test]
+fn cue_switch_audit_records_reply_in_a_different_group() {
+    let mut checkpoint = model(73);
+    checkpoint.router[START as usize * 2..][..2].copy_from_slice(&[2.0, -2.0]);
+    checkpoint.router[b'.' as usize * 2..][..2].copy_from_slice(&[-2.0, 2.0]);
+    let fixed = routed_cue_score(&checkpoint, 0, b"...");
+    assert_eq!((fixed.0, fixed.1), (0, false));
+    checkpoint.set_routing_interval(4).unwrap();
+    let reselect = routed_cue_score(&checkpoint, 0, b"...");
+    assert_eq!((reselect.0, reselect.1), (1, true));
+    report_switch_strata(73, 5, "unit", &checkpoint, &[b"...".to_vec()]);
+}
+
+#[test]
+#[ignore = "matched cue rerouting curriculum and frozen cross-eval; run explicitly in release mode"]
+fn delayed_cue_routing_interval_report() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let mut fast_initial = initial.clone();
+        fast_initial.set_routing_interval(4).unwrap();
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let slow = train_cue_arm(&initial, &warm, &continuation, seed, None);
+        let fast = train_cue_arm(&fast_initial, &warm, &continuation, seed, None);
+        let mut slow_to_fast = slow.clone();
+        slow_to_fast.set_routing_interval(4).unwrap();
+        let mut fast_to_slow = fast.clone();
+        fast_to_slow.set_routing_interval(64).unwrap();
+        let checkpoints = [
+            ("T64-E64", &slow),
+            ("T64-E4", &slow_to_fast),
+            ("T4-E64", &fast_to_slow),
+            ("T4-E4", &fast),
+        ];
+        for lag in [5, 17, 33] {
+            let test = &cue_parts(lag - 2)[2];
+            for (name, model) in checkpoints {
+                report_switch_strata(seed, lag, name, model, test);
+            }
+            let arms: Vec<_> = [true, false]
+                .into_iter()
+                .flat_map(|retain| {
+                    checkpoints.iter().map(move |&(name, model)| {
+                        (name, if retain { "retain" } else { "reset" }, model, retain)
+                    })
+                })
+                .collect();
+            report_cue_probe(seed, lag, &arms, "CUE_INTERVAL");
+        }
+    }
+}
