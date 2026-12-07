@@ -284,3 +284,118 @@ fn delayed_cue_receiving_head_report() {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum CalibrationCase {
+    Cue,
+    Reset,
+    NoLeadingCue,
+}
+
+impl CalibrationCase {
+    fn prefix(self, model: &Model, first: usize, cue: u8, suffix: &[u8]) -> (Session, u16, usize) {
+        // The neutral leading byte is identical across the two labels.
+        // The held-out filler still comes from the same symbol alphabet.
+        let leading = match self {
+            Self::NoLeadingCue => b'C' - b'A',
+            _ => cue,
+        };
+        forced_cue_prefix(
+            model,
+            first,
+            leading,
+            suffix,
+            Path::StayOther,
+            !matches!(self, Self::Reset),
+            false,
+        )
+    }
+}
+
+// One actual reset state, represented with both labels. Repetition sets
+// its weight to half the objective; it does not create independent data.
+fn with_balanced_reset(retained: &[Example], reset: Example) -> Vec<Example> {
+    assert_eq!(retained.len() % 2, 0);
+    let mut mixed = retained.to_vec();
+    mixed.resize(2 * retained.len(), reset);
+    mixed
+}
+
+#[test]
+fn reset_pairs_and_neutral_history_contain_no_label_signal() {
+    let checkpoint = model(73);
+    let (first, _) = start_group(&checkpoint);
+    let values = |case: CalibrationCase, suffix| {
+        [0, 1].map(|cue| {
+            let (mut s, input, group) = case.prefix(&checkpoint, first, cue, suffix);
+            native_example(&checkpoint.trace_on_group(&mut s, input, b'0', group))
+        })
+    };
+    let reset = values(CalibrationCase::Reset, b",A.");
+    assert_eq!(reset[0], reset[1]);
+    let neutral = values(CalibrationCase::NoLeadingCue, b",A.");
+    assert_eq!(neutral[0], neutral[1]);
+    assert_ne!(reset[0], neutral[0]);
+    let retained = values(CalibrationCase::Cue, b",A.");
+    let mixed = with_balanced_reset(&retained, reset[0]);
+    assert_eq!(&mixed[..2], &retained);
+    assert_eq!(&mixed[2..], &reset);
+}
+
+#[test]
+#[ignore = "matched reset-aware readout fit; run explicitly in release mode"]
+fn delayed_cue_receiving_reset_calibration() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let trained = train_cue_arm(&initial, &warm, &continuation, seed, None);
+        let (first, _) = start_group(&trained);
+        let (mut empty, input, group) = CalibrationCase::Reset.prefix(&trained, first, 0, b"...");
+        let reset = native_example(&trained.trace_on_group(&mut empty, input, b'0', group));
+        for lag in [5, 17, 33] {
+            let [fit, dev, test] = cue_parts(lag - 2);
+            let fit_rows = readout_examples(&trained, first, &fit);
+            let dev_rows = readout_examples(&trained, first, &dev);
+            let plain = select_delta(
+                &fit_rows,
+                &dev_rows,
+                &vec![false; fit.len()],
+                &vec![false; dev.len()],
+            );
+            let balanced = select_delta(
+                &with_balanced_reset(&fit_rows, reset),
+                &with_balanced_reset(&dev_rows, reset),
+                &vec![false; 2 * fit.len()],
+                &vec![false; 2 * dev.len()],
+            );
+            for (arm, (delta, ridge)) in [
+                ("unmodified", (ZERO, 0.0)),
+                ("retained", plain),
+                ("mixed", balanced),
+            ] {
+                let fitted = install_delta(&trained, group, delta);
+                for (name, case) in [
+                    ("cue", CalibrationCase::Cue),
+                    ("reset", CalibrationCase::Reset),
+                    ("no-leading-cue", CalibrationCase::NoLeadingCue),
+                ] {
+                    let logits = test.iter().flat_map(|suffix| {
+                        [0, 1].map(|cue| {
+                            let (mut session, input, reply) =
+                                case.prefix(&trained, first, cue, suffix);
+                            assert_eq!(group, reply);
+                            native_example(&fitted.trace_on_group(&mut session, input, b'0', reply))
+                                .1
+                        })
+                    });
+                    let (bits, acc) = mean_cue_score(logits, test.len() * 2);
+                    if !matches!(case, CalibrationCase::Cue) {
+                        assert_eq!(acc, 0.5);
+                    }
+                    println!("CUE_CAL,{seed},{lag},{arm},{name},{ridge:.8},{bits:.8},{acc:.8}");
+                }
+            }
+        }
+    }
+}
