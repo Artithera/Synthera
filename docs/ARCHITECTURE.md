@@ -2412,6 +2412,48 @@ About 1.9 seconds on one cloud CPU after compilation. All 72
 score rows reproduced; the preceding 36 report and 3,264
 paired gap rows were unchanged. No production model was saved.
 
+#### Does a reset anchor correct the readout's overconfidence?
+
+Give the same frozen-prefix fit an equal-weight reset term.
+Use the same destination and reply byte with empty recurrent
+history, and assign both labels equally to that **one** state.
+Compare with the prior retained-only fit, using the same Newton
+solver and ridge grid. Select the mixed fit on the equal-weight
+development objective. For a separate test, replace the leading
+cue with the same neutral byte in both label trials, while
+still running the ordinary suffix and switch. This produces
+label-free histories that were not used for calibration.
+
+| Lag | Cue accuracy: retained-only → mixed | Exact reset bits: retained-only → mixed | Neutral-leading bits: retained-only → mixed |
+| ---: | ---: | ---: | ---: |
+| 5 | 100.00% → 100.00% | 15.51509 → 1.00003 | 2.45968 → 1.54969 |
+| 17 | 99.22% → 92.19% | 26.10703 → 1.00002 | 1.59005 → 1.33276 |
+| 33 | 72.01% → 70.18% | 10.09202 → 1.00000 | 1.10348 → 1.05737 |
+
+Three-seed means. The mixed head's cue loss was 0.48250 bits
+at lag 17 and 0.87006 at lag 33, against 1.01888 and 1.01887
+for the unmodified head. All runs had 50% accuracy on both
+no-cue controls by construction; excess bits there measure
+overconfidence, not further loss of cue information.
+
+The anchor restores near-50/50 probabilities at the exact
+reset state, with a cost to cue prediction. It also reduced
+overconfidence on the neutral-leading test, but did not
+eliminate it: at lag 17 the unmodified head was only at
+1.01884 bits on those histories. Repeating the reset feature
+weighted the anchor; it did not add independent observations.
+The result is reply-only and lag-specific, with short fillers
+potentially overlapping training. Next test calibration with
+varied no-cue prefixes and hold out a different neutral byte.
+
+```bash
+cargo test --release --locked --lib delayed_cue_receiving_reset_calibration -- --ignored --nocapture
+```
+
+About 1.9 seconds on one cloud CPU after compilation. All 81
+score rows repeated; the 72 original head-fit rows were
+unchanged. No production behavior or format changes.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
