@@ -1701,6 +1701,60 @@ positions selecting a different pair from route-32. The denominator
 for changes is excerpt length minus one; for mismatches it is
 excerpt length. Production behavior is unchanged.
 
+#### Does the reset advantage survive identical group selections?
+
+Record the ordered group IDs at every byte from two unmodified
+donors: the streaming route-32 session and the previous-byte reset
+session. On the same bytes and frozen weights, cross each recorded
+route sequence with both state policies. The replay sets the group
+IDs before the native evolution step and bypasses only the router.
+It preserves the previous observed byte and feeds each arm's own
+native probabilities back into that arm. Self-replay matched all
+extracted features and target probabilities bit for bit over every
+stream; the full native probability vector was also checked on the
+first 256 predictions of each self-replay. Both matched control
+arms reproduce the preceding 24 held-out score rows to eight
+decimal places. All four probes again share the original two-arm
+fit-only RMS and the same shuffled fit and solver.
+
+| Held-out author | State retained, streaming routes | State reset, streaming routes | State retained, reset routes | State reset, reset routes | Fit-only bigram |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shakespeare | 5.03919 | 4.33666 | 5.53413 | 4.27433 | 3.86522 |
+| Austen | 5.21471 | 4.47917 | 5.63212 | 4.46818 | 4.15763 |
+
+Each row is mean held-out probe BPB over six seed/excerpt scores.
+Holding the route sequence fixed, state reset improved the probe
+by 0.71904 BPB on streaming routes (range 0.66983–0.80647) and
+1.21187 BPB on reset routes (range 1.01769–1.39547), winning all
+12 comparisons with each schedule. Changing to reset routes hurt
+the retained-state probe by 0.45617 BPB on average but improved
+the reset-state probe by 0.03666 BPB on average (8 of 12). The
+state contrast is therefore not just a result of routing selection,
+but its magnitude depends on the schedule.
+
+The native head behaved differently: with the same routes, resetting
+slightly worsened its BPB (mean +0.00023 on streaming routes,
++0.00076 on reset routes). Even the best average probe remains
+0.35983 BPB behind the simple bigram. This pins down an effect of
+the full session reset on this frozen linear readout, not an effect
+of recurrence alone: the reset also clears surprise, bus and
+traces. It does not establish that history is generally harmful,
+that an optimized native model would benefit from resetting, or
+that routing is irrelevant. The next test is a residual probe
+above a fixed fit-only bigram to check whether features contribute
+predictive information beyond the preceding byte.
+
+**Reproduce:** Use the same probe inputs and run:
+
+```bash
+SYNTHERA_PROBE_DIR=/path/to/inputs cargo test --release --locked --lib \
+  replay_ordered_groups_probe -- --ignored --nocapture
+```
+
+In `REPLAY_SCORE`, the label names state policy first and route
+donor second. The benchmark is ignored by default; a synthetic
+matched-route test runs in ordinary CI. No production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

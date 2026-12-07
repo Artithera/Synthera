@@ -1,5 +1,5 @@
 //! Test-only next-byte probe. Never changes model weights or the feedback path.
-use super::{Model, START};
+use super::{evolve, Model, START};
 use std::{env, fs, path::Path};
 
 const GROUPS: usize = 8;
@@ -21,6 +21,19 @@ struct Example {
 }
 
 fn examples(model: &Model, bytes: &[u8], reset: bool) -> Vec<Example> {
+    extract_examples(model, bytes, reset, None, true)
+}
+
+fn extract_examples(
+    model: &Model,
+    bytes: &[u8],
+    reset: bool,
+    routes: Option<&[Example]>,
+    check_native: bool,
+) -> Vec<Example> {
+    if let Some(routes) = routes {
+        assert_eq!(routes.len(), bytes.len());
+    }
     assert_eq!(
         (model.config.groups, model.config.width, model.config.active),
         (GROUPS, WIDTH, ACTIVE)
@@ -32,12 +45,27 @@ fn examples(model: &Model, bytes: &[u8], reset: bool) -> Vec<Example> {
     for (index, &target) in bytes.iter().enumerate() {
         if reset {
             s = model.session();
-            if index < 256 {
+            if check_native && index < 256 {
                 check = model.session();
             }
         }
-        let trace = model.trace(&mut s, input, target);
-        if index < 256 {
+        let trace = if let Some(routes) = routes {
+            let donor = &routes[index];
+            assert_eq!((donor.previous, donor.target), (input, target));
+            s.selected.clear();
+            s.selected.extend_from_slice(&donor.group);
+            evolve::<true, _>(
+                &model.config,
+                &model.router,
+                &model.bias,
+                &mut s,
+                input,
+                |i| &model.groups[i],
+            )
+        } else {
+            model.trace(&mut s, input, target)
+        };
+        if check_native && index < 256 {
             let predicted = model.predict(&mut check, input);
             assert_eq!(
                 predicted.map(f32::to_bits),
@@ -60,6 +88,9 @@ fn examples(model: &Model, bytes: &[u8], reset: bool) -> Vec<Example> {
         }
         assert_eq!(trace.cells.len(), ACTIVE);
         assert_ne!(e.group[0], e.group[1]);
+        if let Some(routes) = routes {
+            assert_eq!(e.group, routes[index].group);
+        }
         s.observe(&trace.probabilities, target);
         input = target.into();
         result.push(e);
@@ -284,17 +315,12 @@ impl<'a> Probe<'a> {
     }
 }
 
-#[test]
-#[ignore = "explicit same-corpus, frozen-checkpoint benchmark; requires SYNTHERA_PROBE_DIR"]
-fn frozen_next_byte_probe() {
-    let root = env::var_os("SYNTHERA_PROBE_DIR").expect("probe input directory");
-    let root = Path::new(&root);
+const HELDOUTS: [&str; 4] = ["shakespeare-33", "shakespeare-55", "austen-14", "austen-34"];
+
+fn probe_inputs(root: &Path) -> (Vec<u8>, Vec<(&'static str, Vec<u8>)>) {
     let fit = fs::read(root.join("fit")).unwrap();
     assert_eq!(fit.len(), 32779);
-    let compare_cadence = env::var_os("SYNTHERA_PROBE_CADENCE").is_some();
-    let r = RefCounts::new(&fit);
-    println!("PROBE_CLASSES,{}", r.classes.len());
-    let heldouts: Vec<_> = ["shakespeare-33", "shakespeare-55", "austen-14", "austen-34"]
+    let heldouts = HELDOUTS
         .into_iter()
         .map(|name| {
             let bytes = fs::read(root.join(name)).unwrap();
@@ -302,6 +328,18 @@ fn frozen_next_byte_probe() {
             (name, bytes)
         })
         .collect();
+    (fit, heldouts)
+}
+
+#[test]
+#[ignore = "explicit same-corpus, frozen-checkpoint benchmark; requires SYNTHERA_PROBE_DIR"]
+fn frozen_next_byte_probe() {
+    let root = env::var_os("SYNTHERA_PROBE_DIR").expect("probe input directory");
+    let root = Path::new(&root);
+    let (fit, heldouts) = probe_inputs(root);
+    let compare_cadence = env::var_os("SYNTHERA_PROBE_CADENCE").is_some();
+    let r = RefCounts::new(&fit);
+    println!("PROBE_CLASSES,{}", r.classes.len());
     for seed in [73, 101, 199] {
         let path = root.join(format!("{seed}.synthera"));
         let model = Model::load(&path).unwrap();
@@ -362,6 +400,103 @@ fn frozen_next_byte_probe() {
                 }
             }
         }
+    }
+}
+
+fn assert_replay_parity(native: &[Example], replay: &[Example]) {
+    assert_eq!(native.len(), replay.len());
+    for (a, b) in native.iter().zip(replay) {
+        assert_eq!(a.group, b.group);
+        assert_eq!((a.previous, a.target), (b.previous, b.target));
+        assert_eq!(a.original_p.to_bits(), b.original_p.to_bits());
+        assert_eq!(
+            a.feature.map(|row| row.map(f32::to_bits)),
+            b.feature.map(|row| row.map(f32::to_bits))
+        );
+    }
+}
+
+fn crossed_routes(model: &Model, bytes: &[u8]) -> [Vec<Example>; 4] {
+    let streaming = examples(model, bytes, false);
+    let reset = examples(model, bytes, true);
+    let streaming_streaming = extract_examples(model, bytes, false, Some(&streaming), true);
+    let reset_reset = extract_examples(model, bytes, true, Some(&reset), true);
+    assert_replay_parity(&streaming, &streaming_streaming);
+    assert_replay_parity(&reset, &reset_reset);
+    let reset_streaming = extract_examples(model, bytes, true, Some(&streaming), false);
+    let streaming_reset = extract_examples(model, bytes, false, Some(&reset), false);
+    [
+        streaming_streaming,
+        reset_streaming,
+        streaming_reset,
+        reset_reset,
+    ]
+}
+
+#[test]
+#[ignore = "matched frozen routing replay; requires SYNTHERA_PROBE_DIR"]
+fn replay_ordered_groups_probe() {
+    let root = env::var_os("SYNTHERA_PROBE_DIR").expect("probe input directory");
+    let root = Path::new(&root);
+    let (fit, heldouts) = probe_inputs(root);
+    let reference = RefCounts::new(&fit);
+    for seed in [73, 101, 199] {
+        let model = Model::load(&root.join(format!("{seed}.synthera"))).unwrap();
+        assert_eq!(model.config.seed, seed);
+        assert_eq!(model.trained_bytes, 524464);
+        assert_eq!(model.routing_interval(), 32);
+        let mut fitted = crossed_routes(&model, &fit);
+        let rms = common_rms(&fitted[0], &fitted[3]);
+        let heads: Vec<_> = fitted
+            .iter_mut()
+            .map(|es| {
+                normalize(es, &rms);
+                let mut probe = Probe::new(&reference);
+                let init = probe.scores(es);
+                assert!((init[0] - init[2]).abs() < 0.00001);
+                probe.fit(es, true);
+                probe
+            })
+            .collect();
+        for (heldout, bytes) in &heldouts {
+            let streams = crossed_routes(&model, bytes);
+            for ((name, mut es), probe) in [
+                "stream-stream",
+                "reset-stream",
+                "stream-reset",
+                "reset-reset",
+            ]
+            .into_iter()
+            .zip(streams)
+            .zip(&heads)
+            {
+                normalize(&mut es, &rms);
+                let [probe, original, unigram, bigram] = probe.scores(&es);
+                println!("REPLAY_SCORE,{seed},{name},{heldout},{probe:.8},{original:.8},{unigram:.8},{bigram:.8}");
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_matches_own_routes_and_uses_crossed_order() {
+    let model = Model::new(super::Config {
+        groups: GROUPS,
+        width: WIDTH,
+        active: ACTIVE,
+        chunk: 32,
+        seed: 73,
+    })
+    .unwrap();
+    let bytes: Vec<_> = (0..512).map(|i| (i % 53) as u8).collect();
+    let [full, reset_full, full_reset, reset] = crossed_routes(&model, &bytes);
+    assert!(full.iter().zip(&reset).any(|(a, b)| a.group != b.group));
+    for (a, b) in full
+        .iter()
+        .zip(&reset_full)
+        .chain(reset.iter().zip(&full_reset))
+    {
+        assert_eq!(a.group, b.group);
     }
 }
 
