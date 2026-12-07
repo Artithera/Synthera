@@ -2496,6 +2496,55 @@ About 1.9 seconds on one cloud CPU after compilation. All 72
 score rows reproduced, and all 81 prior calibration rows
 were unchanged. No production behavior or model format changed.
 
+### Does streaming the calibrated reply head change the state it reads?
+
+Fit the same varied head once per seed and lag on unmodified
+fit/development prefixes. On paired held-out examples compare
+the unmodified head, the fitted head installed just for the
+reply, and the fitted head installed for the whole episode.
+Use identical forced routes and teacher-forced prefix bytes.
+The switch, model weights outside the receiving output rows,
+and per-arm ridge selection are not varied. Plasticity is off.
+
+| Lag | Cue conditional bits: native / reply-only / streaming | Cue full-byte reply bits | Streaming cue accuracy |
+| ---: | ---: | ---: | ---: |
+| 5 | 1.01897 / 0.25054 / 0.25106 | 5.55326 / 4.17787 / 4.17964 | 100% |
+| 17 | 1.01888 / 0.56790 / 0.57236 | 5.54184 / 4.91780 / 4.92638 | 92.84% |
+| 33 | 1.01887 / 0.88924 / 0.88993 | 5.53806 / 5.39315 / 5.39389 | 69.01% |
+
+Averages over seeds 73, 101 and 199. Reply-only accuracy
+was 100%, 93.10% and 69.01%, respectively. Conditional loss
+renormalizes to the two answer bytes; full-byte loss scores
+the actual answer against all 256 entries, at the reply only.
+Neither measures whole-stream language-model bits per byte.
+
+Installing the head before the reply changed the surprise
+state and receiving features. At lag 17 the cue examples
+had mean absolute pre-reply surprise drift of 0.02337; the
+largest paired feature-coordinate shift was 0.0006132
+(gain-scaled voltage). The mean cue conditional penalty
+versus reply-only was 0.00446 bits at lag 17, with a worst
+single seed penalty of 0.01149. Exact resets matched the
+reply-only arm exactly. Streaming did not remove residual
+overconfidence: for unseen neutral D at lag 17, streaming
+gave 1.11691 conditional bits against 1.01884 for native.
+
+The reply gain therefore survives this short feedback loop,
+but that is not evidence for general calibration or an
+unforced routing benefit. Longer contexts, free-running
+generation, and the full prefix loss were not tested. The
+next useful gate is a disjoint held-out corpus comparison
+that scores every byte, reports CPU cost, and separates any
+routing or memory benefit from the artificial reply boundary.
+
+```bash
+cargo test --release --locked --lib delayed_cue_receiving_streaming_calibration -- --ignored --nocapture
+```
+
+About 2.85 seconds on one cloud CPU after compilation. All
+108 score rows reproduced. All 72 earlier varied calibration
+rows stayed identical. No production or model format changes.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
