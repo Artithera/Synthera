@@ -462,3 +462,104 @@ fn report_reset_calibration(varied: bool) {
         }
     }
 }
+
+#[test]
+#[ignore = "deployment timing of the frozen varied readout; run explicitly in release mode"]
+fn delayed_cue_receiving_streaming_calibration() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let trained = train_cue_arm(&initial, &warm, &continuation, seed, None);
+        let (first, _) = start_group(&trained);
+        let (mut empty, input, group) = CalibrationCase::Reset.prefix(&trained, first, 0, b"...");
+        let reset = native_example(&trained.trace_on_group(&mut empty, input, b'0', group));
+
+        for lag in [5, 17, 33] {
+            let [fit, dev, test] = cue_parts(lag - 2);
+            // Fit and select once against unmodified prefix states, exactly
+            // as in the varied calibration experiment. Never refit an arm.
+            let (delta, ridge) = select_delta(
+                &with_varied_negatives(
+                    &readout_examples(&trained, first, &fit),
+                    reset,
+                    &trained,
+                    first,
+                    &fit,
+                ),
+                &with_varied_negatives(
+                    &readout_examples(&trained, first, &dev),
+                    reset,
+                    &trained,
+                    first,
+                    &dev,
+                ),
+                &vec![false; 2 * fit.len()],
+                &vec![false; 2 * dev.len()],
+            );
+            let fitted = install_delta(&trained, group, delta);
+            for (stratum, case) in [
+                ("cue", CalibrationCase::Cue),
+                ("reset", CalibrationCase::Reset),
+                ("neutral-c", CalibrationCase::NeutralLeading(b'C')),
+                ("neutral-d", CalibrationCase::NeutralLeading(b'D')),
+            ] {
+                let n = test.len() * 2;
+                for (arm, prefix_model, reply_model) in [
+                    ("native", &trained, &trained),
+                    ("reply-only", &trained, &fitted),
+                    ("streaming", &fitted, &fitted),
+                ] {
+                    let mut surprise_drift = 0.0;
+                    let mut feature_drift = 0.0_f64;
+                    let mut full_bits = 0.0;
+                    let mut logits = Vec::with_capacity(n);
+                    for suffix in &test {
+                        for cue in 0..=1 {
+                            let (mut reference, reference_input, reference_group) =
+                                case.prefix(&trained, first, cue, suffix);
+                            let (mut active, input, reply) =
+                                case.prefix(prefix_model, first, cue, suffix);
+                            assert_eq!(
+                                (input, reply, active.ticks),
+                                (reference_input, reference_group, reference.ticks)
+                            );
+                            assert_eq!(reply, group);
+                            assert_eq!(active.selected, reference.selected);
+                            let step_drift =
+                                f64::from((active.surprise - reference.surprise).abs());
+                            let reference_trace =
+                                trained.trace_on_group(&mut reference, input, b'0' + cue, group);
+                            let trace =
+                                reply_model.trace_on_group(&mut active, input, b'0' + cue, group);
+                            let (x, z) = native_example(&trace);
+                            let (x0, _) = native_example(&reference_trace);
+                            let max_delta = x
+                                .iter()
+                                .zip(x0)
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0, f64::max);
+                            if arm != "streaming" || matches!(case, CalibrationCase::Reset) {
+                                assert_eq!((step_drift, max_delta), (0.0, 0.0));
+                            }
+                            surprise_drift += step_drift;
+                            feature_drift = feature_drift.max(max_delta);
+                            full_bits -=
+                                f64::from(trace.probabilities[(b'0' + cue) as usize]).log2();
+                            logits.push(z);
+                        }
+                    }
+                    let (bits, acc) = mean_cue_score(logits.into_iter(), n);
+                    if !matches!(case, CalibrationCase::Cue) {
+                        assert_eq!(acc, 0.5);
+                    }
+                    println!(
+                        "CUE_STREAM,{seed},{lag},{arm},{stratum},{ridge:.8},{bits:.8},{acc:.8},{:.8},{:.8},{feature_drift:.10}",
+                        full_bits / n as f64,
+                        surprise_drift / n as f64,
+                    );
+                }
+            }
+        }
+    }
+}
