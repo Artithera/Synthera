@@ -2239,6 +2239,47 @@ switch-audit rows reproduced as well. The forced-fixed arm
 matched ordinary native scoring. The override is compiled only
 for tests.
 
+#### Does the shared relay carry the cue across the switch?
+
+With the same frozen checkpoints and paired input suffixes, cross
+fixed versus switch-to-other with one intact versus cleared relay
+input at the midpoint. Clear only the current outgoing bus before
+the usual recurrence swaps it into the incoming buffer. The state
+and gains entering that tick are otherwise identical; subsequent
+states can diverge. The same-group cut controls for how sensitive
+ordinary cue maintenance is to a one-tick relay interruption.
+
+| Lag | Other group, intact probe bits / accuracy | Other group, relay cut probe bits / accuracy | Fixed group, intact → cut probe accuracy |
+| ---: | ---: | ---: | ---: |
+| 5 | 0.69521 / 94.79% | 1.00000 / 50.00% | 100.00% → 96.88% |
+| 17 | 0.90096 / 84.64% | 0.99705 / 55.34% | 99.87% → 95.18% |
+| 33 | 0.97986 / 67.71% | 0.99236 / 59.51% | 99.48% → 97.14% |
+
+Means over seeds 73, 101 and 199. The intact and cut probes use
+the same fit-only scaling across these four arms, so compare
+probe scores within this table rather than against the earlier
+switch table. Native scores in the intact controls match the
+earlier benchmark exactly. The native other-group head stays
+at 50% with or without the cut; the fixed group's lag-33 native
+accuracy drops from 99.48% to 95.44%. No-history probe controls
+give 1 bit and 50%. Lag-5 suffixes can overlap model training.
+
+The single interruption reduced receiving-group probe accuracy
+more than the fixed-group cut, with the clearest contrast at lags
+5 and 17. This supports a contribution from the relay, not an
+exclusive transfer mechanism: global surprise still enters the
+update, and the zero vector can disrupt dynamics independently of
+cue content. A matched next test is to transplant the opposite-cue
+relay at the switch without replacing the recipient's surprise.
+
+```bash
+cargo test --release --locked --lib delayed_cue_relay_cut_report -- --ignored --nocapture
+```
+
+About 2.4 seconds on one cloud CPU after compilation. All 72 score
+rows matched on repeat, and all 72 prior forced-switch rows were
+unchanged. No production code or checkpoint format changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
