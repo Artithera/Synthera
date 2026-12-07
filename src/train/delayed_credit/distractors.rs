@@ -465,10 +465,11 @@ fn cue_update(model: &mut Model, window: &[Trace], frozen: Option<(&Model, Freez
     }
 }
 
+fn exact(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 fn assert_cue_mask(updated: &Model, initial: &Model, freeze: Option<Freeze>) {
-    let exact = |a: &[f32], b: &[f32]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-    };
     assert_eq!(updated.route_every, initial.route_every);
     assert_eq!(
         exact(&updated.router, &initial.router),
@@ -606,15 +607,10 @@ fn delayed_cue_router_group_factorial() {
             ("full", None),
         ]
         .map(|(name, mask)| {
-            let mut arm = initial.clone();
-            let freeze = mask.map(|m| (&initial, m));
-            for &cue in &warm {
-                let window = super::traces(&arm, cue, 2);
-                cue_update(&mut arm, &window, freeze);
-            }
-            train_mixed(&mut arm, &continuation, WITH_CUES, seed + 700_000, freeze);
-            assert_cue_mask(&arm, &initial, mask);
-            (name, arm)
+            (
+                name,
+                train_cue_arm(&initial, &warm, &continuation, seed, mask),
+            )
         });
         for lag in [5, 17, 33] {
             let arms: Vec<_> = [true, false]
@@ -631,6 +627,93 @@ fn delayed_cue_router_group_factorial() {
                 })
                 .collect();
             report_cue_probe(seed, lag, &arms, "ROUTER_GROUP");
+        }
+    }
+}
+
+fn train_cue_arm(
+    initial: &Model,
+    warm: &[u8],
+    continuation: &[u8],
+    seed: u64,
+    mask: Option<Freeze>,
+) -> Model {
+    let mut arm = initial.clone();
+    let freeze = mask.map(|m| (initial, m));
+    for &cue in warm {
+        let window = super::traces(&arm, cue, 2);
+        cue_update(&mut arm, &window, freeze);
+    }
+    train_mixed(&mut arm, continuation, WITH_CUES, seed + 700_000, freeze);
+    assert_cue_mask(&arm, initial, mask);
+    arm
+}
+
+fn cue_router_graft(recipient: &Model, donor: &Model) -> Model {
+    assert_eq!(recipient.config, donor.config);
+    assert_eq!(recipient.route_every, donor.route_every);
+    let mut graft = recipient.clone();
+    graft.router.copy_from_slice(&donor.router);
+    assert!(exact(&graft.router, &donor.router));
+    assert!(exact(&graft.bias, &recipient.bias));
+    assert_eq!(graft.config, recipient.config);
+    assert_eq!(graft.route_every, recipient.route_every);
+    assert_eq!(graft.trained_bytes, recipient.trained_bytes);
+    for (g, r) in graft.groups.iter().zip(&recipient.groups) {
+        assert!(g
+            .arrays()
+            .into_iter()
+            .zip(r.arrays())
+            .all(|(x, y)| exact(x, y)));
+    }
+    graft
+}
+
+#[test]
+fn cue_router_graft_uses_only_the_donor_router() {
+    let initial = model(73);
+    let mut donor = initial.clone();
+    let window = super::traces(&initial, 0, 2);
+    cue_update(&mut donor, &window, None);
+    assert_cue_mask(&donor, &initial, None);
+    let graft = cue_router_graft(&initial, &donor);
+    assert!(!exact(&graft.router, &initial.router));
+    assert!(!exact(&graft.bias, &donor.bias));
+    assert!(exact(&graft.bias, &initial.bias));
+    assert!(graft
+        .groups
+        .iter()
+        .zip(&donor.groups)
+        .any(|(g, d)| !exact(&g.embed, &d.embed)));
+}
+
+#[test]
+#[ignore = "matched evaluation-only cue router swap; run explicitly in release mode"]
+fn delayed_cue_router_graft_report() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let groups = train_cue_arm(&initial, &warm, &continuation, seed, Some(Freeze::Router));
+        let full = train_cue_arm(&initial, &warm, &continuation, seed, None);
+        let groups_trained_router = cue_router_graft(&groups, &full);
+        let full_seeded_router = cue_router_graft(&full, &groups);
+        let checkpoints = [
+            ("groups-seeded", &groups),
+            ("groups-trained", &groups_trained_router),
+            ("full-seeded", &full_seeded_router),
+            ("full-trained", &full),
+        ];
+        for lag in [5, 17, 33] {
+            let arms: Vec<_> = [true, false]
+                .into_iter()
+                .flat_map(|retain| {
+                    checkpoints.iter().map(move |&(name, model)| {
+                        (name, if retain { "retain" } else { "reset" }, model, retain)
+                    })
+                })
+                .collect();
+            report_cue_probe(seed, lag, &arms, "ROUTER_GRAFT");
         }
     }
 }
