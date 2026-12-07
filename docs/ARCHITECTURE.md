@@ -2370,6 +2370,48 @@ score rows and 3,264 per-suffix gap rows repeated exactly.
 All 18 prior donor rows were unchanged. No production code
 or serialized model state changed.
 
+#### Can the receiving group use its signal with only a new readout?
+
+Replay each forced-switch prefix with the untouched checkpoint.
+Fit a regularized change to only the destination's two reply
+rows, using its native conditional log odds, matched cue pairs
+and disjoint fit/dev/test suffixes. Keep the group state, gains
+and shared biases fixed. At the reply, install the two rows in
+a clone and score its actual probabilities on the frozen
+prefix. Check that the reply features are identical and the
+probabilities agree with the fitted log-odds change. Controls:
+the original head, a fitted scalar reply offset alone, and the
+same two-row fit with an exactly balanced set of pair-label flips.
+
+| Lag | Original bits / accuracy | Offset only bits / accuracy | Receiving rows bits / accuracy | Flipped labels bits / accuracy |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 1.01897 / 50.00% | 0.99999 / 50.00% | 0.10118 / 100.00% | 1.00035 / 40.63% |
+| 17 | 1.01888 / 50.00% | 1.00005 / 49.48% | 0.29150 / 99.22% | 1.00116 / 30.60% |
+| 33 | 1.01887 / 50.00% | 1.00003 / 49.87% | 0.83392 / 72.01% | 1.00095 / 36.85% |
+
+Means over three seeds; bits are per conditional binary reply,
+not corpus BPB. At lag 33 the fitted head got 73.83%, 76.17% and
+66.02% in seeds 73, 101 and 199. The offset and flipped-label
+controls stayed near the 1-bit chance loss. At lag 5, suffixes
+can overlap model training. Each lag has its own readout fit.
+
+The receiving state was sufficient for much better **reply-only**
+prediction here without changing recurrence. The fit is brittle:
+all heads stayed at 50% with no prefix, but the fitted rows
+became confidently wrong on those balanced resets (10.09 bits
+at lag 33; 26.11 at lag 17). This is not a production change
+or evidence that replacing the head throughout a sequence works.
+Next include no-history examples during fit/dev and check the
+tradeoff between reset calibration and retained cue recall.
+
+```bash
+cargo test --release --locked --lib delayed_cue_receiving_head_report -- --ignored --nocapture
+```
+
+About 1.9 seconds on one cloud CPU after compilation. All 72
+score rows reproduced; the preceding 36 report and 3,264
+paired gap rows were unchanged. No production model was saved.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
