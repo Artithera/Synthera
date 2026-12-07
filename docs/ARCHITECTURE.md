@@ -1654,6 +1654,53 @@ The optional diagnostic is ignored by normal CI; the corresponding
 synthetic unit test still runs. No runtime API, production model,
 or portable checkpoint format changes.
 
+#### Does routing every byte explain the reset probe's advantage?
+
+Keep the same three frozen checkpoints, fit bytes and holdouts. Add
+a streaming arm that routes every byte but never resets its session.
+Only its routing cadence changes; training window, weights, observed
+bytes, and native-feedback protocol stay fixed. The existing reset
+arm reinitializes the session for each prediction, but still receives
+the previous byte. All three probes use the same shuffled-fit solver
+and the original full/reset fit-only RMS scaler. All 24 shuffled
+control score rows reproduce the previous run to eight decimal
+places, and native trace parity is checked in all three arms.
+
+| Held-out author | Streaming route-32 probe | Streaming route-1 probe | Reset probe | Fit-only bigram |
+| --- | ---: | ---: | ---: | ---: |
+| Shakespeare | 5.03919 | 5.48061 | 4.27433 | 3.86522 |
+| Austen | 5.21471 | 5.60162 | 4.46818 | 4.15763 |
+
+Each row is held-out BPB, averaged over the same six seed/excerpt
+scores. The route-1 probe loses to the route-32 probe in all 12
+paired comparisons (mean cost 0.41416 BPB, range 0.27178–0.64753)
+and loses to reset by 1.16986 BPB on average. Route-1 native scoring,
+by contrast, improves by just 0.00038 BPB on average. Route-1 fit
+loss also remains higher than route-32 for all three seeds with
+this fixed solver and scaler; this is not a comparison of optimal
+decoders.
+
+The selected unordered group pair changes on 2.86% of adjacent
+held-out bytes with route-32, 93.30% with route-1, and 93.65% with
+reset (mean across seeds/excerpts). Matching the frequency of
+frequent selection changes does not recover the reset probe's
+advantage. It does not ensure the same groups were selected at
+the same positions: the router uses retained voltages, and selected
+groups subsequently change the recurrent trajectory. This rules
+out routing frequency alone as a sufficient explanation here, not
+a role for routing decisions or an advantage for all resets. The
+next diagnostic should replay identical ordered group selections
+in both trajectories before testing incremental prediction over
+the fit-only bigram.
+
+**Reproduce:** Run the preceding probe command with
+`SYNTHERA_PROBE_CADENCE=1` to enable the three-arm comparison
+using only shuffled fit rows. `PROBE_ROUTES` records distinct
+unordered pairs, pair changes between adjacent predictions, and
+positions selecting a different pair from route-32. The denominator
+for changes is excerpt length minus one; for mismatches it is
+excerpt length. Production behavior is unchanged.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
