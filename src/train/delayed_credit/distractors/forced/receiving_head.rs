@@ -1,0 +1,286 @@
+use super::*;
+
+const WIDTH: usize = 8;
+type Features = [f64; WIDTH];
+type Example = (Features, f64);
+const ZERO: Features = [0.0; WIDTH];
+
+fn native_example(trace: &Trace) -> Example {
+    assert_eq!(trace.cells.len(), 1);
+    let cell = &trace.cells[0];
+    assert_eq!(cell.new_v.len(), WIDTH);
+    let factor = f64::from(cell.gain * (WIDTH as f32).sqrt().recip());
+    let x = std::array::from_fn(|j| factor * f64::from(cell.new_v[j]));
+    let ratio = (f64::from(trace.probabilities[b'1' as usize])
+        / f64::from(trace.probabilities[b'0' as usize]))
+    .ln();
+    (x, ratio)
+}
+
+fn dot(a: Features, b: Features) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn score_delta(rows: &[Example], delta: Features, flips: &[bool]) -> (f64, f64) {
+    assert_eq!(rows.len(), 2 * flips.len());
+    mean_cue_score(
+        rows.iter().enumerate().map(|(i, &(x, old))| {
+            let z = old + dot(delta, x);
+            if flips[i / 2] {
+                -z
+            } else {
+                z
+            }
+        }),
+        rows.len(),
+    )
+}
+
+// Damped Newton iterations for the exact two-row conditional log odds.
+// A ridge on the weight change bounds the fit even on separable data.
+fn fit_delta(rows: &[Example], flips: &[bool], ridge: f64) -> Features {
+    let mut delta = ZERO;
+    let objective =
+        |d| score_delta(rows, d, flips).0 * std::f64::consts::LN_2 + 0.5 * ridge * dot(d, d);
+    for _ in 0..32 {
+        let mut system = [[0.0; WIDTH + 1]; WIDTH];
+        for j in 0..WIDTH {
+            system[j][j] = ridge;
+            system[j][WIDTH] = ridge * delta[j];
+        }
+        let n = rows.len() as f64;
+        for (i, &(x, old)) in rows.iter().enumerate() {
+            let p = 1.0 / (1.0 + (-(old + dot(delta, x))).exp());
+            let y = ((i % 2) ^ usize::from(flips[i / 2])) as f64;
+            for j in 0..WIDTH {
+                for k in 0..WIDTH {
+                    system[j][k] += p * (1.0 - p) * x[j] * x[k] / n;
+                }
+                system[j][WIDTH] += (p - y) * x[j] / n;
+            }
+        }
+        // Positive ridge makes the symmetric Hessian positive definite.
+        for i in 0..WIDTH {
+            let pivot = system[i][i];
+            assert!(pivot > 0.0 && pivot.is_finite());
+            for j in i..=WIDTH {
+                system[i][j] /= pivot;
+            }
+            for k in 0..WIDTH {
+                if k != i {
+                    let factor = system[k][i];
+                    for j in i..=WIDTH {
+                        system[k][j] -= factor * system[i][j];
+                    }
+                }
+            }
+        }
+        let before = objective(delta);
+        let mut improved = false;
+        for step in 0..12 {
+            let scale = 0.5_f64.powi(step);
+            let proposal = std::array::from_fn(|j| delta[j] - scale * system[j][WIDTH]);
+            if objective(proposal) < before - 1e-12 {
+                delta = proposal;
+                improved = true;
+                break;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    delta
+}
+
+fn flip_pairs(patterns: &[Vec<u8>], seed: u64) -> Vec<bool> {
+    // The fitted control sees the same states but random cue assignment by pair.
+    // Keep one example per class and do not shuffle the held-out labels.
+    let mut rng = crate::model::Rng::new(seed);
+    let mut flips: Vec<_> = (0..patterns.len()).map(|i| i % 2 == 0).collect();
+    for i in (1..flips.len()).rev() {
+        flips.swap(i, (rng.next() % (i + 1) as u64) as usize);
+    }
+    flips
+}
+
+fn select_delta(
+    fit: &[Example],
+    dev: &[Example],
+    flips: &[bool],
+    dev_flips: &[bool],
+) -> (Features, f64) {
+    let mut best = (ZERO, 0.0);
+    let mut best_bits = score_delta(dev, ZERO, dev_flips).0;
+    for ridge in [1e-2, 1e-4, 1e-6, 1e-8] {
+        let delta = fit_delta(fit, flips, ridge);
+        let bits = score_delta(dev, delta, dev_flips).0;
+        if bits < best_bits - 1e-9 {
+            best = (delta, ridge);
+            best_bits = bits;
+        }
+    }
+    best
+}
+
+fn fit_reply_offset(rows: &[Example]) -> f64 {
+    // Paired classes are balanced. Choose the scalar shift that makes
+    // the mean fit probability 1/2 without changing feature weights.
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &(_, old) in rows {
+        lo = lo.min(-old);
+        hi = hi.max(-old);
+    }
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let sum: f64 = rows
+            .iter()
+            .map(|&(_, old)| 1.0 / (1.0 + (-(old + mid)).exp()))
+            .sum();
+        if sum > rows.len() as f64 * 0.5 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn install_delta(model: &Model, group: usize, delta: Features) -> Model {
+    let mut changed = model.clone();
+    for (j, &d) in delta.iter().enumerate() {
+        changed.groups[group].head[b'0' as usize * WIDTH + j] -= (0.5 * d) as f32;
+        changed.groups[group].head[b'1' as usize * WIDTH + j] += (0.5 * d) as f32;
+    }
+    changed
+}
+
+fn readout_examples(model: &Model, first: usize, patterns: &[Vec<u8>]) -> Vec<Example> {
+    patterns
+        .iter()
+        .flat_map(|suffix| {
+            [0, 1].map(|cue| {
+                let (mut session, input, group) =
+                    forced_cue_prefix(model, first, cue, suffix, Path::StayOther, true, false);
+                native_example(&model.trace_on_group(&mut session, input, b'0', group))
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn installed_receiving_head_matches_the_frozen_log_odds_update() {
+    let checkpoint = model(73);
+    let (first, _) = start_group(&checkpoint);
+    let group = 1 - first;
+    let delta = [0.75; WIDTH];
+    let changed = install_delta(&checkpoint, group, delta);
+    assert_eq!(checkpoint.bias, changed.bias);
+    assert_eq!(checkpoint.router, changed.router);
+    assert_eq!(
+        checkpoint.groups[first].arrays(),
+        changed.groups[first].arrays()
+    );
+    for (i, (a, b)) in checkpoint.groups[group]
+        .arrays()
+        .into_iter()
+        .zip(changed.groups[group].arrays())
+        .enumerate()
+    {
+        if i == 1 {
+            for (j, (x, y)) in a.chunks_exact(WIDTH).zip(b.chunks_exact(WIDTH)).enumerate() {
+                assert_eq!(x == y, j != b'0' as usize && j != b'1' as usize);
+            }
+        } else {
+            assert_eq!(a, b);
+        }
+    }
+    let (session, input, actual) =
+        forced_cue_prefix(&checkpoint, first, 0, b",A.", Path::StayOther, true, false);
+    assert_eq!(actual, group);
+    let (x, old) =
+        native_example(&checkpoint.trace_on_group(&mut session.clone(), input, b'0', group));
+    let (unchanged, new) =
+        native_example(&changed.trace_on_group(&mut session.clone(), input, b'0', group));
+    assert_eq!(x, unchanged);
+    assert!((new - (old + dot(delta, x))).abs() < 1e-5);
+}
+
+#[test]
+#[ignore = "matched reply-only native head calibration; run explicitly in release mode"]
+fn delayed_cue_receiving_head_report() {
+    for seed in [73, 101, 199] {
+        let initial = model(seed);
+        let warm = cue_order(seed, TRIALS);
+        let continuation = cue_order(seed + 200_000, TRIALS);
+        let trained = train_cue_arm(&initial, &warm, &continuation, seed, None);
+        let (first, _) = start_group(&trained);
+        for lag in [5, 17, 33] {
+            let [fit, dev, test] = cue_parts(lag - 2);
+            let fit_rows = readout_examples(&trained, first, &fit);
+            let dev_rows = readout_examples(&trained, first, &dev);
+            let (readout, ridge) = select_delta(
+                &fit_rows,
+                &dev_rows,
+                &vec![false; fit.len()],
+                &vec![false; dev.len()],
+            );
+            let (shuffled, sham_ridge) = select_delta(
+                &fit_rows,
+                &dev_rows,
+                &flip_pairs(&fit, 94_381),
+                &flip_pairs(&dev, 194_381),
+            );
+            for (name, delta, ridge, offset) in [
+                ("native", ZERO, 0.0, 0.0),
+                ("offset", ZERO, 0.0, fit_reply_offset(&fit_rows)),
+                ("fit", readout, ridge, 0.0),
+                ("shuffled", shuffled, sham_ridge, 0.0),
+            ] {
+                let mut fitted = install_delta(&trained, 1 - first, delta);
+                fitted.bias[b'0' as usize] -= (0.5 * offset) as f32;
+                fitted.bias[b'1' as usize] += (0.5 * offset) as f32;
+                for retain in [true, false] {
+                    let actual = test.iter().flat_map(|suffix| {
+                        [0, 1].map(|cue| {
+                            let (session, input, group) = forced_cue_prefix(
+                                &trained,
+                                first,
+                                cue,
+                                suffix,
+                                Path::StayOther,
+                                retain,
+                                false,
+                            );
+                            let (features, before) = native_example(&trained.trace_on_group(
+                                &mut session.clone(),
+                                input,
+                                b'0',
+                                group,
+                            ));
+                            let (after_features, after) = native_example(&fitted.trace_on_group(
+                                &mut session.clone(),
+                                input,
+                                b'0',
+                                group,
+                            ));
+                            assert_eq!(features, after_features);
+                            assert!(
+                                (after - (before + dot(delta, features) + offset)).abs() < 1e-4
+                            );
+                            after
+                        })
+                    });
+                    let (bits, acc) = mean_cue_score(actual, 2 * test.len());
+                    if !retain {
+                        assert_eq!(acc, 0.5);
+                    }
+                    println!(
+                        "CUE_NATIVE,{seed},{lag},{name},{retain},{ridge:.8},{bits:.8},{acc:.8}"
+                    );
+                }
+            }
+        }
+    }
+}

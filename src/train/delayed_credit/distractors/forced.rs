@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::Session;
 
 #[derive(Clone, Copy)]
 enum Path {
@@ -42,6 +43,22 @@ fn forced_cue_vector(
     retain: bool,
     cut_relay: bool,
 ) -> (CueVector, f64) {
+    let (mut session, input, group) =
+        forced_cue_prefix(model, first, cue, suffix, path, retain, cut_relay);
+    let trace = model.trace_on_group(&mut session, input, b'0', group);
+    assert_eq!(trace.cells[0].index, group);
+    cue_trace_vector(trace)
+}
+
+fn forced_cue_prefix(
+    model: &Model,
+    first: usize,
+    cue: u8,
+    suffix: &[u8],
+    path: Path,
+    retain: bool,
+    cut_relay: bool,
+) -> (Session, u16, usize) {
     let lag = suffix.len() + 2;
     let mut session = model.session();
     let mut input = u16::from(b'?');
@@ -72,12 +89,10 @@ fn forced_cue_vector(
         }
     }
     let group = path.group(first, lag, lag);
-    let trace = model.trace_on_group(&mut session, input, b'0', group);
-    assert_eq!(trace.cells[0].index, group);
     if retain {
         assert_eq!(switches + usize::from(group != previous), path.switches());
     }
-    cue_trace_vector(trace)
+    (session, input, group)
 }
 
 #[test]
@@ -233,3 +248,6 @@ fn delayed_cue_relay_cut_report() {
 
 #[path = "forced/swap.rs"]
 mod swap;
+
+#[path = "forced/receiving_head.rs"]
+mod receiving_head;
