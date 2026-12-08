@@ -3470,11 +3470,61 @@ Use the pinned excerpts from the two sections above in one directory:
 
 ```bash
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
-  heldout_ranked_prior_ -- --ignored --nocapture --test-threads=1
+  heldout_ranked_prior_online_budget -- --ignored --nocapture
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_switch_diagnostic -- --ignored --nocapture
 ```
 
 Next freeze these allocations and evaluate them on new, disjoint prose
-and Rust paths before picking a default or tuning the split.
+and Rust excerpts before picking a default or tuning the split.
+
+### Check the fixed allocation on fresh content
+
+Freeze the base, full frozen, full online and half split exactly as above;
+reuse both fits. Select four fresh 1,536-byte excerpts before scoring:
+the engineering contract, a later README slice, a calibration example
+and integration tests. The README is a previously used path, but this
+slice is beyond the earlier 8,192-byte prefix. It starts at the first
+64-byte-aligned offset at or beyond 8,192 that passes the literal
+overlap check. None of the four excerpts shares an exact 64-byte window
+with either fit, the preceding allocation/switch stimuli, or another
+new excerpt. This does not rule out smaller repeats or in-repo style
+overlap. Keep the same panel ordering, block lengths and no-reset rule.
+Each panel uses half of every excerpt; its two schedules reuse those bytes.
+
+| New panel / block bytes | Base | Full frozen | Full online | Half split |
+| --- | ---: | ---: | ---: | ---: |
+| A / 96 | 4.313339 | 4.216551 | 4.267454 | 4.243104 |
+| A / 384 | 4.285179 | 4.187770 | 4.236448 | 4.204872 |
+| B / 96 | 3.765905 | 3.660035 | 3.731646 | 3.690701 |
+| B / 384 | 3.723606 | 3.615965 | 3.664847 | 3.624719 |
+
+Unlike all six prior schedules, full frozen coverage wins all four
+new schedules overall. It beats the split by 0.009–0.031 BPB. The
+split still beats full online in all four overall. In the first 64
+bytes after joins, full frozen wins seven of eight bins: the split
+wins entering prose on A / 384. Both panels show the overall reversal
+at both rates. The new results establish sensitivity to excerpt choice,
+not a general frozen advantage, because they still use only four paths
+from the same repository. No timing or production-model claim. The 20
+new rows repeat exactly; all 106 earlier size, score and audit rows
+remain unchanged.
+
+Next compare the loss contributions on common learner-eligible contexts
+against contexts covered only by expansion to see what drives the
+reversal, rather than tuning the split to these same four paths.
+
+Use the original two fitted inputs, with these additional excerpts:
+
+```bash
+pin=e8362ce3a9163637846909d43c7b9783ed99f7d9
+git show "$pin:AGENTS.md" | head -c 1536 > "$d/transfer_agents"
+git show "$pin:README.md" | tail -c +8705 | head -c 1536 > "$d/transfer_readme_tail"
+git show "$pin:examples/calibrate_bytes.rs" | head -c 1536 > "$d/transfer_calibrate"
+git show "$pin:tests/integration.rs" | head -c 1536 > "$d/transfer_tests"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_allocation_transfer -- --ignored --nocapture
+```
 
 ### Research roadmap
 
