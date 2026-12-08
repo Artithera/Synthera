@@ -2967,6 +2967,64 @@ The next useful test is a prespecified count-based blend
 against hard backoff and fixed short, with development
 and final evaluation slices separated.
 
+### Do rare long matches deserve less weight?
+
+On a byte with a long match, compare hard backoff with
+an equal mixture of the short and long predictions and
+a count-based mixture with long weight `n8 / (n8 + 4)`.
+The fixed 2-byte lookup is the fourth arm. Both mixtures
+use only the short prediction when there is no long match.
+All arms read the same exact histories, reuse the same
+60 KiB buffer and four-pseudocount frozen prior, and add
+the byte only after scoring. The two blend rules were
+fixed before the confirmation runs. The preceding three
+excerpts are the development panel; the table uses three
+separate byte blocks. None of the mixture weights was
+fitted on either panel.
+
+| Confirmation excerpt | Bytes | Short BPB | Hard BPB | Equal blend BPB | Count blend BPB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Model Rust, second block | 16384 | 2.68051 | 2.66054 | 2.63463 | 2.63853 |
+| Training Rust, remainder | 11348 | 2.62685 | 2.60230 | 2.56636 | 2.56700 |
+| Architecture, fifth block | 16384 | 2.97515 | 2.90699 | 2.92112 | 2.93635 |
+
+Both blends lower loss versus hard backoff on the two
+fresh code blocks; the equal blend saves 0.026 and 0.036
+BPB. The count rule does not beat the equal blend on any
+confirmation block. Hard backoff wins on the prose, and
+has the highest top-1 accuracy on all three new blocks.
+The development panel also favors blending for code loss
+and hard backoff for prose loss.
+
+On fresh one-match positions, equal blending saves 0.161
+and 0.173 bits versus hard backoff on code; it costs
+0.042 on prose. Short lookup alone also beats hard
+backoff on one-match code positions, but blending improves
+on both. Count alone is not a portable measure of match
+reliability. These are related repository texts; 447,
+57, and zero distinct 64-byte strings overlap the fit,
+prior code/prose evaluation or earlier recurrent fit
+regions. The training tail shares 19 such strings with
+the model block. A prose-only frozen prior may matter.
+No generalization or runtime-speed claim follows.
+
+Prepare the same fit and three development inputs as
+above. Add the following hash-checked confirmation inputs:
+
+```bash
+pin=a17d38074db415846aa510d093a86748a4dbce58
+git show "$pin:src/model.rs" | head -c 32768 | tail -c 16384 > "$d/model_second"
+git show "$pin:src/train.rs" | tail -c +16385 > "$d/train_tail"
+git show "$pin:docs/ARCHITECTURE.md" | head -c 81920 | tail -c 16384 > "$d/architecture_fifth"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_suffix_count_interpolation -- --ignored --nocapture
+```
+
+All 54 score and match-count rows repeated exactly on one
+CPU; the confirmation histograms also match the linear
+cache. Next, control for fit domain before interpreting
+the different behavior on repeated code and prose.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

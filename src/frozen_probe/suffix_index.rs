@@ -340,6 +340,21 @@ fn heldout_exact_suffix_index() {
     }
 }
 
+const TRANSFER_TEST: [(&str, &str); 3] = [
+    (
+        "model_rs",
+        "ff73d18e5cb42c54fcae46824428a20e6ca0a74c75a6ab49ed3c36a8585f01a5",
+    ),
+    (
+        "train_rs",
+        "2ddfa0691f8fea05b0cffe52d4fc555beea8dd3193b9a9b61de6e7db98189380",
+    ),
+    (
+        "online_third",
+        "03656589acbf4f4ac1369698341d1cf0edf5e92022bc0e8d9489ba94f0dae627",
+    ),
+];
+
 #[test]
 #[ignore = "pinned unseen Rust/prose excerpts; requires SYNTHERA_HORIZON_DIR"]
 fn heldout_suffix_backoff_source_transfer() {
@@ -348,20 +363,7 @@ fn heldout_suffix_backoff_source_transfer() {
     let fit = backoff_fit(root);
     let reference = RefCounts::new(&fit);
     let trigram = TriCounts::new(&fit);
-    for (name, sha) in [
-        (
-            "model_rs",
-            "ff73d18e5cb42c54fcae46824428a20e6ca0a74c75a6ab49ed3c36a8585f01a5",
-        ),
-        (
-            "train_rs",
-            "2ddfa0691f8fea05b0cffe52d4fc555beea8dd3193b9a9b61de6e7db98189380",
-        ),
-        (
-            "online_third",
-            "03656589acbf4f4ac1369698341d1cf0edf5e92022bc0e8d9489ba94f0dae627",
-        ),
-    ] {
+    for (name, sha) in TRANSFER_TEST {
         let bytes = checked_input(root, name, 16_384, sha);
         assert_trace(&bytes);
         let mut cache = BucketCache::<8>::new(CACHE_CAPACITY);
@@ -407,6 +409,126 @@ fn heldout_suffix_backoff_source_transfer() {
                 println!(
                     "TRANSFER_COVER,{name},{label},{},{frozen:.9},{short:.9},{long:.9},{backoff:.9}",
                     row[0].bytes
+                );
+            }
+        }
+    }
+}
+
+fn mix_distributions(short: &[f32; VOCAB], long: &[f32; VOCAB], long_weight: f64) -> [f32; VOCAB] {
+    if long_weight == 0.0 {
+        return *short;
+    }
+    std::array::from_fn(|y| {
+        ((1.0 - long_weight) * f64::from(short[y]) + long_weight * f64::from(long[y])) as f32
+    })
+}
+
+fn count_weight(long_count: u32) -> f64 {
+    let n = f64::from(long_count);
+    n / (n + PRIOR_MASS)
+}
+
+#[test]
+fn long_match_mixing_shrinks_rare_matches_without_changing_no_hit() {
+    let mut short = [0.0; VOCAB];
+    let mut long = [0.0; VOCAB];
+    short[0] = 1.0;
+    long[1] = 1.0;
+    assert_eq!(mix_distributions(&short, &long, count_weight(0)), short);
+    let singleton = mix_distributions(&short, &long, count_weight(1));
+    assert_eq!((singleton[0], singleton[1]), (0.8, 0.2));
+    assert_eq!(singleton.iter().sum::<f32>(), 1.0);
+    assert_eq!(count_weight(4), 0.5);
+    assert!(count_weight(16) > count_weight(4));
+}
+
+#[test]
+#[ignore = "pinned development and confirmation slices; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_suffix_count_interpolation() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let fit = backoff_fit(root);
+    let reference = RefCounts::new(&fit);
+    let trigram = TriCounts::new(&fit);
+    let dev = TRANSFER_TEST.map(|(name, sha)| ("dev", name, 16_384, sha));
+    let final_set = [
+        (
+            "test",
+            "model_second",
+            16_384,
+            "001a5ca8a6b8b7104a7ef601202b62c971f10c43651ff707bf77e5bd1cbd1896",
+        ),
+        (
+            "test",
+            "train_tail",
+            11_348,
+            "42b7e2cac5e32924d3f4297aa36a6d711b46904a22cd6ebbd13ca0369b5adc63",
+        ),
+        (
+            "test",
+            "architecture_fifth",
+            16_384,
+            "1bced0d2643e4c7b6654978c581ad96103fc94df8549c8d6b0ea8d9aca4f03f0",
+        ),
+    ];
+    let names = ["short", "hard", "half", "count"];
+    for (split, name, len, sha) in dev.into_iter().chain(final_set) {
+        let bytes = checked_input(root, name, len, sha);
+        if split == "test" {
+            assert_trace(&bytes);
+        }
+        let mut cache = BucketCache::<8>::new(CACHE_CAPACITY);
+        assert_eq!(cache.payload_bytes(), 60 * 1024);
+        let mut total: [Metrics; 4] = std::array::from_fn(|_| Metrics::default());
+        let mut hit_bins: [[Metrics; 4]; 5] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Metrics::default()));
+        let (mut previous, mut input, mut history) = (START, START, 0_u128);
+        for (i, &target) in bytes.iter().enumerate() {
+            let prior =
+                std::array::from_fn(|y| trigram.probability(&reference, (previous, input), y));
+            let (short, long) = cache.counts(history);
+            let p_short = distribution(&prior, &short);
+            let p_long = distribution(&prior, &long);
+            let w_half = if long.1 == 0 { 0.0 } else { 0.5 };
+            let p = [
+                p_short,
+                if long.1 == 0 { p_short } else { p_long },
+                mix_distributions(&p_short, &p_long, w_half),
+                mix_distributions(&p_short, &p_long, count_weight(long.1)),
+            ];
+            let bin = match long.1 {
+                0 => 0,
+                1 => 1,
+                2..=3 => 2,
+                4..=7 => 3,
+                _ => 4,
+            };
+            for (j, arm) in p.iter().enumerate() {
+                total[j].record(arm, target);
+                hit_bins[bin][j].record(arm, target);
+            }
+            if i >= MAX_ORDER {
+                cache.observe(history, target);
+            }
+            history = (history << 8) | u128::from(target);
+            (previous, input) = (input, target.into());
+        }
+        for (label, m) in names.into_iter().zip(total) {
+            assert_eq!(m.bytes, len as u64);
+            println!(
+                "BLEND_SCORE,{split},{name},{label},{len},{:.9},{:.9}",
+                m.bits_per_byte(),
+                m.accuracy()
+            );
+        }
+        assert_eq!(hit_bins.iter().map(|b| b[0].bytes).sum::<u64>(), len as u64);
+        for (label, bin) in ["0", "1", "2-3", "4-7", "8+"].into_iter().zip(hit_bins) {
+            if bin[0].bytes > 0 {
+                let [short, hard, half, count] = bin.each_ref().map(|m| m.bits_per_byte());
+                println!(
+                    "BLEND_BIN,{split},{name},{label},{},{short:.9},{hard:.9},{half:.9},{count:.9}",
+                    bin[0].bytes
                 );
             }
         }
