@@ -3526,6 +3526,58 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_ranked_prior_allocation_transfer -- --ignored --nocapture
 ```
 
+### Attribute the allocation reversal by context coverage
+
+Replay the ten existing schedules with all four arms unchanged. Partition
+each byte by its preceding two bytes: one of the original 256 rows, one
+of 39 extra rows shared by frozen expansion and the split, one of the
+37 rows exclusive to full expansion, or no fitted row. Split the first
+category again by pre-update exact-key hits in the two correction caches.
+Classification and loss accumulation are outside prediction. Contributions
+are loss saved versus base, divided by all bytes in the bin, so groups
+sum to overall or first-64 scores. The test checks the sum against each
+arm and checks equal predictions wherever the paths are identical.
+
+For full frozen versus the split, the shared 39 rows cancel exactly.
+The comparison is the gain from the 37 exclusive rows minus the gain
+from online correction with 64 slots:
+
+| Matched streams (range over schedules) | Exclusive rows | 64-slot correction | Frozen minus split advantage |
+| --- | ---: | ---: | ---: |
+| Earlier uneven | 0.020–0.026 | 0.135–0.145 | −0.119 to −0.114 |
+| Earlier switches | 0.017–0.023 | 0.032–0.080 | −0.057 to −0.015 |
+| Fresh switches | 0.050–0.061 | 0.019–0.043 | +0.009 to +0.031 |
+
+Values are bits per byte. Full frozen won on fresh inputs for two reasons:
+its exclusive rows saved more, and local correction saved less than on
+earlier switches, despite base rows being reached more often (70.6–76.5%
+of bytes versus 67.8–70.4%). The exclusive rows fired on just 68–69 of
+3,072 bytes on each fresh schedule. In the one fresh early bin the split
+won (A / 384 into prose), the correction saved 0.063 BPB versus 0.017
+from exclusive rows. The broader frozen advantage was not uniform within
+a stream.
+
+Full online had 355–372 hits per fresh schedule where the split missed
+and saved only 0.003–0.014 BPB on those events. The split never hit when
+full online missed: both see the same eligible updates, and each 64-slot
+hash bucket combines two 128-slot buckets. The relatively small gain on
+the extra hits is not evidence that collisions alone explain the fresh
+reversal. On shared hits, the stored histories can also differ. The
+result is a paired accounting of these fixtures, not a mechanism claim
+about arbitrary input, cache associativity or the production model.
+
+All 350 new audit rows repeated exactly; all 126 earlier non-timing rows
+are unchanged. Use the prior pinned fixtures in one directory:
+
+```bash
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_ -- --ignored --nocapture --test-threads=1
+```
+
+Next hold the split at 39 added frozen rows and 64 correction slots, but
+test one two-way placement policy with no extra storage, to distinguish
+collision sensitivity from lower value even when a context matches.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

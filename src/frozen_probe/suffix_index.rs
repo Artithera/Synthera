@@ -1473,6 +1473,105 @@ impl PriorBudgetModels {
     }
 }
 
+// Test-fixture audit only. Rows partition actual two-byte histories; the
+// exact-hit flags are measured before the target is observed.
+fn audit_prior_allocation(models: &PriorBudgetModels, schedule: &str, stream: &[(u8, usize)]) {
+    let mut observations = vec![([0.0; 4], [false; 2]); stream.len()];
+    let mut online_slots = [LocalPriorSlot::default(); 128];
+    let mut hybrid_slots = [LocalPriorSlot::default(); HYBRID_SLOTS];
+    let arms = [
+        (&models.base, None),
+        (&models.expanded, None),
+        (&models.base, Some(online_slots.as_mut_slice())),
+        (&models.hybrid, Some(hybrid_slots.as_mut_slice())),
+    ];
+    let mut losses = [[0.0; 5]; 4];
+    let mut counts = [0; 5];
+    for (a, (model, slots)) in arms.into_iter().enumerate() {
+        let (bits, n) =
+            score_prior_budget(stream, model, &models.marginal, slots, |i, hit, _, p| {
+                observations[i].0[a] = -p.log2();
+                if a >= 2 {
+                    observations[i].1[a - 2] = hit.is_some_and(|(_, exact)| exact);
+                }
+            });
+        if a == 0 {
+            counts = n;
+        } else {
+            assert_eq!(counts, n);
+        }
+        losses[a] = bits;
+    }
+
+    // The first four categories subdivide base-row events by exact cache hit.
+    const CATEGORIES: [&str; 7] = [
+        "base_neither",
+        "base_hybrid",
+        "base_online",
+        "base_both",
+        "shared_extra",
+        "frozen_extra",
+        "no_row",
+    ];
+    let mut totals = [[(0_u32, [0.0; 4]); CATEGORIES.len()]; 5];
+    let mut history = 0_u16;
+    for (i, (&(b, bin), (cost, hit))) in stream.iter().zip(observations).enumerate() {
+        let category = if i < 2 {
+            6
+        } else if models.base.keys.binary_search(&history).is_ok() {
+            usize::from(hit[0]) * 2 + usize::from(hit[1])
+        } else if models.hybrid.keys.binary_search(&history).is_ok() {
+            4
+        } else if models.expanded.keys.binary_search(&history).is_ok() {
+            5
+        } else {
+            6
+        };
+        if category < 4 {
+            assert_eq!(cost[0], cost[1]);
+        } else {
+            assert_eq!(hit, [false; 2]);
+            assert_eq!(cost[0], cost[2]);
+            if category == 4 {
+                assert_eq!(cost[1], cost[3]);
+            } else {
+                assert_eq!(cost[0], cost[3]);
+                if category == 6 {
+                    assert_eq!(cost[0], cost[1]);
+                }
+            }
+        }
+        for scope in [0, bin] {
+            let (n, sum) = &mut totals[scope][category];
+            *n += 1;
+            for (total, bits) in sum.iter_mut().zip(cost) {
+                *total += bits;
+            }
+        }
+        history = (history << 8) | u16::from(b);
+    }
+
+    for (bin, rows) in totals.iter().enumerate() {
+        assert_eq!(rows.iter().map(|(n, _)| n).sum::<u32>(), counts[bin]);
+        for (a, arm) in losses.iter().enumerate() {
+            let sum: f64 = rows.iter().map(|(_, cost)| cost[a]).sum();
+            assert!((sum - arm[bin]).abs() < 1e-8);
+        }
+        let n = f64::from(counts[bin]);
+        for ((seen, [base, frozen, online, hybrid]), label) in rows.iter().zip(CATEGORIES) {
+            // Denominator is the entire bin so these signed contributions add.
+            println!(
+                "ALLOC_ATTR,{schedule},{},{label},{seen},{},{:.9},{:.9},{:.9}",
+                PRIOR_BINS[bin],
+                counts[bin],
+                (base - frozen) / n,
+                (base - online) / n,
+                (base - hybrid) / n
+            );
+        }
+    }
+}
+
 const PRIOR_BINS: [&str; 5] = [
     "all",
     "to_prose_64",
@@ -1562,7 +1661,9 @@ fn heldout_ranked_prior_online_budget() {
             );
             cursor[source] = end;
         }
-        models.print_hybrid_scores(&format!("uneven,{panel}"), &stream);
+        let schedule = format!("uneven,{panel}");
+        models.print_hybrid_scores(&schedule, &stream);
+        audit_prior_allocation(&models, &schedule, &stream);
         let arms = [(base, false), (expanded, false), (base, true)];
         for ((model, learn), label) in arms.into_iter().zip(labels) {
             let (bits, counts) = score_budget_arm(&stream, model, marginal, learn);
@@ -1638,7 +1739,9 @@ fn heldout_ranked_prior_switch_diagnostic() {
     for panel in 0..2 {
         for block in [96, 384] {
             let stream = prior_switch_stream(&sources, panel, block);
-            models.print_hybrid_scores(&format!("switch,{panel},{block}"), &stream);
+            let schedule = format!("switch,{panel},{block}");
+            models.print_hybrid_scores(&schedule, &stream);
+            audit_prior_allocation(&models, &schedule, &stream);
             let (fixed, counts) = score_budget_arm(&stream, base, marginal, false);
             let (expanded, expanded_counts) = score_budget_arm(&stream, expanded, marginal, false);
             assert_eq!(counts, expanded_counts);
@@ -1759,6 +1862,7 @@ fn heldout_ranked_prior_allocation_transfer() {
             let frozen = score_budget_arm(&stream, &models.expanded, &models.marginal, false);
             let online = score_budget_arm(&stream, &models.base, &models.marginal, true);
             let hybrid = models.score_hybrid(&stream);
+            audit_prior_allocation(&models, &format!("transfer,{panel},{block}"), &stream);
             assert_eq!(base.1[0], 3072);
             for (loss, counts) in [frozen, online, hybrid] {
                 assert_eq!(counts, base.1);
