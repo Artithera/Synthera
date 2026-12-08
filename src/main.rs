@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use synthera::model::{Config, LazyModel, Model, OnlineUpdate};
-use synthera::corpus::{DownloadOptions, prepare};
+use synthera::corpus::{prepare, prepare_holdout, DownloadOptions, HoldoutSplit};
 use synthera::train::{
     active_fraction, adapt_with_update, estimated_peak_rss_bytes, evaluate, evaluate_session_plasticity,
     generate_with_plasticity, train_with_events, Metrics, TrainingEvent,
@@ -87,7 +87,7 @@ Usage:
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2] [--adaptive]
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
   synthera inspect --model trained.synthera
-  synthera corpus --dataset all [--data data --max-train-mib 16]
+  synthera corpus --dataset all [--data data] [--max-train-mib 16 | --split validation|test]
   synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv]
 
 Checkpoints are self-contained .synthera files. A separate routing interval uses v4.
@@ -108,7 +108,32 @@ fn run(args: &[String]) -> Result<()> {
                 max_train_mib: option(args, "--max-train-mib").map(str::parse::<u64>)
                     .transpose().map_err(|_| "invalid --max-train-mib")?,
             };
-            prepare(&options, |message| { if !message.is_empty() { println!("{message}"); } Ok(()) })?;
+            let mut split_flags = args.iter().filter(|arg| *arg == "--split");
+            let split = if split_flags.next().is_some() {
+                if split_flags.next().is_some() {
+                    return Err("use --split at most once".into());
+                }
+                Some(match required(args, "--split")? {
+                    "validation" => HoldoutSplit::Validation,
+                    "test" => HoldoutSplit::Test,
+                    _ => return Err("--split must be validation or test".into()),
+                })
+            } else {
+                None
+            };
+            if split.is_some() && args.iter().any(|arg| arg == "--max-train-mib") {
+                return Err("--max-train-mib cannot be combined with --split".into());
+            }
+            let report = |message: &str| {
+                if !message.is_empty() {
+                    println!("{message}");
+                }
+                Ok(())
+            };
+            match split {
+                Some(split) => prepare_holdout(&options, split, report)?,
+                None => prepare(&options, report)?,
+            }
         }
         "init" => {
             let out = Path::new(required(args, "--out")?);

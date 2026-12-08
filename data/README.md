@@ -11,6 +11,19 @@ cargo run --release --bin synthera -- corpus --dataset all --data data --max-tra
 
 `--dataset` accepts `wikitext2`, `wikitext103`, `tinystories`, or `all`. `--max-train-mib` caps each training file while keeping validation/test files intact. Omit the cap for full training. Large datasets are ignored by Git.
 
+For an evaluation-only checkout, request the held-out split explicitly.
+This uses the same WinHTTP acquisition and cached-file SHA-256 verification
+without fetching or rewriting training files:
+
+```bash
+cargo run --release --bin synthera -- corpus --dataset wikitext2 --split test --data data
+```
+
+Use `--split validation` for validation (e.g. TinyStories has validation,
+not test). An unsupported split fails before any download. Do not combine
+`--split` with `--max-train-mib`; omit `--split` to retain the original
+all-splits behavior. The same manifest records the selected files.
+
 | Dataset | Direct text source | Approximate training bytes | License |
 |---|---|---:|---|
 | WikiText-103 Raw | [Raw text mirror](https://huggingface.co/datasets/segyges/wikitext-103/tree/main), from Salesforce WikiText | 541 MB | CC BY-SA 4.0 |
