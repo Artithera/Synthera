@@ -2909,6 +2909,64 @@ establishes a production speedup nor controls for unrelated
 writing styles. A separate hold-out set is a higher-value
 next test than another layout change on these inputs.
 
+### Does fixed suffix backoff transfer from prose to Rust?
+
+Keep the same frozen prose trigram, 4,096 observations,
+60 KiB indexed cache, four prior pseudocounts and fixed
+8→2→trigram rule. Score previously unused 16 KiB blocks
+from two Rust files and a later documentation block.
+Reset the buffer for each block. The four arms see the
+same bytes and eligible past observations. Before scoring,
+require per-byte count parity with the linear scan.
+
+| Fresh excerpt | Frozen BPB | 2-byte BPB | 8-byte BPB | Backoff BPB | 8-byte coverage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `src/model.rs` prefix | 4.14604 | 2.57835 | 3.16837 | 2.57503 | 45.07% |
+| `src/train.rs` prefix | 4.37812 | 2.93392 | 3.53635 | 2.93921 | 37.49% |
+| Online adaptation, third block | 3.09465 | 2.82039 | 2.79026 | 2.71134 | 25.60% |
+
+The fixed backoff beats frozen trigram on all three, but
+does **not** reliably beat the best single order on code:
+it gains only 0.00332 BPB on model code and loses
+0.00528 BPB on training code versus 2-byte lookup.
+Yet top-1 accuracy rises by 2.86 and 2.35 percentage
+points on those excerpts, respectively. On long-hit
+positions alone, the mean loss improvement over short
+is +0.00737 in model code, −0.01409 in training code
+and +0.42593 bits in the prose block. Higher long-match
+coverage on code does not imply more useful probabilities;
+this points to testing confidence in the long match
+rather than adding more long capacity blindly.
+
+No 64-byte string in either code prefix occurs in the
+frozen fit or previous suffix evaluation blocks. The
+later prose block has 196 distinct overlapping 64-byte
+strings with those earlier inputs. No two of the three
+new blocks share a 64-byte string. These checks exclude
+exact long overlap, not shared style or shorter motifs.
+All excerpts come from one project; the frozen prior is
+prose-only, so the large gains versus frozen trigram on
+code also reflect a weak out-of-domain baseline. This is
+an engineering transfer check, not a general language
+or learned-memory result.
+
+Use the same pinned `fit` as before; add the following
+hash-checked inputs to its directory:
+
+```bash
+pin=959e3d9cdd09998c200c6670399e0dc2b3d05ff2
+git show "$pin:src/model.rs" | head -c 16384 > "$d/model_rs"
+git show "$pin:src/train.rs" | head -c 16384 > "$d/train_rs"
+git show "$pin:docs/ONLINE_ADAPTATION.md" | head -c 49152 | tail -c 16384 > "$d/online_third"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_suffix_backoff_source_transfer -- --ignored --nocapture
+```
+
+All 21 score and coverage rows repeated exactly twice.
+The next useful test is a prespecified count-based blend
+against hard backoff and fixed short, with development
+and final evaluation slices separated.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

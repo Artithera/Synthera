@@ -339,3 +339,76 @@ fn heldout_exact_suffix_index() {
         }
     }
 }
+
+#[test]
+#[ignore = "pinned unseen Rust/prose excerpts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_suffix_backoff_source_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let fit = backoff_fit(root);
+    let reference = RefCounts::new(&fit);
+    let trigram = TriCounts::new(&fit);
+    for (name, sha) in [
+        (
+            "model_rs",
+            "ff73d18e5cb42c54fcae46824428a20e6ca0a74c75a6ab49ed3c36a8585f01a5",
+        ),
+        (
+            "train_rs",
+            "2ddfa0691f8fea05b0cffe52d4fc555beea8dd3193b9a9b61de6e7db98189380",
+        ),
+        (
+            "online_third",
+            "03656589acbf4f4ac1369698341d1cf0edf5e92022bc0e8d9489ba94f0dae627",
+        ),
+    ] {
+        let bytes = checked_input(root, name, 16_384, sha);
+        assert_trace(&bytes);
+        let mut cache = BucketCache::<8>::new(CACHE_CAPACITY);
+        assert_eq!(cache.payload_bytes(), 60 * 1024);
+        let mut all: [Metrics; 4] = std::array::from_fn(|_| Metrics::default());
+        let mut tranches: [[Metrics; 4]; 3] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Metrics::default()));
+        let (mut previous, mut input, mut history) = (START, START, 0_u128);
+        for (i, &target) in bytes.iter().enumerate() {
+            let prior =
+                std::array::from_fn(|y| trigram.probability(&reference, (previous, input), y));
+            let (short, long) = cache.counts(history);
+            let tranche = usize::from(short.1 > 0) + usize::from(long.1 > 0);
+            let arms = [
+                prior.map(|p| p as f32),
+                distribution(&prior, &short),
+                distribution(&prior, &long),
+                distribution(&prior, backoff_counts(&short, &long)),
+            ];
+            for (j, arm) in arms.iter().enumerate() {
+                all[j].record(arm, target);
+                tranches[tranche][j].record(arm, target);
+            }
+            if i >= MAX_ORDER {
+                cache.observe(history, target);
+            }
+            history = (history << 8) | u128::from(target);
+            (previous, input) = (input, target.into());
+        }
+        let labels = ["frozen", "short", "long", "backoff"];
+        for (label, row) in labels.into_iter().zip(all) {
+            assert_eq!(row.bytes, bytes.len() as u64);
+            println!(
+                "TRANSFER_SCORE,{name},{label},{},{:.9},{:.9}",
+                row.bytes,
+                row.bits_per_byte(),
+                row.accuracy()
+            );
+        }
+        for (label, row) in ["none", "short_only", "long"].into_iter().zip(tranches) {
+            if row[0].bytes != 0 {
+                let [frozen, short, long, backoff] = row.each_ref().map(|m| m.bits_per_byte());
+                println!(
+                    "TRANSFER_COVER,{name},{label},{},{frozen:.9},{short:.9},{long:.9},{backoff:.9}",
+                    row[0].bytes
+                );
+            }
+        }
+    }
+}
