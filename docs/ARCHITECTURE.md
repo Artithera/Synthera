@@ -3578,6 +3578,49 @@ Next hold the split at 39 added frozen rows and 64 correction slots, but
 test one two-way placement policy with no extra storage, to distinguish
 collision sensitivity from lower value even when a context matches.
 
+### Two-way placement for the same 64 online slots
+
+Keep the same 295 fitted rows, original 256 learner-eligible contexts,
+2,048-byte cache, 28-observation rings and 16 fixed pseudo-counts.
+Compare 64 direct-mapped buckets with 32 two-way buckets keyed by the
+upper five bits of the same hash. The first slot in each pair is most
+recently used. Score from the exact key before observing the byte, then
+move a matching slot to the front or replace the least recent one.
+Order is encoded by slot position; the fitted plus mutable increment
+remains 4,096 bytes for both arms, excluding the test audit. Unit test
+covers a cold key zero, three keys colliding, promotion and eviction.
+
+| Schedule | Direct hits | Two-way hits | Direct BPB | Two-way BPB |
+| --- | ---: | ---: | ---: | ---: |
+| Uneven A | 2,325 | 2,509 | 4.198762 | 4.157046 |
+| Uneven B | 2,250 | 2,560 | 4.041312 | 3.999933 |
+| Earlier A / 96 | 905 | 1,000 | 4.518707 | 4.510991 |
+| Earlier A / 384 | 956 | 1,103 | 4.466541 | 4.438406 |
+| Earlier B / 96 | 972 | 1,036 | 4.041784 | 4.047232 |
+| Earlier B / 384 | 1,024 | 1,138 | 3.983337 | 3.964886 |
+| Fresh A / 96 | 867 | 958 | 4.243104 | 4.246118 |
+| Fresh A / 384 | 934 | 1,056 | 4.204872 | 4.210635 |
+| Fresh B / 96 | 971 | 1,050 | 3.690701 | 3.688995 |
+| Fresh B / 384 | 1,081 | 1,166 | 3.624719 | 3.615692 |
+
+Two-way placement raises overall exact-hit counts on all ten schedules
+but lowers loss on seven. Both uneven streams gain about 0.041 BPB.
+On fresh fixtures, the two-way split beats full frozen only on B / 384
+and only by about 0.00027 BPB. Early after joins it raises hits in 19
+of 20 direction bins but lowers loss in just six. In 13 bins, more
+hits accompany higher loss. Matching a key is therefore not a
+substitute for measuring the value of its stored counts; placement
+changes retained histories, not just whether the cache hits.
+
+The 50 new rows repeat exactly and all 476 earlier non-timing rows
+match. Use the preceding pinned inputs and command; select
+`CACHE_PLACEMENT` rows. This is a paired reuse of the same fixtures,
+not independent replication or a throughput measurement. The second
+key check and slot moves may cost CPU; no production change. Next
+compare one predeclared stronger fixed-prior weight against 16 at both
+placements to test whether it reduces early loss without changing
+which keys survive.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
