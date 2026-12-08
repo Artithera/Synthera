@@ -3426,6 +3426,56 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_ranked_prior_switch_diagnostic -- --ignored --nocapture
 ```
 
+### Split the extra 4 KiB between coverage and correction
+
+Allocate a fixed 2,048 bytes to each use before scoring. The frozen
+half adds 39 ranked contexts (295 total), including keys, totals,
+offsets, masks and counts. The online half holds 64 exact-key 32-byte
+slots, indexed by the high six bits of the same multiplicative hash.
+Only the original 256 rows can update a slot. A high bit in the
+existing row offset tags the 39 frozen-only rows, so no parallel
+membership table is needed. Their fitted probabilities match the
+332-row arm for all targets. The split uses exactly 4,096 extra bytes
+(23,476 total fitted + mutable bytes on this host, not peak memory).
+The full frozen and online arms use 4,046 and 4,096 extra bytes,
+respectively. Pseudo-counts, ring length and score-before-update
+ordering are unchanged.
+
+Run the three earlier controls and the new arm on the same two
+6,912-byte uneven streams and the same 3,072-byte panels at 96- and
+384-byte switches. Do not reset at joins or supply source labels.
+These are paired comparisons on reused fixtures, not an independent
+replication.
+
+| Stream | Base | Full frozen | Full online | Half split |
+| --- | ---: | ---: | ---: | ---: |
+| Uneven A | 4.371986 | 4.312876 | 4.181186 | 4.198762 |
+| Uneven B | 4.236538 | 4.160475 | 4.042787 | 4.041312 |
+| Switch A / 96 | 4.610091 | 4.556768 | 4.498858 | 4.518707 |
+| Switch A / 384 | 4.577567 | 4.523665 | 4.452818 | 4.466541 |
+| Switch B / 96 | 4.119742 | 4.056536 | 4.054924 | 4.041784 |
+| Switch B / 384 | 4.090571 | 4.027720 | 3.997281 | 3.983337 |
+
+The split beat full frozen on all six schedules, but no allocation
+won everywhere. Compared with full online, the split lost on all A
+schedules by 0.014–0.020 BPB, gained 0.013–0.014 BPB on B switches,
+and was nearly tied on uneven B (0.0015 BPB lower). In the first 64
+bytes after joins it beat both alternatives in four of 12 bins.
+These outcomes do not establish that one split or switch rate
+generalizes. The 31 new size/score rows repeat exactly, and all 75
+earlier size, score and audit rows are unchanged. No new timing or
+production-model claim.
+
+Use the pinned excerpts from the two sections above in one directory:
+
+```bash
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_ -- --ignored --nocapture --test-threads=1
+```
+
+Next freeze these allocations and evaluate them on new, disjoint prose
+and Rust paths before picking a default or tuning the split.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
