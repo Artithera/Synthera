@@ -257,31 +257,10 @@ fn shared_suffix_counts_match_separate_rings_with_rollover() {
 fn heldout_shared_suffix_backoff() {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
-    let fit = checked_input(
-        root,
-        "fit",
-        32768,
-        "6fc6a081973e8c62b32cfb1e126924f76629733f7592d9db0b4f69130e29b63b",
-    );
+    let fit = backoff_fit(root);
     let fit_counts = RefCounts::new(&fit);
     let prior_counts = TriCounts::new(&fit);
-    for (name, len, sha) in [
-        (
-            "online_tail",
-            16384,
-            "9f3ef05bd0a350c6e412f9b9ca7779fdc4fed64006b7b86ab5d71459fed15e5c",
-        ),
-        (
-            "cross_tail",
-            7788,
-            "7bd313a5f70b2b1521ac53c47dc7acfe1d4405168e350e74ea9613fd1624142d",
-        ),
-        (
-            "readme",
-            8192,
-            "5e1db82fdd63d6de05319e53e95521b88288709cea047653ef555012ef86c4b8",
-        ),
-    ] {
+    for (name, len, sha) in BACKOFF_TEST {
         let bytes = checked_input(root, name, len, sha);
         let mut cache = Cache::new(8, CACHE_CAPACITY);
         let payload_bytes = cache.ring.capacity() * size_of::<Entry>();
@@ -323,3 +302,33 @@ fn heldout_shared_suffix_backoff() {
         }
     }
 }
+
+fn backoff_fit(root: &Path) -> Vec<u8> {
+    checked_input(
+        root,
+        "fit",
+        32768,
+        "6fc6a081973e8c62b32cfb1e126924f76629733f7592d9db0b4f69130e29b63b",
+    )
+}
+
+const BACKOFF_TEST: [(&str, usize, &str); 3] = [
+    (
+        "online_tail",
+        16384,
+        "9f3ef05bd0a350c6e412f9b9ca7779fdc4fed64006b7b86ab5d71459fed15e5c",
+    ),
+    (
+        "cross_tail",
+        7788,
+        "7bd313a5f70b2b1521ac53c47dc7acfe1d4405168e350e74ea9613fd1624142d",
+    ),
+    (
+        "readme",
+        8192,
+        "5e1db82fdd63d6de05319e53e95521b88288709cea047653ef555012ef86c4b8",
+    ),
+];
+
+#[path = "suffix_index.rs"]
+mod suffix_index;
