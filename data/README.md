@@ -24,6 +24,18 @@ not test). An unsupported split fails before any download. Do not combine
 `--split` with `--max-train-mib`; omit `--split` to retain the original
 all-splits behavior. The same manifest records the selected files.
 
+For offline verification on Windows or Linux, copy the selected split and its
+original `manifest.tsv`, preserving their paths relative to the data directory:
+
+```bash
+cargo run --release --bin synthera -- corpus --dataset wikitext2 --split test --data data --verify-only
+```
+
+This checks the expected files against the manifest's source URL, download
+limit, byte count and SHA-256. It does not download, repair, or write files.
+A mismatch exits with an error. This verifies consistency with the transferred
+manifest, not authenticity, unrelated files, or the independence of a benchmark.
+
 | Dataset | Direct text source | Approximate training bytes | License |
 |---|---|---:|---|
 | WikiText-103 Raw | [Raw text mirror](https://huggingface.co/datasets/segyges/wikitext-103/tree/main), from Salesforce WikiText | 541 MB | CC BY-SA 4.0 |

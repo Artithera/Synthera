@@ -52,8 +52,9 @@ fn save_manifest(root: &Path, all: &BTreeMap<String,Entry>) -> Result<()> {
     fs::rename(stage,path)?;
     Ok(())
 }
-fn dataset_specs(kind: &str) -> Result<Vec<(&'static str,&'static str,&'static str)>> {
-    type Source = (&'static str,&'static str,&'static str);
+type Source = (&'static str, &'static str, &'static str);
+
+fn dataset_specs(kind: &str) -> Result<Vec<Source>> {
     const W103: [Source;3] = [
         ("train","wikitext103.txt","https://huggingface.co/datasets/segyges/wikitext-103/resolve/main/wiki.train.raw"),
         ("validation","wikitext103.txt","https://huggingface.co/datasets/segyges/wikitext-103/resolve/main/wiki.valid.raw"),
@@ -110,10 +111,68 @@ pub fn prepare_holdout(
     split: HoldoutSplit,
     report: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    if opts.max_train_mib.is_some() {
-        return Err("--max-train-mib cannot be combined with --split".into());
-    }
     prepare_selected(opts, Some(split), report)
+}
+
+/// Check an existing held-out corpus against the local manifest, without
+/// changing any files or invoking the downloader.
+pub fn verify_holdout(
+    opts: &DownloadOptions,
+    split: HoldoutSplit,
+    mut report: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let sources = selected_sources(opts, Some(split))?;
+    let root = &opts.directory;
+    let manifest = entries(root)?;
+    for (split, name, url) in sources {
+        let relative = format!("{split}/{name}");
+        if let Some(issue) = cache_issue(&root.join(&relative), manifest.get(&relative), url, None)? {
+            return Err(format!("{relative}: {issue}").into());
+        }
+        report(&format!("Verified cached file: {relative}"))?;
+    }
+    Ok(())
+}
+
+fn selected_sources(opts: &DownloadOptions, selected: Option<HoldoutSplit>) -> Result<Vec<Source>> {
+    let mut sources = dataset_specs(&opts.dataset)?;
+    if let Some(split) = selected {
+        if opts.max_train_mib.is_some() {
+            return Err("--max-train-mib cannot be combined with --split".into());
+        }
+        let split = split.directory();
+        sources.retain(|(candidate, _, _)| *candidate == split);
+        if sources.is_empty() {
+            return Err(format!("dataset {} has no {split} split", opts.dataset).into());
+        }
+    }
+    Ok(sources)
+}
+
+// A cache mismatch can be repaired by preparation, but read-only verification
+// must report it. Keep provenance, extent and hash checks identical.
+fn cache_issue(
+    target: &Path,
+    entry: Option<&Entry>,
+    url: &str,
+    limit: Option<u64>,
+) -> Result<Option<&'static str>> {
+    let Some(info) = entry else {
+        return Ok(Some("missing manifest entry"));
+    };
+    if info.source != url || info.cap != limit {
+        return Ok(Some("manifest source or download limit mismatch"));
+    }
+    if !target.is_file() {
+        return Ok(Some("missing corpus file or not a regular file"));
+    }
+    if info.size == 0 || target.metadata()?.len() != info.size {
+        return Ok(Some("corpus byte length mismatch or empty corpus"));
+    }
+    if hash::file(target)? != info.checksum {
+        return Ok(Some("corpus SHA-256 mismatch"));
+    }
+    Ok(None)
 }
 
 fn prepare_selected(
@@ -121,15 +180,8 @@ fn prepare_selected(
     selected: Option<HoldoutSplit>,
     mut report: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let mut sources = dataset_specs(&opts.dataset)?;
+    let sources = selected_sources(opts, selected)?;
     let train_limit = cap(opts)?;
-    if let Some(split) = selected {
-        let split = split.directory();
-        sources.retain(|(candidate, _, _)| *candidate == split);
-        if sources.is_empty() {
-            return Err(format!("dataset {} has no {split} split", opts.dataset).into());
-        }
-    }
     fs::create_dir_all(&opts.directory)?;
     let root=&opts.directory;
     let mut manifest=entries(root)?;
@@ -138,11 +190,12 @@ fn prepare_selected(
         let target=root.join(&relative);
         let limit=if split=="train" {train_limit} else {None};
         let previous=manifest.get(&relative);
-        if let Some(info)=previous {
-            if info.source==url && info.cap==limit && target.is_file()
-                && info.size==target.metadata()?.len() && hash::file(&target)?==info.checksum {
-                report(&format!("Verified cached file: {relative} ({:.1} MiB)",
-                    info.size as f64/MIB as f64))?;
+        if let Some(info) = previous {
+            if cache_issue(&target, Some(info), url, limit)?.is_none() {
+                report(&format!(
+                    "Verified cached file: {relative} ({:.1} MiB)",
+                    info.size as f64 / MIB as f64
+                ))?;
                 continue;
             }
         }
