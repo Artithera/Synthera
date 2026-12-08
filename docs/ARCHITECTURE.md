@@ -2660,6 +2660,64 @@ the first input embedding without cutting the forward
 state. The ordinary update retains its original uncut
 behavior; model format and application defaults are unchanged.
 
+### Can joint training predict what the trigram misses?
+
+Freeze the previous fit-only trigram. Train a second
+predictor on the next, nonoverlapping 32 KiB of the same
+architecture file. The joint model adds native logits
+to log trigram probabilities. All 256 normalized
+probabilities drive both the loss gradient and observed
+surprise. Initialize the output and bias rows to zero so
+the first prediction is exactly the prior. Train 15
+passes with rate 0.04 and 32-byte optimizer and route
+intervals. Use the same fit bytes and update schedule
+for a separately trained, context-independent bias
+correction. Each learned arm sees 491,520 bytes;
+each recurrent run made 15,360 updates with no clipping.
+
+| Held-out excerpt | Frozen trigram | + fitted bias | + joint residual | Joint, reset every 16 bytes |
+| --- | ---: | ---: | ---: | ---: |
+| CPU inference | 3.195787471 | 3.186794593 | 3.186781878 | 3.186783256 |
+| Online adaptation | 3.285260294 | 3.287899822 | 3.287887080 | 3.287889455 |
+
+Bits per byte over all 16,384 positions in each excerpt,
+averaged over seeds 73, 101 and 199 for the joint model.
+Joint training improved on the bias-only fit in all six
+pairs, but by only 0.0000113 to 0.0000154 BPB. Cutting
+dynamic state every 16 bytes cost 0.0000010 to 0.0000033
+BPB, at the joint stream's exact ordered routes with
+the same explicit trigram context. On CPU inference the
+full gain over the original trigram was about 0.00901
+BPB; bias alone explains over 99.8% of that gain. On
+online adaptation the learned correction worsened
+trigram loss by about 0.00263 BPB. Top-1 accuracy did not
+improve over frozen trigram on either excerpt.
+
+This does not support a useful long-context gain from
+this joint objective under the tested budget. The two
+held-outs are related documents, and the reset keeps
+older information that might be encoded in the selected
+routes. It does not follow that the corpus lacks
+predictable longer context. A useful next check is a
+bounded exact suffix cache that sees only already scored
+bytes, matched against a short-suffix cache with the
+same storage budget and no future observations.
+
+Use the preceding benchmark's pinned inputs and add
+the residual training slice. Its SHA-256 is
+`c5d89be9c1022daf02c850ec3ae11223b17940542a16d5138ad14eea0d1ae6e7`.
+
+```bash
+pin=80865b9fec4344a8c05c4404da45cb6c223fbc49
+git show "$pin:docs/ARCHITECTURE.md" | head -c 65536 | tail -c 32768 > "$d/residual-fit"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_joint_trigram_residual -- --ignored --nocapture
+```
+
+About 47 seconds after compilation on one cloud CPU. All
+nine result rows reproduced exactly.
+This is test-only; no production change or checkpoints.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
