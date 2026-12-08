@@ -2826,6 +2826,51 @@ not an isolated lookup throughput measurement. Next, compare
 a bounded exact index against the scan at identical scores,
 reporting its actual storage overhead and CPU cost.
 
+### Can a bounded index preserve the backoff predictor?
+
+Index the same 4,096 observations by a hashed two-byte
+suffix. Each of 4,096 bucket heads and tails points into
+the observation ring, with one 16-bit next link per slot.
+Bucket chains are oldest-first, so the outgoing ring
+entry is always its bucket head and eviction takes
+constant time. Test the actual two- and eight-byte
+keys on every candidate, never treating a hash collision
+as a match. Queries may still scan an entire full bucket:
+this is not a worst-case speedup.
+
+The score-then-observe loop uses the same inputs, cache
+capacity, prior and expiry rule as the scan. Before each
+timing series, every short and long histogram is checked
+against the scan at every input byte. The unit test also
+exercises intentionally colliding keys, empty lookups and
+rollover at small capacities. All score rows repeated
+exactly, and loss and accuracy match the preceding backoff
+probe.
+
+| Same held-out excerpt | Scan median ms | Indexed median ms | Speed ratio | Identical BPB |
+| --- | ---: | ---: | ---: | ---: |
+| Online adaptation, second block | 121.97 | 90.18 | 1.35× | 3.03161 |
+| Cross-domain adaptation, remainder | 54.96 | 41.35 | 1.33× | 3.11017 |
+| README prefix | 57.19 | 43.55 | 1.31× | 3.06727 |
+
+Times are seven measured passes per arm after a warm-up,
+alternating arm order, on one pinned AMD EPYC 9V74 CPU in
+release Rust 1.85.0. They include lookup, trigram scoring,
+metric updates and writes; they exclude setup and the
+parity trace. Not a model inference or portability claim.
+The index increases allocated array payload from 68 KiB
+to 92 KiB (24 KiB of links and bucket endpoints, excluding
+allocator metadata, working arrays and the shared prior).
+The next test is whether smaller exact keys remove that
+memory tradeoff without reducing throughput.
+
+Prepare the same hash-checked inputs as above:
+
+```bash
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_exact_suffix_index -- --ignored --nocapture
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
