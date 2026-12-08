@@ -1247,7 +1247,7 @@ struct LocalPriorSlot {
 }
 
 impl LocalPriorSlot {
-    fn predict(&self, key: u16, target: u8, base: f64) -> f64 {
+    fn predict<const K: u32>(&self, key: u16, target: u8, base: f64) -> f64 {
         if self.len == 0 || self.key != key {
             return base;
         }
@@ -1255,7 +1255,7 @@ impl LocalPriorSlot {
             .iter()
             .filter(|&&b| b == target)
             .count();
-        (hits as f64 + 16.0 * base) / (f64::from(self.len) + 16.0)
+        (hits as f64 + f64::from(K) * base) / (f64::from(self.len) + f64::from(K))
     }
 
     fn observe(&mut self, key: u16, target: u8) {
@@ -1281,21 +1281,26 @@ fn local_prior_index(key: u16, shift: u32) -> usize {
 fn local_prior_is_exact_key_and_retains_28_matching_observations() {
     let mut slot = LocalPriorSlot::default();
     let base = 0.25;
-    assert_eq!(slot.predict(123, 7, base), base);
+    assert_eq!(slot.predict::<16>(123, 7, base), base);
     slot.observe(123, 7);
-    assert_eq!(slot.predict(123, 7, base), 5.0 / 17.0);
+    assert_eq!(slot.predict::<16>(123, 7, base), 5.0 / 17.0);
+    assert_eq!(slot.predict::<32>(123, 7, base), 9.0 / 33.0);
+    let total: f64 = (0..=u8::MAX)
+        .map(|byte| slot.predict::<32>(123, byte, 1.0 / VOCAB as f64))
+        .sum();
+    assert!((total - 1.0).abs() < 1e-12);
     for _ in 0..28 {
         slot.observe(123, 8);
     }
-    assert_eq!(slot.predict(123, 7, base), 4.0 / 44.0);
-    assert_eq!(slot.predict(123, 8, base), 32.0 / 44.0);
+    assert_eq!(slot.predict::<16>(123, 7, base), 4.0 / 44.0);
+    assert_eq!(slot.predict::<16>(123, 8, base), 32.0 / 44.0);
     let collision = (0..=u16::MAX)
         .find(|&key| key != 123 && local_prior_index(key, 25) == local_prior_index(123, 25))
         .unwrap();
-    assert_eq!(slot.predict(collision, 8, base), base);
+    assert_eq!(slot.predict::<16>(collision, 8, base), base);
     slot.observe(collision, 8);
-    assert_eq!(slot.predict(123, 8, base), base);
-    assert_eq!(slot.predict(collision, 8, base), 5.0 / 17.0);
+    assert_eq!(slot.predict::<16>(123, 8, base), base);
+    assert_eq!(slot.predict::<16>(collision, 8, base), 5.0 / 17.0);
     assert_eq!(std::mem::size_of::<LocalPrior>(), ONLINE_BUDGET);
     assert_eq!(
         std::mem::size_of::<[LocalPriorSlot; HYBRID_SLOTS]>(),
@@ -1308,7 +1313,7 @@ fn local_prior_is_exact_key_and_retains_28_matching_observations() {
 
 // Spatial order encodes recency: way zero is newest, the last way is the
 // victim. No extra per-slot or per-bucket metadata.
-fn step_prior_cache<const WAYS: usize>(
+fn step_prior_cache<const WAYS: usize, const K: u32>(
     local: &mut [LocalPriorSlot],
     start: usize,
     key: u16,
@@ -1319,7 +1324,7 @@ fn step_prior_cache<const WAYS: usize>(
     let way = bucket
         .iter()
         .position(|slot| slot.len != 0 && slot.key == key);
-    let p = way.map_or(base, |i| bucket[i].predict(key, target, base));
+    let p = way.map_or(base, |i| bucket[i].predict::<K>(key, target, base));
     let i = way.unwrap_or(WAYS - 1);
     bucket[i].observe(key, target);
     // For two ways this is one swap; the one-way control does not move.
@@ -1337,7 +1342,7 @@ fn two_way_prior_moves_hits_to_front_and_evicts_only_lru() {
     let mut colliders = (1..=u16::MAX).filter(|&k| local_prior_index(k, 27) == 0);
     let b = colliders.next().unwrap();
     let c = colliders.next().unwrap();
-    let mut step = |key, target| step_prior_cache::<2>(&mut slots, 0, key, target, 0.25);
+    let mut step = |key, target| step_prior_cache::<2, 16>(&mut slots, 0, key, target, 0.25);
     assert_eq!(step(a, 7), (0.25, false));
     assert_eq!(step(b, 8), (0.25, false));
     assert_eq!(step(a, 7), (5.0 / 17.0, true));
@@ -1354,10 +1359,10 @@ fn score_prior_budget(
     local: Option<&mut [LocalPriorSlot]>,
     audit: impl FnMut(usize, Option<(usize, bool)>, f64, f64),
 ) -> ([f64; 5], [u32; 5]) {
-    score_prior_budget_ways::<1>(stream, model, marginal, local, audit)
+    score_prior_budget_ways::<1, 16>(stream, model, marginal, local, audit)
 }
 
-fn score_prior_budget_ways<const WAYS: usize>(
+fn score_prior_budget_ways<const WAYS: usize, const K: u32>(
     stream: &[(u8, usize)],
     model: &RankedPriorRows,
     marginal: &[f64; VOCAB],
@@ -1383,7 +1388,7 @@ fn score_prior_budget_ways<const WAYS: usize>(
             .filter(|_| row.is_some_and(|index| model.allows_correction(index)))
         {
             let index = local_prior_index(history, shift) * WAYS;
-            let (p, hit) = step_prior_cache::<WAYS>(local, index, history, byte, base_p);
+            let (p, hit) = step_prior_cache::<WAYS, K>(local, index, history, byte, base_p);
             (p, Some((index, hit)))
         } else {
             (base_p, None)
@@ -1627,20 +1632,31 @@ fn compare_prior_cache_placement(
     schedule: &str,
     stream: &[(u8, usize)],
 ) {
-    fn run<const WAYS: usize>(
+    struct CacheScores {
+        bits: [f64; 5],
+        counts: [u32; 5],
+        eligible: [u32; 5],
+        hits: [u32; 5],
+        // Test-only full trace records touched bucket and exact hit, not just counts.
+        touched: Vec<Option<(usize, bool)>>,
+    }
+
+    fn run<const WAYS: usize, const K: u32>(
         models: &PriorBudgetModels,
         stream: &[(u8, usize)],
-    ) -> ([f64; 5], [u32; 5], [u32; 5], [u32; 5]) {
+    ) -> CacheScores {
         let mut local = [LocalPriorSlot::default(); HYBRID_SLOTS];
         let mut eligible = [0; 5];
         let mut hits = [0; 5];
-        let (bits, counts) = score_prior_budget_ways::<WAYS>(
+        let mut touched = Vec::with_capacity(stream.len());
+        let (bits, counts) = score_prior_budget_ways::<WAYS, K>(
             stream,
             &models.hybrid,
             &models.marginal,
             Some(&mut local),
-            |i, touched, _, _| {
-                if let Some((_, hit)) = touched {
+            |i, event, _, _| {
+                touched.push(event);
+                if let Some((_, hit)) = event {
                     for bin in [0, stream[i].1] {
                         eligible[bin] += 1;
                         hits[bin] += u32::from(hit);
@@ -1648,24 +1664,47 @@ fn compare_prior_cache_placement(
                 }
             },
         );
-        (bits, counts, eligible, hits)
+        CacheScores {
+            bits,
+            counts,
+            eligible,
+            hits,
+            touched,
+        }
     }
-    let (direct, counts, eligible, direct_hits) = run::<1>(models, stream);
-    let (two_way, two_counts, two_eligible, two_hits) = run::<2>(models, stream);
-    assert_eq!(counts, two_counts);
-    assert_eq!(eligible, two_eligible);
-    assert_eq!((direct, counts), models.score_hybrid(stream));
+    let direct = run::<1, 16>(models, stream);
+    let two_way = run::<2, 16>(models, stream);
+    let direct_strong = run::<1, 32>(models, stream);
+    let two_strong = run::<2, 32>(models, stream);
+    let (frozen, counts) = score_budget_arm(stream, &models.expanded, &models.marginal, false);
+    for (old, strong) in [(&direct, &direct_strong), (&two_way, &two_strong)] {
+        assert_eq!(old.counts, counts);
+        assert_eq!(old.counts, strong.counts);
+        assert_eq!(old.touched, strong.touched);
+    }
+    assert_eq!(direct.eligible, two_way.eligible);
+    assert_eq!((direct.bits, counts), models.score_hybrid(stream));
     for (i, bin) in PRIOR_BINS.into_iter().enumerate() {
-        assert!(direct_hits[i] <= eligible[i] && two_hits[i] <= eligible[i]);
+        let eligible = direct.eligible[i];
+        assert!(direct.hits[i] <= eligible && two_way.hits[i] <= eligible);
         let n = counts[i];
         println!(
             "CACHE_PLACEMENT,{schedule},{bin},{n},{},{},{},{:.9},{:.9}",
-            eligible[i],
-            direct_hits[i],
-            two_hits[i],
-            direct[i] / f64::from(n),
-            two_way[i] / f64::from(n),
+            eligible,
+            direct.hits[i],
+            two_way.hits[i],
+            direct.bits[i] / f64::from(n),
+            two_way.bits[i] / f64::from(n),
         );
+        let [f, d16, d32, t16, t32] = [
+            frozen[i],
+            direct.bits[i],
+            direct_strong.bits[i],
+            two_way.bits[i],
+            two_strong.bits[i],
+        ]
+        .map(|sum| sum / f64::from(n));
+        println!("CACHE_WEIGHT,{schedule},{bin},{n},{f:.9},{d16:.9},{d32:.9},{t16:.9},{t32:.9}");
     }
 }
 
