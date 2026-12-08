@@ -765,14 +765,15 @@ fn compact_prior_p(
     marginal: &[f64; VOCAB],
     key: Option<u16>,
     target: u8,
-) -> f64 {
+) -> (f64, bool) {
     let target = usize::from(target);
     let backoff = marginal[target];
-    key.and_then(|context| rows.binary_search_by_key(&context, |row| row.context).ok())
-        .map_or(backoff, |i| {
-            let row = &rows[i];
-            (f64::from(row.counts[target]) + 16.0 * backoff) / (f64::from(row.total) + 16.0)
-        })
+    let index = key.and_then(|context| rows.binary_search_by_key(&context, |row| row.context).ok());
+    index.map_or((backoff, false), |i| {
+        let row = &rows[i];
+        let p = (f64::from(row.counts[target]) + 16.0 * backoff) / (f64::from(row.total) + 16.0);
+        (p, true)
+    })
 }
 
 #[test]
@@ -786,7 +787,11 @@ fn compact_prior_rows_normalize_and_never_join_fit_inputs() {
     let marginal = [1.0 / VOCAB as f64; VOCAB];
     for key in [None, Some(rows[0].context), Some(0)] {
         let sum: f64 = (0..VOCAB)
-            .map(|byte| compact_prior_p(&rows, &marginal, key, byte as u8))
+            .map(|byte| {
+                let (p, hit) = compact_prior_p(&rows, &marginal, key, byte as u8);
+                assert_eq!(hit, key == Some(rows[0].context));
+                p
+            })
             .sum();
         assert!((sum - 1.0).abs() < 1e-12);
     }
@@ -857,6 +862,7 @@ fn heldout_memory_matched_prior_mixture() {
         let (mut seen, mut history, mut odds) = (0, 0_u16, 0.0);
         let mut counts = [0; 5];
         let mut loss = [[0.0; 3]; 5];
+        let mut support = [(0_u32, [0.0; 3]); 8];
         for j in 0..segments.len() {
             let (source, len) = segments[if trial == 0 {
                 j
@@ -867,20 +873,23 @@ fn heldout_memory_matched_prior_mixture() {
             assert!(end <= (trial + 1) * 4096);
             for (offset, &byte) in fixtures[source][cursor[source]..end].iter().enumerate() {
                 let key = (seen >= 2).then_some(history);
-                let p = compact_prior_p(prose_rows, &marginal, key, byte);
-                let q = compact_prior_p(rust_rows, &marginal, key, byte);
+                let (p, prose_hit) = compact_prior_p(prose_rows, &marginal, key, byte);
+                let (q, rust_hit) = compact_prior_p(rust_rows, &marginal, key, byte);
+                let (baseline, pooled_hit) = compact_prior_p(&pooled, &marginal, key, byte);
                 let w = selector_weight(odds);
-                let scores = [
-                    compact_prior_p(&pooled, &marginal, key, byte),
-                    (p + q) * 0.5,
-                    p * (1.0 - w) + q * w,
-                ];
+                let scores = [baseline, (p + q) * 0.5, p * (1.0 - w) + q * w];
+                // This is retrospective accounting only; no bin affects the predictions.
+                let mask = (usize::from(pooled_hit) << 2)
+                    | (usize::from(prose_hit) << 1)
+                    | usize::from(rust_hit);
+                support[mask].0 += 1;
                 let bin = if source < 2 { 1 } else { 3 } + usize::from(j == 0 || offset >= 64);
                 for (a, value) in scores.into_iter().enumerate() {
                     assert!(value > 0.0 && value <= 1.0);
                     let bits = -value.log2();
                     loss[0][a] += bits;
                     loss[bin][a] += bits;
+                    support[mask].1[a] += bits;
                 }
                 counts[0] += 1;
                 counts[bin] += 1;
@@ -891,6 +900,23 @@ fn heldout_memory_matched_prior_mixture() {
             cursor[source] = end;
         }
         assert_eq!(counts[0], counts[1..].iter().sum());
+        let support_n: u32 = support.iter().map(|(n, _)| n).sum();
+        assert_eq!(counts[0], support_n);
+        for arm in 0..3 {
+            let sum: f64 = support.iter().map(|(_, loss)| loss[arm]).sum();
+            assert!((loss[0][arm] - sum).abs() / f64::from(support_n) < 1e-10);
+        }
+        assert!((support[0].1[0] - support[0].1[2]).abs() < 1e-10);
+        for (mask, (n, bits)) in support.into_iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let [pooled, equal, causal] = bits.map(|value| value / f64::from(n));
+            let contribution = (bits[2] - bits[0]) / f64::from(support_n);
+            println!(
+                "COMPACT_SUPPORT,{trial},{mask:03b},{n},{pooled:.9},{equal:.9},{causal:.9},{contribution:.9}"
+            );
+        }
         for ((bin, n), sums) in [
             "all",
             "to_prose_64",
