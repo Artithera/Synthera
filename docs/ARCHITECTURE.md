@@ -3133,6 +3133,68 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_causal_prior_selector -- --ignored --nocapture
 ```
 
+### Compact priors at matched fitted storage
+
+Does the adaptive mixture still win against a single pooled prior when
+both get the same storage and fit examples? Keep the 256 most frequent
+two-byte contexts from the pooled fit, or 128 per expert from its own
+domain fit. Resolve ties by numeric context key. Each retained context
+has dense u16 byte counts plus a u16 key and total. All arms share the
+same add-one pooled unigram backoff with 16 pseudocounts; unseen or
+dropped contexts use only that unigram. Fit trigrams within each input
+file, never across the fit boundary. The two-expert arms are equal
+weight and the unchanged 64-byte causal selector from above.
+
+Every arm uses both pinned 32 KiB training inputs. The pooled and paired
+layouts each occupy 134,160 fitted bytes on the measured 64-bit build:
+256 rows × 516 bytes, one boxed-slice handle and the shared unigram
+array. The causal arm adds one 8-byte running log-odds value. This is
+fitted representation size, not allocation overhead, fit-time peak
+memory or throughput. The probe scores target log loss only.
+
+Four new held-out source files supply two disjoint 13,568-byte streams.
+Alternate the eight blocks listed in the test (512–3,072 bytes). A
+reads each file forwards from byte 0 in the given block order. B uses
+the reversed block order, still reading bytes forwards within each
+file from byte 4,096. Each stream carries context and selector state
+across joins; no labels or boundary resets enter prediction. SHA-256
+pins both fits and all four inputs. None of the four 8 KiB inputs share
+an exact 64-byte span with either fit, but all files come from this repo.
+
+| Stream | Pooled | Equal mix | Causal mix |
+| --- | ---: | ---: | ---: |
+| A | 4.093162 | 4.322843 | 4.233551 |
+| B | 3.683862 | 3.942011 | 3.849881 |
+
+Lower is better (bits per byte). Causal weighting helped the split
+models by 0.0893 and 0.0921 BPB, but the pooled model still won by
+0.1404 and 0.1660 BPB versus causal. Pooling also won in both directions
+within 64 bytes of a join (192–256 bytes per bin); causal was slightly
+worse than equal going into Rust on B (4.3634 vs 4.3395). All 11 size
+and score rows repeat exactly across two one-CPU runs.
+
+This is a negative deployment result for this row layout and budget,
+not a disproof of adaptive selection. Relative to the prior-only
+comparison above, the backing distribution, storage constraints and
+test sources all changed. Within this experiment we cannot assign the
+pooled gain to better coverage, more samples per row or both. Keep the
+pooled predictor as the baseline. A useful next diagnostic is paired
+loss on contexts covered by both layouts versus only one, to see
+whether a shared base with a few local corrections is worth testing.
+
+Reuse the same two fitted inputs as above. Add fresh held-out sources
+from the base commit (no corpus bytes committed):
+
+```bash
+pin=646170f04943cd933bb8fc205f699fed468e6236
+git show "$pin:docs/CROSS_DOMAIN_ADAPTATION.md" | head -c 8192 > "$d/prose_cross"
+git show "$pin:docs/CPU_INFERENCE.md" | head -c 8192 > "$d/prose_cpu"
+git show "$pin:src/main.rs" | head -c 8192 > "$d/rust_cli"
+git show "$pin:src/format.rs" | head -c 8192 > "$d/rust_format"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_memory_matched_prior_mixture -- --ignored --nocapture
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

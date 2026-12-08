@@ -726,3 +726,185 @@ fn heldout_causal_prior_selector() {
         }
     }
 }
+
+#[derive(Clone)]
+struct CompactPriorRow {
+    context: u16,
+    total: u16,
+    counts: [u16; VOCAB],
+}
+
+fn compact_history(previous: u8, input: u8) -> u16 {
+    u16::from_be_bytes([previous, input])
+}
+
+fn fit_compact_rows(corpora: &[&[u8]], limit: usize) -> Vec<CompactPriorRow> {
+    let mut rows = std::collections::BTreeMap::new();
+    for corpus in corpora {
+        for triple in corpus.windows(3) {
+            let context = compact_history(triple[0], triple[1]);
+            let row = rows.entry(context).or_insert(CompactPriorRow {
+                context,
+                total: 0,
+                counts: [0; VOCAB],
+            });
+            row.total = row.total.checked_add(1).unwrap();
+            let count = &mut row.counts[usize::from(triple[2])];
+            *count = count.checked_add(1).unwrap();
+        }
+    }
+    let mut ranked: Vec<_> = rows.into_values().collect();
+    ranked.sort_unstable_by_key(|row| (std::cmp::Reverse(row.total), row.context));
+    ranked.truncate(limit);
+    ranked.sort_unstable_by_key(|row| row.context);
+    ranked
+}
+
+fn compact_prior_p(
+    rows: &[CompactPriorRow],
+    marginal: &[f64; VOCAB],
+    key: Option<u16>,
+    target: u8,
+) -> f64 {
+    let target = usize::from(target);
+    let backoff = marginal[target];
+    key.and_then(|context| rows.binary_search_by_key(&context, |row| row.context).ok())
+        .map_or(backoff, |i| {
+            let row = &rows[i];
+            (f64::from(row.counts[target]) + 16.0 * backoff) / (f64::from(row.total) + 16.0)
+        })
+}
+
+#[test]
+fn compact_prior_rows_normalize_and_never_join_fit_inputs() {
+    let rows = fit_compact_rows(&[b"abcabc", b"abc"], 2);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].context, compact_history(b'a', b'b'));
+    assert_eq!(rows[0].total, 3);
+    assert_eq!(rows[1].context, compact_history(b'b', b'c'));
+    assert_eq!(rows[1].total, 1);
+    let marginal = [1.0 / VOCAB as f64; VOCAB];
+    for key in [None, Some(rows[0].context), Some(0)] {
+        let sum: f64 = (0..VOCAB)
+            .map(|byte| compact_prior_p(&rows, &marginal, key, byte as u8))
+            .sum();
+        assert!((sum - 1.0).abs() < 1e-12);
+    }
+}
+
+const COMPACT_SOURCES: [(&str, &str); 4] = [
+    (
+        "prose_cross",
+        "d971efd7d6bdc612f861ea11aa8e91d414f3b9b1d0153912d6c35fc0e20784b4",
+    ),
+    (
+        "prose_cpu",
+        "93aae152443d8c2a0aa7dbb098cc2adc287c2d74391f1dbcbd39d50b205e81d5",
+    ),
+    (
+        "rust_cli",
+        "70042dc8106e2cad40008e71fce7d3dba3a05aec57a810d35d6dd8bcabdd2853",
+    ),
+    (
+        "rust_format",
+        "f975f557bc27e21d0a76edb1510525789c59f5532314bcb43f51b28d50d80dce",
+    ),
+];
+
+#[test]
+#[ignore = "memory-matched prior probe; requires pinned SYNTHERA_HORIZON_DIR data"]
+fn heldout_memory_matched_prior_mixture() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let prose = backoff_fit(root);
+    let rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let mut marginal = [1.0; VOCAB];
+    for &byte in prose.iter().chain(&rust) {
+        marginal[usize::from(byte)] += 1.0;
+    }
+    for count in &mut marginal {
+        *count /= (prose.len() + rust.len() + VOCAB) as f64;
+    }
+    let pooled = fit_compact_rows(&[&prose, &rust], 256).into_boxed_slice();
+    let mut specialists = fit_compact_rows(&[&prose], 128);
+    specialists.extend(fit_compact_rows(&[&rust], 128));
+    let specialists = specialists.into_boxed_slice();
+    assert_eq!(pooled.len(), 256);
+    assert_eq!(specialists.len(), pooled.len());
+    let (prose_rows, rust_rows) = specialists.split_at(128);
+    let fitted_bytes = std::mem::size_of_val(pooled.as_ref())
+        + std::mem::size_of_val(&pooled)
+        + std::mem::size_of_val(&marginal);
+    println!("COMPACT_MEM,{fitted_bytes},{}", std::mem::size_of::<f64>());
+    let fixtures = COMPACT_SOURCES.map(|(name, sha)| checked_input(root, name, 8192, sha));
+    let segments = [
+        (0, 512),
+        (2, 2048),
+        (1, 1792),
+        (3, 1024),
+        (0, 3072),
+        (2, 1536),
+        (1, 1024),
+        (3, 2560),
+    ];
+    for trial in 0..2 {
+        let mut cursor = [trial * 4096; 4];
+        let (mut seen, mut history, mut odds) = (0, 0_u16, 0.0);
+        let mut counts = [0; 5];
+        let mut loss = [[0.0; 3]; 5];
+        for j in 0..segments.len() {
+            let (source, len) = segments[if trial == 0 {
+                j
+            } else {
+                segments.len() - 1 - j
+            }];
+            let end = cursor[source] + len;
+            assert!(end <= (trial + 1) * 4096);
+            for (offset, &byte) in fixtures[source][cursor[source]..end].iter().enumerate() {
+                let key = (seen >= 2).then_some(history);
+                let p = compact_prior_p(prose_rows, &marginal, key, byte);
+                let q = compact_prior_p(rust_rows, &marginal, key, byte);
+                let w = selector_weight(odds);
+                let scores = [
+                    compact_prior_p(&pooled, &marginal, key, byte),
+                    (p + q) * 0.5,
+                    p * (1.0 - w) + q * w,
+                ];
+                let bin = if source < 2 { 1 } else { 3 } + usize::from(j == 0 || offset >= 64);
+                for (a, value) in scores.into_iter().enumerate() {
+                    assert!(value > 0.0 && value <= 1.0);
+                    let bits = -value.log2();
+                    loss[0][a] += bits;
+                    loss[bin][a] += bits;
+                }
+                counts[0] += 1;
+                counts[bin] += 1;
+                odds = selector_update(odds, p, q);
+                history = (history << 8) | u16::from(byte);
+                seen += 1;
+            }
+            cursor[source] = end;
+        }
+        assert_eq!(counts[0], counts[1..].iter().sum());
+        for ((bin, n), sums) in [
+            "all",
+            "to_prose_64",
+            "other_prose",
+            "to_rust_64",
+            "other_rust",
+        ]
+        .into_iter()
+        .zip(counts)
+        .zip(loss)
+        {
+            assert!(n > 0);
+            let [pooled, equal, causal] = sums.map(|bits| bits / f64::from(n));
+            println!("COMPACT_SCORE,{trial},{bin},{n},{pooled:.9},{equal:.9},{causal:.9}");
+        }
+    }
+}
