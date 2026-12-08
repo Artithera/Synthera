@@ -3195,6 +3195,42 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_memory_matched_prior_mixture -- --ignored --nocapture
 ```
 
+#### Where pooling gains its advantage
+
+Re-score the same #128 bytes with the same fitted rows and causal
+selector. For each predicted byte, log which of the pooled, prose and
+Rust tables retain its two-byte context. Bin labels are retrospective
+only and never affect prediction. A bin's contribution is its total
+causal loss minus its total pooled loss, divided by all 13,568 bytes
+in that stream. Positive values favor pooling; rows sum to the
+whole-stream difference.
+
+| Retained row(s) | A bytes | A contribution (BPB) | B bytes | B contribution (BPB) |
+| --- | ---: | ---: | ---: | ---: |
+| None | 4,043 | 0.0000 | 3,473 | 0.0000 |
+| Rust only | 4 | -0.0008 | 3 | +0.0004 |
+| Pooled only | 1,120 | +0.1298 | 999 | +0.1249 |
+| Pooled and Rust | 1,162 | +0.0210 | 1,212 | +0.0421 |
+| Pooled and prose | 1,990 | +0.0304 | 1,996 | +0.0283 |
+| All three | 5,249 | -0.0401 | 5,885 | -0.0297 |
+| Total | 13,568 | +0.1404 | 13,568 | +0.1660 |
+
+Contexts missing from both specialists account for roughly 92% and 75%
+of the net pooled advantage (pooled-only row). Where both specialists
+also retain the context, causal weighting instead beats pooling by
+0.1036 and 0.0684 BPB within that bin. Equal weighting loses to pooling
+there on both streams (+0.0361 and +0.0593 BPB). Nothing in this analysis
+labels a context by the document type. The three-way-retained bin also
+differs in context frequency and class composition, so this does not
+show that retaining one more row would produce the same gain everywhere.
+
+All 12 coverage rows repeated exactly; original 11 rows match the prior
+run byte for byte. This is a decomposition of the same benchmark, not
+an independent replication or a test of a hybrid. Protect shared
+coverage before adding specialist state. An exact sparse representation
+of nonzero counts would test whether the shared rows can first be made
+cheaper without changing predictions or spending more storage.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
