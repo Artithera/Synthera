@@ -3621,6 +3621,40 @@ compare one predeclared stronger fixed-prior weight against 16 at both
 placements to test whether it reduces early loss without changing
 which keys survive.
 
+### Double the frozen weight without changing the cache
+
+Compare the original 16 frozen pseudo-counts with one predeclared
+alternative, 32, in both the direct and two-way half-split arms.
+Probability on a hit is `(local successor count + k × fitted
+probability) / (local observation count + k)`. At a full 28-byte
+ring, this lowers the local share from 64% to 47%. The fitted rows,
+slot count, replacement, update timing and 4,096-byte increment are
+unchanged; each placement has the exact same pre-update touch/hit
+trace at both weights. On a miss the probability remains frozen.
+The unit test checks the stronger formula and probability mass.
+
+| Schedules | Direct: overall BPB increase | Two-way: overall BPB increase | Early bins helped, direct / two-way |
+| --- | ---: | ---: | ---: |
+| Earlier uneven (2) | 0.023–0.025 | 0.028–0.031 | 2/4 / 3/4 |
+| Earlier switches (4) | 0.003–0.016 | 0.001–0.019 | 3/8 / 4/8 |
+| Fresh switches (4) | 0.002–0.007 | 0.002–0.008 | 3/8 / 3/8 |
+
+Doubling the fixed weight raised overall loss on every schedule at
+each placement (20/20 comparisons). It lowered loss in only 8/20
+direct and 10/20 two-way first-64 directional bins. The stronger
+weight also erased the two-way arm's narrow advantage over full
+frozen on fresh B / 384. These are paired results on the same
+excerpts, not a search for the best weight. They reject 32 as a
+blanket improvement in this test, not all more cautious updates.
+
+The 50 new `CACHE_WEIGHT` rows repeated exactly and all 526 earlier
+non-timing rows matched. Reuse the pinned inputs and command above.
+Do not change the production model. Next, qualify an independent
+held-out source or audit whether specific pre-existing history
+states, rather than an entire switch bin, predict when extra
+shrinkage helps; do not select another constant from these same
+aggregate results.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
