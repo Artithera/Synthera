@@ -443,6 +443,27 @@ fn long_match_mixing_shrinks_rare_matches_without_changing_no_hit() {
     assert!(count_weight(16) > count_weight(4));
 }
 
+const BLEND_TEST: [(&str, &str, usize, &str); 3] = [
+    (
+        "test",
+        "model_second",
+        16_384,
+        "001a5ca8a6b8b7104a7ef601202b62c971f10c43651ff707bf77e5bd1cbd1896",
+    ),
+    (
+        "test",
+        "train_tail",
+        11_348,
+        "42b7e2cac5e32924d3f4297aa36a6d711b46904a22cd6ebbd13ca0369b5adc63",
+    ),
+    (
+        "test",
+        "architecture_fifth",
+        16_384,
+        "1bced0d2643e4c7b6654978c581ad96103fc94df8549c8d6b0ea8d9aca4f03f0",
+    ),
+];
+
 #[test]
 #[ignore = "pinned development and confirmation slices; requires SYNTHERA_HORIZON_DIR"]
 fn heldout_suffix_count_interpolation() {
@@ -452,28 +473,8 @@ fn heldout_suffix_count_interpolation() {
     let reference = RefCounts::new(&fit);
     let trigram = TriCounts::new(&fit);
     let dev = TRANSFER_TEST.map(|(name, sha)| ("dev", name, 16_384, sha));
-    let final_set = [
-        (
-            "test",
-            "model_second",
-            16_384,
-            "001a5ca8a6b8b7104a7ef601202b62c971f10c43651ff707bf77e5bd1cbd1896",
-        ),
-        (
-            "test",
-            "train_tail",
-            11_348,
-            "42b7e2cac5e32924d3f4297aa36a6d711b46904a22cd6ebbd13ca0369b5adc63",
-        ),
-        (
-            "test",
-            "architecture_fifth",
-            16_384,
-            "1bced0d2643e4c7b6654978c581ad96103fc94df8549c8d6b0ea8d9aca4f03f0",
-        ),
-    ];
     let names = ["short", "hard", "half", "count"];
-    for (split, name, len, sha) in dev.into_iter().chain(final_set) {
+    for (split, name, len, sha) in dev.into_iter().chain(BLEND_TEST) {
         let bytes = checked_input(root, name, len, sha);
         if split == "test" {
             assert_trace(&bytes);
@@ -531,6 +532,76 @@ fn heldout_suffix_count_interpolation() {
                     bin[0].bytes
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "paired frozen-prior domain control; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_suffix_prior_domain_control() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let prose = backoff_fit(root);
+    let rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let dev = TRANSFER_TEST.map(|(name, sha)| ("dev", name, 16_384, sha));
+    for (domain, corpus) in [("prose", prose), ("rust", rust)] {
+        // Only one frozen table is resident at a time. Replay the same
+        // causally ordered cache independently for each prior.
+        let fit = RefCounts::new(&corpus);
+        let trigram = TriCounts::new(&corpus);
+        for (split, name, len, sha) in dev.into_iter().chain(BLEND_TEST) {
+            let bytes = checked_input(root, name, len, sha);
+            let mut cache = BucketCache::<8>::new(CACHE_CAPACITY);
+            let mut score: [Metrics; 4] = std::array::from_fn(|_| Metrics::default());
+            let [mut hard_single, mut half_single] = [Metrics::default(), Metrics::default()];
+            let (mut previous, mut input, mut history) = (START, START, 0_u128);
+            for (i, &target) in bytes.iter().enumerate() {
+                let (short, long) = cache.counts(history);
+                let prior =
+                    std::array::from_fn(|y| trigram.probability(&fit, (previous, input), y));
+                let p_short = distribution(&prior, &short);
+                let p_long = distribution(&prior, &long);
+                let (p_hard, p_half) = if long.1 == 0 {
+                    (p_short, p_short)
+                } else {
+                    (p_long, mix_distributions(&p_short, &p_long, 0.5))
+                };
+                for (meter, p) in
+                    score
+                        .iter_mut()
+                        .zip([prior.map(|value| value as f32), p_short, p_hard, p_half])
+                {
+                    meter.record(&p, target);
+                }
+                if long.1 == 1 {
+                    hard_single.record(&p_hard, target);
+                    half_single.record(&p_half, target);
+                }
+                if i >= MAX_ORDER {
+                    cache.observe(history, target);
+                }
+                history = (history << 8) | u128::from(target);
+                (previous, input) = (input, target.into());
+            }
+            for (label, meter) in ["frozen", "short", "hard", "half"].into_iter().zip(score) {
+                assert_eq!(meter.bytes, len as u64);
+                println!(
+                    "PRIOR_SCORE,{split},{name},{domain},{label},{len},{:.9},{:.9}",
+                    meter.bits_per_byte(),
+                    meter.accuracy()
+                );
+            }
+            println!(
+                "PRIOR_SINGLE,{split},{name},{domain},{},{:.9},{:.9}",
+                hard_single.bytes,
+                hard_single.bits_per_byte(),
+                half_single.bits_per_byte()
+            );
         }
     }
 }
