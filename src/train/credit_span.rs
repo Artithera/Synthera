@@ -7,6 +7,16 @@ pub(crate) fn fit_partitioned<const SPAN: usize>(
     epochs: u32,
     lr: f32,
 ) -> (Metrics, u64, u64) {
+    fit_transformed::<SPAN>(model, fit, epochs, lr, |_, _, _| {})
+}
+
+pub(crate) fn fit_transformed<const SPAN: usize>(
+    model: &mut Model,
+    fit: &[u8],
+    epochs: u32,
+    lr: f32,
+    mut transform: impl FnMut(u16, u16, &mut [f32; VOCAB]),
+) -> (Metrics, u64, u64) {
     assert!(SPAN > 0);
     let chunk = model.config.chunk;
     let mut metrics = Metrics::default();
@@ -15,12 +25,15 @@ pub(crate) fn fit_partitioned<const SPAN: usize>(
     for _ in 0..epochs {
         let mut session = model.session();
         let mut input = START;
+        let mut previous = START;
         for bytes in fit.chunks(chunk) {
             for &target in bytes {
-                let trace = model.trace(&mut session, input, target);
+                let mut trace = model.trace(&mut session, input, target);
+                transform(previous, input, &mut trace.probabilities);
                 metrics.record(&trace.probabilities, target);
                 session.observe(&trace.probabilities, target);
                 window.push(trace);
+                previous = input;
                 input = target.into();
             }
             optimizer.record(update_with_credit_span::<true, SPAN>(model, &window, lr).unwrap());

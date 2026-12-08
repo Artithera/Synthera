@@ -246,3 +246,6 @@ fn heldout_matched_credit_span() {
         }
     }
 }
+
+#[path = "joint_residual.rs"]
+mod joint_residual;
