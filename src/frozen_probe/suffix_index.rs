@@ -1052,9 +1052,18 @@ impl RankedPriorRows {
     }
 
     fn probability(&self, marginal: &[f64; VOCAB], key: Option<u16>, target: u8) -> f64 {
+        let index = key.and_then(|context| self.keys.binary_search(&context).ok());
+        self.probability_for_row(marginal, index, target)
+    }
+
+    fn probability_for_row(
+        &self,
+        marginal: &[f64; VOCAB],
+        index: Option<usize>,
+        target: u8,
+    ) -> f64 {
         let byte = usize::from(target);
         let backoff = marginal[byte];
-        let index = key.and_then(|context| self.keys.binary_search(&context).ok());
         index.map_or(backoff, |i| {
             let word = byte / 64;
             let flag = 1_u64 << (byte % 64);
@@ -1209,6 +1218,265 @@ fn heldout_exact_sparse_pooled_prior() {
                 per_byte(7),
                 per_byte(0),
                 per_byte(14)
+            );
+        }
+    }
+}
+
+const ONLINE_BUDGET: usize = 4096;
+
+#[derive(Default, Clone, Copy)]
+struct LocalPriorSlot {
+    key: u16,
+    len: u8,
+    next: u8,
+    bytes: [u8; 28],
+}
+
+impl LocalPriorSlot {
+    fn predict(&self, key: u16, target: u8, base: f64) -> f64 {
+        if self.len == 0 || self.key != key {
+            return base;
+        }
+        let hits = self.bytes[..usize::from(self.len)]
+            .iter()
+            .filter(|&&b| b == target)
+            .count();
+        (hits as f64 + 16.0 * base) / (f64::from(self.len) + 16.0)
+    }
+
+    fn observe(&mut self, key: u16, target: u8) {
+        if self.key != key {
+            *self = Self {
+                key,
+                ..Self::default()
+            };
+        }
+        self.bytes[usize::from(self.next)] = target;
+        self.next = (self.next + 1) % self.bytes.len() as u8;
+        self.len = (self.len + 1).min(self.bytes.len() as u8);
+    }
+}
+
+type LocalPrior = [LocalPriorSlot; 128];
+
+fn local_prior_index(key: u16) -> usize {
+    (u32::from(key).wrapping_mul(0x9e37_79b1) >> 25) as usize
+}
+
+#[test]
+fn local_prior_is_exact_key_and_retains_28_matching_observations() {
+    let mut slot = LocalPriorSlot::default();
+    let base = 0.25;
+    assert_eq!(slot.predict(123, 7, base), base);
+    slot.observe(123, 7);
+    assert_eq!(slot.predict(123, 7, base), 5.0 / 17.0);
+    for _ in 0..28 {
+        slot.observe(123, 8);
+    }
+    assert_eq!(slot.predict(123, 7, base), 4.0 / 44.0);
+    assert_eq!(slot.predict(123, 8, base), 32.0 / 44.0);
+    let collision = (0..=u16::MAX)
+        .find(|&key| key != 123 && local_prior_index(key) == local_prior_index(123))
+        .unwrap();
+    assert_eq!(slot.predict(collision, 8, base), base);
+    slot.observe(collision, 8);
+    assert_eq!(slot.predict(123, 8, base), base);
+    assert_eq!(slot.predict(collision, 8, base), 5.0 / 17.0);
+    assert_eq!(std::mem::size_of::<LocalPrior>(), ONLINE_BUDGET);
+}
+
+fn score_prior_budget(
+    stream: &[(u8, usize)],
+    model: &RankedPriorRows,
+    marginal: &[f64; VOCAB],
+    mut local: Option<&mut LocalPrior>,
+) -> ([f64; 5], [u32; 5]) {
+    let mut bits = [0.0; 5];
+    let mut counts = [0; 5];
+    let mut history = 0_u16;
+    for (i, &(byte, bin)) in stream.iter().enumerate() {
+        let row = (i >= 2)
+            .then(|| model.keys.binary_search(&history).ok())
+            .flatten();
+        let base_p = model.probability_for_row(marginal, row, byte);
+        let p = if let (Some(local), Some(_)) = (local.as_deref_mut(), row) {
+            let slot = &mut local[local_prior_index(history)];
+            let p = slot.predict(history, byte, base_p);
+            slot.observe(history, byte);
+            p
+        } else {
+            base_p
+        };
+        let loss = -p.log2();
+        bits[0] += loss;
+        bits[bin] += loss;
+        counts[0] += 1;
+        counts[bin] += 1;
+        history = (history << 8) | u16::from(byte);
+    }
+    (bits, counts)
+}
+
+fn score_budget_arm(
+    stream: &[(u8, usize)],
+    model: &RankedPriorRows,
+    marginal: &[f64; VOCAB],
+    learn: bool,
+) -> ([f64; 5], [u32; 5]) {
+    if learn {
+        let mut local = [LocalPriorSlot::default(); 128];
+        score_prior_budget(stream, model, marginal, Some(&mut local))
+    } else {
+        score_prior_budget(stream, model, marginal, None)
+    }
+}
+
+#[test]
+#[ignore = "matched extra bytes for fixed coverage or online counts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_ranked_prior_online_budget() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let prose = backoff_fit(root);
+    let rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let mut marginal = [1.0; VOCAB];
+    for &byte in prose.iter().chain(&rust) {
+        marginal[usize::from(byte)] += 1.0;
+    }
+    for count in &mut marginal {
+        *count /= (prose.len() + rust.len() + VOCAB) as f64;
+    }
+    let base = RankedPriorRows::from_dense(&fit_compact_rows(&[&prose, &rust], 256));
+    let mut ranked = fit_compact_rows(&[&prose, &rust], 65_536);
+    ranked.sort_unstable_by_key(|row| (std::cmp::Reverse(row.total), row.context));
+    let mut extra = 0;
+    let mut limit = 256;
+    for row in &ranked[256..] {
+        // One key, total, offset and 256-bit mask, then only nonzero counts.
+        let row_bytes = 40 + 2 * row.counts.iter().filter(|&&n| n != 0).count();
+        if extra + row_bytes > ONLINE_BUDGET {
+            break;
+        }
+        extra += row_bytes;
+        limit += 1;
+    }
+    ranked.truncate(limit);
+    ranked.sort_unstable_by_key(|row| row.context);
+    let expanded = RankedPriorRows::from_dense(&ranked);
+    let initial = base.fitted_bytes(&marginal);
+    assert_eq!(expanded.fitted_bytes(&marginal), initial + extra);
+    for &key in &base.keys {
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                base.probability(&marginal, Some(key), byte),
+                expanded.probability(&marginal, Some(key), byte)
+            );
+        }
+    }
+    println!("ONLINE_MEM,256,{limit},{initial},{extra},{ONLINE_BUDGET}");
+
+    let fixtures = [
+        (
+            "readme",
+            "236007b0fe5ddc3edb72fb24055055486c2daa2263b8a72e1ae89437f14e3e16",
+        ),
+        (
+            "research",
+            "1a36d7c3bbe085a84ff0b25358ba6029138bee848ec8779e83f903cd0419a36c",
+        ),
+        (
+            "net",
+            "46d4a3e1a0584b4cf53208e03af5e5ba0e4bf1fc2f3b53610393bf38a86bb655",
+        ),
+        (
+            "corpus",
+            "82bd1189a64dfe1e02cd67f13184a7080c2c34e6333143da70fc80297fb02da6",
+        ),
+    ]
+    .map(|(name, sha)| checked_input(root, name, 4096, sha));
+    let segments = [
+        (0, 256),
+        (2, 768),
+        (1, 1280),
+        (3, 256),
+        (0, 1536),
+        (2, 768),
+        (1, 512),
+        (3, 1536),
+    ];
+    let labels = ["base", "expanded", "online"];
+    let bins = [
+        "all",
+        "to_prose_64",
+        "other_prose",
+        "to_rust_64",
+        "other_rust",
+    ];
+    for panel in 0..2 {
+        let mut cursor = [2048 * panel; 4];
+        let mut stream = Vec::new();
+        for j in 0..segments.len() {
+            let (source, len) = segments[if panel == 0 {
+                j
+            } else {
+                segments.len() - 1 - j
+            }];
+            let end = cursor[source] + len;
+            assert!(end <= 2048 * (panel + 1));
+            stream.extend(
+                fixtures[source][cursor[source]..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &byte)| {
+                        let bin =
+                            (if source < 2 { 1 } else { 3 }) + usize::from(j == 0 || pos >= 64);
+                        (byte, bin)
+                    }),
+            );
+            cursor[source] = end;
+        }
+        let arms = [(&base, false), (&expanded, false), (&base, true)];
+        for ((model, learn), label) in arms.into_iter().zip(labels) {
+            let (bits, counts) = score_budget_arm(&stream, model, &marginal, learn);
+            assert_eq!(counts[0], 6912);
+            for ((bin, n), value) in bins.into_iter().zip(counts).zip(bits) {
+                assert!(n > 0);
+                println!(
+                    "ONLINE_SCORE,{panel},{label},{bin},{n},{:.9}",
+                    value / f64::from(n)
+                );
+            }
+        }
+        let mut timings = [[0_u128; 9]; 3];
+        for round in 0..9 {
+            for offset in 0..3 {
+                let arm = (round + offset) % 3;
+                let (model, learn) = arms[arm];
+                let start = Instant::now();
+                for _ in 0..16 {
+                    black_box(score_budget_arm(
+                        black_box(&stream),
+                        model,
+                        &marginal,
+                        learn,
+                    ));
+                }
+                timings[arm][round] = start.elapsed().as_nanos();
+            }
+        }
+        for (label, mut ns) in labels.into_iter().zip(timings) {
+            ns.sort_unstable();
+            let per_byte = |i: usize| ns[i] as f64 / (16 * stream.len()) as f64;
+            println!(
+                "ONLINE_TIME,{panel},{label},{:.4},{:.4},{:.4}",
+                per_byte(4),
+                per_byte(0),
+                per_byte(8)
             );
         }
     }

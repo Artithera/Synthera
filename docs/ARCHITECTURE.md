@@ -3317,6 +3317,63 @@ pooled contexts. Use held-out files not used to select the correction
 rows, and keep the base, fit examples and incremental byte limit
 matched. The layout result alone does not establish an adaptation gain.
 
+### Spending 4 KiB on frozen coverage or local learning
+
+Start with the same 256-context bitmap prior (19,380 fitted bytes).
+Give each alternative at most 4,096 more bytes. Expanded coverage takes
+the next 76 contexts by pooled fit frequency under the same layout
+(4,046 extra bytes, with 50 unused). Online correction retains the
+same base rows and uses 128 direct-mapped exact-key slots (4,096
+bytes). A slot stores the last 28 observed successors for its current
+two-byte context; a collision replaces the previous slot. If the base
+retains that context, score with the slot counts plus 16 pseudocounts
+from the frozen distribution, then update the slot. Otherwise leave
+the base unchanged. No source label, boundary reset, or future byte is
+used. The slot has no global age expiry.
+
+Both use the same two fitted input files. Four fresh source paths supply
+two disjoint 6,912-byte streams: 4 KiB pinned prefixes each from README,
+research notes, Rust networking and corpus code. Uneven 256–1,536-byte
+blocks alternate prose and Rust. A uses the first 2 KiB region from
+each input; B reverses block order and uses the second 2 KiB region.
+There is no exact 64-byte span shared between any of the four inputs
+and either fit, though all are from this repository.
+
+| Stream | 256 frozen rows | 332 frozen rows | 256 rows + online |
+| --- | ---: | ---: | ---: |
+| A | 4.371986 | 4.312876 | 4.181186 |
+| B | 4.236538 | 4.160475 | 4.042787 |
+
+Online improves on expanded by 0.1317 and 0.1177 BPB overall. The
+first 64 bytes after joins are mixed: online is better in both pooled
+direction bins of A and worse in both of B. These windows have only
+192–256 bytes pooled over joins, so this is not a claim about typical
+switch lag. All 31 size and score rows are identical across two runs.
+
+Median scoring time versus expanded coverage was 9–22% longer for
+online in the four matched panel/run comparisons (online 25.59–28.44
+ns/byte; expanded 21.48–24.15). Rust 1.85 release, one pinned AMD EPYC
+9V74, nine rotating rounds with 16 passes each, after correctness runs.
+Timing includes history, scoring, local updates and per-bin accounting,
+not an end-to-end model benchmark. Fitted/deployed state excludes
+allocator overhead, corpus, traces and fit intermediates. This favors
+a tiny exact-key online correction on these streams, not a change to
+the production model. Next validate on additional source files and
+check whether gains survive brief switches without relying on stale
+slot evidence.
+
+Reuse the two pinned fits and prepare the four source prefixes:
+
+```bash
+pin=2ecd031dbbc195ddac7a866c2004a45d711bc234
+git show "$pin:README.md" | head -c 4096 > "$d/readme"
+git show "$pin:docs/RESEARCH.md" | head -c 4096 > "$d/research"
+git show "$pin:src/net.rs" | head -c 4096 > "$d/net"
+git show "$pin:src/corpus.rs" | head -c 4096 > "$d/corpus"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_online_budget -- --ignored --nocapture
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
