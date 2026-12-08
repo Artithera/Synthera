@@ -1636,27 +1636,8 @@ fn heldout_ranked_prior_switch_diagnostic() {
     ]
     .map(|(name, sha)| checked_input(root, name, 1536, sha));
     for panel in 0..2 {
-        let first = panel * 768;
-        let mut order = [0, 2, 1, 3];
-        if panel == 1 {
-            order.reverse();
-        }
         for block in [96, 384] {
-            let mut stream = Vec::new();
-            for at in (first..first + 768).step_by(block) {
-                for source in order {
-                    let first_block = stream.is_empty();
-                    let into = if source < 2 { 1 } else { 3 };
-                    stream.extend(
-                        sources[source][at..at + block]
-                            .iter()
-                            .enumerate()
-                            .map(|(pos, &byte)| {
-                                (byte, into + usize::from(first_block || pos >= 64))
-                            }),
-                    );
-                }
-            }
+            let stream = prior_switch_stream(&sources, panel, block);
             models.print_hybrid_scores(&format!("switch,{panel},{block}"), &stream);
             let (fixed, counts) = score_budget_arm(&stream, base, marginal, false);
             let (expanded, expanded_counts) = score_budget_arm(&stream, expanded, marginal, false);
@@ -1718,6 +1699,77 @@ fn heldout_ranked_prior_switch_diagnostic() {
                         excess / f64::from(n)
                     );
                 }
+            }
+        }
+    }
+}
+
+fn prior_switch_stream(sources: &[Vec<u8>; 4], panel: usize, block: usize) -> Vec<(u8, usize)> {
+    let first = panel * 768;
+    let mut order = [0, 2, 1, 3];
+    if panel == 1 {
+        order.reverse();
+    }
+    let mut stream = Vec::with_capacity(3072);
+    for at in (first..first + 768).step_by(block) {
+        for source in order {
+            let first_block = stream.is_empty();
+            let into = if source < 2 { 1 } else { 3 };
+            stream.extend(
+                sources[source][at..at + block]
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &byte)| (byte, into + usize::from(first_block || pos >= 64))),
+            );
+        }
+    }
+    stream
+}
+
+#[test]
+#[ignore = "frozen-allocation transfer on new pinned excerpts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_ranked_prior_allocation_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let sources = [
+        (
+            "transfer_agents",
+            "180ce47d5fe1767829ad0b98d01be0c362ff589acd5637ea3ec04f5bdc358dda",
+        ),
+        (
+            "transfer_readme_tail",
+            "6a7a8da6fe7344cdf82f1b1bea5a38751bdef2e4318d1fe86da90c39aeb19049",
+        ),
+        (
+            "transfer_calibrate",
+            "7fdbd57eed705788fc04569c80faee40c27d1142b37f7349b2ba972642448389",
+        ),
+        (
+            "transfer_tests",
+            "8b516d69a089b0868adbe77d31dc12f2c9b79e08738a3708d6105dec357276e4",
+        ),
+    ]
+    .map(|(name, sha)| checked_input(root, name, 1536, sha));
+
+    for panel in 0..2 {
+        for block in [96, 384] {
+            let stream = prior_switch_stream(&sources, panel, block);
+            let base = score_budget_arm(&stream, &models.base, &models.marginal, false);
+            let frozen = score_budget_arm(&stream, &models.expanded, &models.marginal, false);
+            let online = score_budget_arm(&stream, &models.base, &models.marginal, true);
+            let hybrid = models.score_hybrid(&stream);
+            assert_eq!(base.1[0], 3072);
+            for (loss, counts) in [frozen, online, hybrid] {
+                assert_eq!(counts, base.1);
+                assert!(loss.iter().all(|value| value.is_finite()));
+            }
+            for (i, label) in PRIOR_BINS.into_iter().enumerate() {
+                let n = base.1[i];
+                assert!(n > 0);
+                let [b, f, o, h] = [base.0[i], frozen.0[i], online.0[i], hybrid.0[i]]
+                    .map(|bits| bits / f64::from(n));
+                println!("TRANSFER_SCORE,{panel},{block},{label},{n},{b:.9},{f:.9},{o:.9},{h:.9}");
             }
         }
     }
