@@ -83,12 +83,53 @@ fn cap(opts:&DownloadOptions)->Result<Option<u64>> {
         None=>Ok(None),
     }
 }
-pub fn prepare(
+/// A held-out split that can be prepared without fetching training data.
+#[derive(Clone, Copy, Debug)]
+pub enum HoldoutSplit {
+    Validation,
+    Test,
+}
+
+impl HoldoutSplit {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::Test => "test",
+        }
+    }
+}
+
+pub fn prepare(opts: &DownloadOptions, report: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    prepare_selected(opts, None, report)
+}
+
+/// Fetch or verify only the requested held-out split using the existing
+/// corpus downloader, source list, and manifest checks.
+pub fn prepare_holdout(
     opts: &DownloadOptions,
-    mut report: impl FnMut(&str)->Result<()>,
-)->Result<()> {
-    let sources=dataset_specs(&opts.dataset)?;
-    let train_limit=cap(opts)?;
+    split: HoldoutSplit,
+    report: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    if opts.max_train_mib.is_some() {
+        return Err("--max-train-mib cannot be combined with --split".into());
+    }
+    prepare_selected(opts, Some(split), report)
+}
+
+fn prepare_selected(
+    opts: &DownloadOptions,
+    selected: Option<HoldoutSplit>,
+    mut report: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut sources = dataset_specs(&opts.dataset)?;
+    let train_limit = cap(opts)?;
+    if let Some(split) = selected {
+        let split = split.directory();
+        sources.retain(|(candidate, _, _)| *candidate == split);
+        if sources.is_empty() {
+            return Err(format!("dataset {} has no {split} split", opts.dataset).into());
+        }
+    }
     fs::create_dir_all(&opts.directory)?;
     let root=&opts.directory;
     let mut manifest=entries(root)?;
@@ -128,7 +169,15 @@ pub fn prepare(
         save_manifest(root,&manifest)?;
         report(&format!("Saved {relative}: {:.1} MiB",len as f64/MIB as f64))?;
     }
-    report("Corpora ready. Train with data/train; evaluate with data/validation.")?;
+    if let Some(split) = selected {
+        report(&format!(
+            "Held-out {} corpus ready: {}",
+            split.directory(),
+            opts.directory.join(split.directory()).display()
+        ))?;
+    } else {
+        report("Corpora ready. Train with data/train; evaluate with data/validation.")?;
+    }
     Ok(())
 }
 #[cfg(test)]
