@@ -2773,6 +2773,59 @@ production index. The nine deterministic score rows
 reproduced in under one second on one cloud CPU after
 compilation. No model weights, runtime or format changed.
 
+### Does long-to-short backoff keep both gains?
+
+One 4,096-slot FIFO stores the last eight context bytes and
+the observed answer in the prior probe's 17-byte slots
+(68 KiB of entry payload, excluding working arrays and the
+shared trigram). Count exact eight-byte matches and their
+two-byte suffixes in the same scan. Use the long counts
+whenever any long match exists, otherwise use the short
+counts, otherwise use the frozen trigram. The prior mass
+remains four. The single-order controls read the same
+observations, stored after scoring starting at index 16.
+The buffer resets between excerpts. This rule was fixed
+before scoring, with no held-out tuning.
+
+| Held-out excerpt | Bytes | Frozen BPB | 2-byte BPB | 8-byte BPB | Backoff BPB | Backoff top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Online adaptation, second block | 16384 | 3.36321 | 3.09687 | 3.07357 | 3.03161 | 45.03% |
+| Cross-domain adaptation, remainder | 7788 | 3.34371 | 3.16454 | 3.14715 | 3.11017 | 43.48% |
+| README prefix | 8192 | 3.34701 | 3.14998 | 3.09061 | 3.06727 | 43.31% |
+
+Backoff beats the best single order by 0.023–0.042 BPB
+and 0.79–1.85 percentage points of top-1 accuracy.
+Long matches cover 16.15–19.44% of bytes, and short-only
+matches cover 71.49–72.25%. The held-out byte ranges
+were not scored in the preceding probe. They are still
+related technical writing: 107 and 76 distinct 64-byte
+strings in the online and cross-domain excerpts also
+appear in the fit or previous evaluation slices, versus
+zero in the README excerpt. This is evidence for exact
+lookup on these inputs, not learnt memory or generalization
+to unrelated corpora.
+
+Reproduce from the pinned Git revision (run from the repo
+and set `d` to a writable directory outside it):
+
+```bash
+pin=c56049ca4f2434e73b21a914ab4f051f97a1ec79
+mkdir -p "$d"
+git show "$pin:docs/ARCHITECTURE.md" | head -c 32768 > "$d/fit"
+git show "$pin:docs/ONLINE_ADAPTATION.md" | tail -c +16385 | head -c 16384 > "$d/online_tail"
+git show "$pin:docs/CROSS_DOMAIN_ADAPTATION.md" | tail -c +16385 > "$d/cross_tail"
+git show "$pin:README.md" | head -c 8192 > "$d/readme"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_shared_suffix_backoff -- --ignored --nocapture
+```
+
+All input lengths and hashes are checked. Twelve score rows repeated exactly
+across three runs; warm wall time for the entire four-arm
+scoring run was about 0.28–0.30 s on one cloud CPU. That is
+not an isolated lookup throughput measurement. Next, compare
+a bounded exact index against the scan at identical scores,
+reporting its actual storage overhead and CPU cost.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
