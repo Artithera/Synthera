@@ -3025,6 +3025,59 @@ CPU; the confirmation histograms also match the linear
 cache. Next, control for fit domain before interpreting
 the different behavior on repeated code and prose.
 
+### Does the frozen prior explain the blend trade-off?
+
+Swap only the 32 KiB corpus used to fit the frozen byte
+trigram. Compare the original prose prefix with the first
+32 KiB of `src/frozen_probe.rs`. The Rust fit shares zero
+distinct 64-byte strings with the prose fit or any of the
+six evaluation excerpts. Reuse the exact pinned development
+and confirmation bytes, not as new quality evidence, but
+to isolate the effect of changing the prior. For each fit,
+replay the same 4,096-slot cache and compare frozen, short,
+hard backoff and equal blending, with identical smoothing,
+observation eligibility and reset boundaries.
+
+| Confirmation excerpt | Frozen prose BPB | Frozen Rust BPB | Blend gain with prose fit | Blend gain with Rust fit |
+| --- | ---: | ---: | ---: | ---: |
+| Model Rust, second block | 3.93771 | 2.91512 | +0.02591 | −0.00249 |
+| Training Rust, remainder | 4.22883 | 3.36431 | +0.03594 | +0.00692 |
+| Architecture, fifth block | 3.15983 | 5.23664 | −0.01413 | +0.05989 |
+
+Gain is hard-backoff BPB minus equal-blend BPB; negative
+means hard backoff is better. On all six excerpts, blending
+helps more when the fit and evaluated text are from different
+domains. On the three held-out excerpts, every absolute
+loss is still better when the frozen prior matches the
+domain. Singleton long hits show the same interaction on
+the confirmation panel: switching to the Rust prior reduces
+the code blend gains from 0.161/0.173 to 0.038/0.066 bits,
+and changes the prose effect from a 0.042-bit penalty to
+a 0.429-bit benefit. Match frequency was identical; the
+prior changed the value of the same evidence.
+
+This tests one fit per domain in one repository. It
+undercuts an explanation based on file type or match count
+alone, but does not establish that domain mismatch is the
+only cause or that any gate generalizes. Measure how fast
+a prior selector can respond without knowing the domain
+before treating a matched frozen prior as a deployable
+baseline. Account separately for extra prior storage.
+
+Prepare the same inputs as for the blend comparison, then
+add the new 32 KiB fit (bytes are hash-checked):
+
+```bash
+pin=fb7056f82229cc822afef9aa454b04752995ee44
+git show "$pin:src/frozen_probe.rs" | head -c 32768 > "$d/fit_rust"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_suffix_prior_domain_control -- --ignored --nocapture
+```
+
+All 60 score and singleton rows repeated exactly on one CPU.
+No production code, runtime-memory measurement or model
+format changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
