@@ -3655,6 +3655,49 @@ states, rather than an entire switch bin, predict when extra
 shrinkage helps; do not select another constant from these same
 aggregate results.
 
+### Where stronger frozen weighting helps or hurts
+
+Do not fit another weight. Replay the same 16-vs-32 comparisons and
+stratify each pre-update hit by occupancy (1–7, 8–27, or 28 retained
+observations) and whether its exact key was last observed within 64
+elapsed bytes. These cuts are fixed before scoring; 64 matches the
+existing switch window, but age measures time since the key's previous
+touch, not time since a source switch or the age of every count.
+Neither age nor occupancy bin is used to select weights during scoring.
+The test confirms identical occupancy traces for both weights, no
+difference on misses, and exact hit counts plus a reconciled loss sum
+in each original scoring bin.
+
+The largest consistent penalty was on recent, lightly populated hits.
+For those within 64 bytes with 1–7 observations, 32 increased pooled
+loss in all ten schedules at both layouts. Recent full rings gave the
+opposite tendency with far less support:
+
+| Schedules | Direct: recent 1–7 | Two-way: recent 1–7 | Direct: recent full | Two-way: recent full |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier uneven | +0.0724 (2,427) | +0.0819 (2,559) | −0.0214 (51) | −0.0409 (199) |
+| Earlier switches | +0.0477 (2,077) | +0.0538 (2,254) | −0.0224 (123) | −0.0146 (260) |
+| Fresh switches | +0.0289 (2,255) | +0.0299 (2,488) | −0.0369 (35) | −0.0378 (71) |
+
+Table gives loss at 32 minus loss at 16, in bits per matching event
+with event count in parentheses. These are descriptive pools; different
+schedules can repeat the same excerpt. Recent full rings favored 32
+overall in six of seven populated direct schedules and six of eight
+two-way schedules. For older 1–7-hit histories, effects pooled by
+schedule family range from −0.0013 to +0.1091 bits per matching event.
+Even in the first 64 post-join bytes, the recent 1–7 group pooled
+worse for each family and layout despite both signs in individual bins.
+A blanket “old hits need more shrinkage” rule is not supported. The
+full-ring result is a candidate for independent confirmation, not
+proof of miscalibration or a validated adaptive weight.
+
+All 600 `WEIGHT_HISTORY` rows repeated exactly; all 576 previous
+non-timing rows matched. Each raw row uses the entire bin as
+denominator so contributions add to the original BPB delta.
+Reuse the pinned inputs and previous command. No mutable inference
+state or production change. Before making a history-dependent choice,
+evaluate a frozen rule on a new source with enough full-ring hits.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
