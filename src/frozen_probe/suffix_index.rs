@@ -1306,7 +1306,58 @@ fn local_prior_is_exact_key_and_retains_28_matching_observations() {
     }
 }
 
+// Spatial order encodes recency: way zero is newest, the last way is the
+// victim. No extra per-slot or per-bucket metadata.
+fn step_prior_cache<const WAYS: usize>(
+    local: &mut [LocalPriorSlot],
+    start: usize,
+    key: u16,
+    target: u8,
+    base: f64,
+) -> (f64, bool) {
+    let bucket = &mut local[start..start + WAYS];
+    let way = bucket
+        .iter()
+        .position(|slot| slot.len != 0 && slot.key == key);
+    let p = way.map_or(base, |i| bucket[i].predict(key, target, base));
+    let i = way.unwrap_or(WAYS - 1);
+    bucket[i].observe(key, target);
+    // For two ways this is one swap; the one-way control does not move.
+    if i != 0 {
+        bucket[..=i].rotate_right(1);
+    }
+    (p, way.is_some())
+}
+
+#[test]
+fn two_way_prior_moves_hits_to_front_and_evicts_only_lru() {
+    let mut slots = [LocalPriorSlot::default(); HYBRID_SLOTS];
+    assert_eq!(std::mem::size_of_val(&slots), HYBRID_FROZEN_BUDGET);
+    let a = 0;
+    let mut colliders = (1..=u16::MAX).filter(|&k| local_prior_index(k, 27) == 0);
+    let b = colliders.next().unwrap();
+    let c = colliders.next().unwrap();
+    let mut step = |key, target| step_prior_cache::<2>(&mut slots, 0, key, target, 0.25);
+    assert_eq!(step(a, 7), (0.25, false));
+    assert_eq!(step(b, 8), (0.25, false));
+    assert_eq!(step(a, 7), (5.0 / 17.0, true));
+    assert_eq!(step(c, 9), (0.25, false));
+    assert_eq!(step(a, 7), (6.0 / 18.0, true));
+    assert_eq!(step(b, 8), (0.25, false));
+    assert_eq!(step(a, 8), (4.0 / 19.0, true));
+}
+
 fn score_prior_budget(
+    stream: &[(u8, usize)],
+    model: &RankedPriorRows,
+    marginal: &[f64; VOCAB],
+    local: Option<&mut [LocalPriorSlot]>,
+    audit: impl FnMut(usize, Option<(usize, bool)>, f64, f64),
+) -> ([f64; 5], [u32; 5]) {
+    score_prior_budget_ways::<1>(stream, model, marginal, local, audit)
+}
+
+fn score_prior_budget_ways<const WAYS: usize>(
     stream: &[(u8, usize)],
     model: &RankedPriorRows,
     marginal: &[f64; VOCAB],
@@ -1316,8 +1367,10 @@ fn score_prior_budget(
     let mut bits = [0.0; 5];
     let mut counts = [0; 5];
     let shift = local.as_ref().map_or(25, |slots| {
-        assert!(slots.len() > 1 && slots.len().is_power_of_two());
-        u32::BITS - slots.len().ilog2()
+        assert!(matches!(WAYS, 1 | 2) && slots.len() % WAYS == 0);
+        let buckets = slots.len() / WAYS;
+        assert!(buckets > 1 && buckets.is_power_of_two());
+        u32::BITS - buckets.ilog2()
     });
     let mut history = 0_u16;
     for (i, &(byte, bin)) in stream.iter().enumerate() {
@@ -1329,11 +1382,8 @@ fn score_prior_budget(
             .as_deref_mut()
             .filter(|_| row.is_some_and(|index| model.allows_correction(index)))
         {
-            let index = local_prior_index(history, shift);
-            let slot = &mut local[index];
-            let hit = slot.len != 0 && slot.key == history;
-            let p = slot.predict(history, byte, base_p);
-            slot.observe(history, byte);
+            let index = local_prior_index(history, shift) * WAYS;
+            let (p, hit) = step_prior_cache::<WAYS>(local, index, history, byte, base_p);
             (p, Some((index, hit)))
         } else {
             (base_p, None)
@@ -1572,6 +1622,53 @@ fn audit_prior_allocation(models: &PriorBudgetModels, schedule: &str, stream: &[
     }
 }
 
+fn compare_prior_cache_placement(
+    models: &PriorBudgetModels,
+    schedule: &str,
+    stream: &[(u8, usize)],
+) {
+    fn run<const WAYS: usize>(
+        models: &PriorBudgetModels,
+        stream: &[(u8, usize)],
+    ) -> ([f64; 5], [u32; 5], [u32; 5], [u32; 5]) {
+        let mut local = [LocalPriorSlot::default(); HYBRID_SLOTS];
+        let mut eligible = [0; 5];
+        let mut hits = [0; 5];
+        let (bits, counts) = score_prior_budget_ways::<WAYS>(
+            stream,
+            &models.hybrid,
+            &models.marginal,
+            Some(&mut local),
+            |i, touched, _, _| {
+                if let Some((_, hit)) = touched {
+                    for bin in [0, stream[i].1] {
+                        eligible[bin] += 1;
+                        hits[bin] += u32::from(hit);
+                    }
+                }
+            },
+        );
+        (bits, counts, eligible, hits)
+    }
+    let (direct, counts, eligible, direct_hits) = run::<1>(models, stream);
+    let (two_way, two_counts, two_eligible, two_hits) = run::<2>(models, stream);
+    assert_eq!(counts, two_counts);
+    assert_eq!(eligible, two_eligible);
+    assert_eq!((direct, counts), models.score_hybrid(stream));
+    for (i, bin) in PRIOR_BINS.into_iter().enumerate() {
+        assert!(direct_hits[i] <= eligible[i] && two_hits[i] <= eligible[i]);
+        let n = counts[i];
+        println!(
+            "CACHE_PLACEMENT,{schedule},{bin},{n},{},{},{},{:.9},{:.9}",
+            eligible[i],
+            direct_hits[i],
+            two_hits[i],
+            direct[i] / f64::from(n),
+            two_way[i] / f64::from(n),
+        );
+    }
+}
+
 const PRIOR_BINS: [&str; 5] = [
     "all",
     "to_prose_64",
@@ -1664,6 +1761,7 @@ fn heldout_ranked_prior_online_budget() {
         let schedule = format!("uneven,{panel}");
         models.print_hybrid_scores(&schedule, &stream);
         audit_prior_allocation(&models, &schedule, &stream);
+        compare_prior_cache_placement(&models, &schedule, &stream);
         let arms = [(base, false), (expanded, false), (base, true)];
         for ((model, learn), label) in arms.into_iter().zip(labels) {
             let (bits, counts) = score_budget_arm(&stream, model, marginal, learn);
@@ -1742,6 +1840,7 @@ fn heldout_ranked_prior_switch_diagnostic() {
             let schedule = format!("switch,{panel},{block}");
             models.print_hybrid_scores(&schedule, &stream);
             audit_prior_allocation(&models, &schedule, &stream);
+            compare_prior_cache_placement(&models, &schedule, &stream);
             let (fixed, counts) = score_budget_arm(&stream, base, marginal, false);
             let (expanded, expanded_counts) = score_budget_arm(&stream, expanded, marginal, false);
             assert_eq!(counts, expanded_counts);
@@ -1862,7 +1961,9 @@ fn heldout_ranked_prior_allocation_transfer() {
             let frozen = score_budget_arm(&stream, &models.expanded, &models.marginal, false);
             let online = score_budget_arm(&stream, &models.base, &models.marginal, true);
             let hybrid = models.score_hybrid(&stream);
-            audit_prior_allocation(&models, &format!("transfer,{panel},{block}"), &stream);
+            let schedule = format!("transfer,{panel},{block}");
+            audit_prior_allocation(&models, &schedule, &stream);
+            compare_prior_cache_placement(&models, &schedule, &stream);
             assert_eq!(base.1[0], 3072);
             for (loss, counts) in [frozen, online, hybrid] {
                 assert_eq!(counts, base.1);
