@@ -3231,6 +3231,53 @@ coverage before adding specialist state. An exact sparse representation
 of nonzero counts would test whether the shared rows can first be made
 cheaper without changing predictions or spending more storage.
 
+#### Exact sparse storage for the pooled prior
+
+Keep the same 256 fitted contexts, counts and unigram smoothing. The
+dense baseline stores 256 slots per context. The sparse layout stores
+only the 3,504 nonzero successors on this fit, in sorted per-context
+ranges. Five boxed arrays hold keys, row totals, start offsets, successor
+bytes and u16 counts. It returns zero count for a missing successor and
+the same shared unigram for a missing context.
+
+Including metadata, slice handles and the unigram, fitted storage falls
+from 134,160 to 14,692 bytes (89.0% less) on the measured 64-bit build.
+This does not measure allocator overhead, fit-time peak memory or the
+complete Synthera model. The check compares probabilities bit for bit
+for all 256 successor bytes for each retained context and initial
+prediction, one byte across all 65,536 context keys, and every actual
+target in four previously pinned 8,192-byte source excerpts. Quality
+does not change: 3.9650, 3.8635, 3.7693 and 3.8731 BPB in excerpt order.
+These are individual streams with their own fresh history, not the
+uneven joins used above.
+
+| Excerpt | Dense median ns/byte (runs 1 / 2) | Sparse median ns/byte (runs 1 / 2) |
+| --- | ---: | ---: |
+| Cross-domain prose | 13.84 / 13.59 | 14.92 / 14.72 |
+| CPU prose | 11.98 / 12.12 | 15.27 / 15.39 |
+| Rust CLI | 11.46 / 11.26 | 15.19 / 15.01 |
+| Rust format | 11.53 / 11.54 | 14.74 / 15.13 |
+
+One pinned AMD EPYC 9V74 cloud CPU, Rust 1.85 release build. Warm both
+paths then alternate order over 15 paired timings per excerpt, 32
+passes per sample. Timings sum probabilities over precomputed context and
+target pairs; they exclude context construction, logarithms and the
+rest of inference. The extra binary search costs 8–33% more median
+lookup time across these samples. The measured trade-off is memory
+against lookup speed, not better predictions or an end-to-end speedup.
+
+Reuse both fits and the four pinned excerpts above:
+
+```bash
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_exact_sparse_pooled_prior -- --ignored --nocapture
+```
+
+Next compare an exact successor bitset with popcount rank against
+these two layouts, holding the data, probabilities, and timed work
+fixed. A few more stored bytes are worthwhile only if they cut enough
+lookup time to justify retaining the packed baseline for later work.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
