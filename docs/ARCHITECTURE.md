@@ -2718,6 +2718,61 @@ About 47 seconds after compilation on one cloud CPU. All
 nine result rows reproduced exactly.
 This is test-only; no production change or checkpoints.
 
+### Can literal lookup find longer context the recurrent fit missed?
+
+Keep the same frozen trigram from the preceding experiment.
+After scoring a byte, add its preceding context and observed
+answer to a first-in, first-out cache, resetting between
+documents. Compare 2-, 8- and 16-byte exact keys in the same
+4,096-slot, 68 KiB entry buffer per arm. All arms start
+storing at byte position 16 (zero-based), so the shorter
+keys get no extra entries. Each earlier answer for a
+matching key gets one count; mix the counts with four
+pseudocounts of the frozen trigram. With no match, use
+the trigram unchanged. No learned gate or test-set tuning.
+
+| Held-out excerpt | Frozen BPB | 2-byte BPB | 8-byte BPB | 16-byte BPB | 8-byte coverage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU inference | 3.19579 | 3.02470 | 2.97766 | 3.11678 | 17.93% |
+| Online adaptation | 3.28526 | 2.97821 | 2.99935 | 3.17343 | 22.60% |
+| Cross-domain adaptation | 3.17731 | 2.90519 | 2.84029 | 3.03761 | 25.23% |
+
+The 8-byte arm lowers loss by 0.218–0.337 BPB and increases
+top-1 accuracy by 5.51–8.07 percentage points versus
+frozen trigram. The stronger 2-byte control beats the
+8-byte arm on online adaptation when scoring every byte.
+On exactly the positions where the 8-byte arm finds a
+match, it beats the 2-byte arm by 0.475, 0.339 and 0.345
+bits per byte, respectively. The 16-byte arm only covers
+5.18–9.33% of positions. Its all-byte loss is worse than
+the 8-byte arm on each excerpt, despite its precise matches.
+
+Recent exact repeats provide useful longer context in
+these texts that the prior recurrent fit did not exploit
+at a comparable scale. This is an online lookup baseline,
+not a learned memory result or a general language benchmark.
+The documents come from the same repository, and copying
+notation, headings and repeated phrases can contribute.
+One useful next test is a predeclared long-to-short backoff
+on fresh inputs, preserving the same observation budget
+and measuring the cost of a faster exact index.
+
+Use the earlier pinned fit, CPU and online excerpts;
+add a new 16 KiB prefix from the pinned cross-domain
+documentation. The benchmark validates all input hashes.
+
+```bash
+pin=b1c4aadd78d5c51afae198df5835fd6288577127
+git show "$pin:docs/CROSS_DOMAIN_ADAPTATION.md" | head -c 16384 > "$d/cross"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_bounded_suffix_lookup -- --ignored --nocapture
+```
+
+The test scans each buffer for exact matches, not a
+production index. The nine deterministic score rows
+reproduced in under one second on one cloud CPU after
+compilation. No model weights, runtime or format changed.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

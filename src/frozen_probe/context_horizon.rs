@@ -249,3 +249,6 @@ fn heldout_matched_credit_span() {
 
 #[path = "joint_residual.rs"]
 mod joint_residual;
+
+#[path = "suffix_cache.rs"]
+mod suffix_cache;
