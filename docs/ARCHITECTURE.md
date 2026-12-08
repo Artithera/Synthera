@@ -3078,6 +3078,61 @@ All 60 score and singleton rows repeated exactly on one CPU.
 No production code, runtime-memory measurement or model
 format changed.
 
+### Causal frozen-prior selection on mixed streams
+
+Does adapting a mixture from past prediction losses beat choosing one
+frozen prior or averaging them? This prior-only probe isolates the
+selector: no suffix FIFO, recurrence, parameter updates or genre labels
+enter its predictions. It reuses the two separate 32 KiB frozen fits
+above. Before each target, use the sigmoid of running log odds as the
+Rust-prior weight. After scoring, discount the odds with a 64-byte
+half-life, add the observed log probability ratio (Rust over prose) and
+clip to ±ln(99). Start at equal weight and carry context and odds across
+joins. The labeled reference chooses the matching fixed prior per block;
+it is not an attainable causal baseline or a bound on mixtures.
+
+Each 16 KiB stream alternates four 4 KiB blocks. Stream A takes the first
+block of each pinned slice in order: model_second, architecture_fifth,
+train_tail, online_third. B takes the second block from each in reverse
+order. These are disjoint byte blocks from sources already used for
+earlier probes, not a fresh external confirmation corpus. All arms see
+the same concatenated bytes without join resets. Each stream has three
+joins, and both directions are represented across streams.
+
+| Stream | Prose only | Rust only | Equal | Causal | Label reference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 3.369746 | 4.145765 | 3.081303 | 2.915113 | 3.021966 |
+| B | 3.631125 | 4.288449 | 3.235091 | 3.080569 | 3.198477 |
+
+Values are bits per byte (lower is better). Causal beat equal by 0.1662
+and 0.1545 BPB overall. In bytes 0–63 after joins, it beat equal by
+0.0858 BPB on A but lost by 0.0525 on B. For bytes 64–255 it beat equal
+by 0.3182 and 0.1254; from byte 256 onward by 0.1938 and 0.1077. Aggregate
+join windows mix both transition directions; the early window is not
+evidence of a universal switching latency. The labeled reference can
+lose because a mixture can hedge within a source.
+
+The repeat runs reproduced all ten score rows and both size rows
+exactly on one CPU. On this Linux build the second (Rust) expert adds
+at least 1,538,752 bytes: inline reference plus trigram header (265,264)
+and 1,234 map entries (4 byte key plus 1,028 byte row). That excludes
+allocator and tree overhead and the reference class vector. The harness
+replays experts separately and stores their target probabilities, so
+this is a representation estimate, not deployment peak memory or
+throughput. The probe measures only log loss, not top-1 accuracy. Fixed
+switch spacing, two local documents per domain, and unequal total fit
+data versus single-prior arms limit generalization. The causal and equal
+arms use the same fits and storage. No production or model-format
+changes. Next test whether a memory-matched compact mixture retains its
+advantage at less regular joins and on independent source files.
+
+Reuse the pinned inputs from the blend and prior-source comparisons:
+
+```bash
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_causal_prior_selector -- --ignored --nocapture
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
