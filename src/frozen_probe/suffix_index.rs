@@ -1291,6 +1291,7 @@ fn score_prior_budget(
     model: &RankedPriorRows,
     marginal: &[f64; VOCAB],
     mut local: Option<&mut LocalPrior>,
+    mut audit: impl FnMut(usize, Option<(usize, bool)>, f64, f64),
 ) -> ([f64; 5], [u32; 5]) {
     let mut bits = [0.0; 5];
     let mut counts = [0; 5];
@@ -1300,14 +1301,17 @@ fn score_prior_budget(
             .then(|| model.keys.binary_search(&history).ok())
             .flatten();
         let base_p = model.probability_for_row(marginal, row, byte);
-        let p = if let (Some(local), Some(_)) = (local.as_deref_mut(), row) {
-            let slot = &mut local[local_prior_index(history)];
+        let (p, touched) = if let (Some(local), Some(_)) = (local.as_deref_mut(), row) {
+            let index = local_prior_index(history);
+            let slot = &mut local[index];
+            let hit = slot.len != 0 && slot.key == history;
             let p = slot.predict(history, byte, base_p);
             slot.observe(history, byte);
-            p
+            (p, Some((index, hit)))
         } else {
-            base_p
+            (base_p, None)
         };
+        audit(i, touched, base_p, p);
         let loss = -p.log2();
         bits[0] += loss;
         bits[bin] += loss;
@@ -1326,17 +1330,13 @@ fn score_budget_arm(
 ) -> ([f64; 5], [u32; 5]) {
     if learn {
         let mut local = [LocalPriorSlot::default(); 128];
-        score_prior_budget(stream, model, marginal, Some(&mut local))
+        score_prior_budget(stream, model, marginal, Some(&mut local), |_, _, _, _| {})
     } else {
-        score_prior_budget(stream, model, marginal, None)
+        score_prior_budget(stream, model, marginal, None, |_, _, _, _| {})
     }
 }
 
-#[test]
-#[ignore = "matched extra bytes for fixed coverage or online counts; requires SYNTHERA_HORIZON_DIR"]
-fn heldout_ranked_prior_online_budget() {
-    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
-    let root = Path::new(&root);
+fn prior_budget_models(root: &Path) -> (RankedPriorRows, RankedPriorRows, [f64; VOCAB], usize) {
     let prose = backoff_fit(root);
     let rust = checked_input(
         root,
@@ -1378,7 +1378,20 @@ fn heldout_ranked_prior_online_budget() {
             );
         }
     }
-    println!("ONLINE_MEM,256,{limit},{initial},{extra},{ONLINE_BUDGET}");
+    (base, expanded, marginal, extra)
+}
+
+#[test]
+#[ignore = "matched extra bytes for fixed coverage or online counts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_ranked_prior_online_budget() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let (base, expanded, marginal, extra) = prior_budget_models(root);
+    println!(
+        "ONLINE_MEM,256,{},{},{extra},{ONLINE_BUDGET}",
+        expanded.keys.len(),
+        base.fitted_bytes(&marginal)
+    );
 
     let fixtures = [
         (
@@ -1478,6 +1491,131 @@ fn heldout_ranked_prior_online_budget() {
                 per_byte(0),
                 per_byte(8)
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "short-switch confirmation on pinned inputs; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_ranked_prior_switch_diagnostic() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let (base, expanded, marginal, extra) = prior_budget_models(root);
+    assert_eq!(base.keys.len(), 256);
+    assert_eq!(expanded.keys.len(), 332);
+    assert_eq!(extra, 4046);
+    let sources = [
+        (
+            "data_notes",
+            "5c997f18b835533b8e270dc2cb9061769baaa6d1b4c8ff70d42126832cb57c9d",
+        ),
+        (
+            "security_notes",
+            "56b4a97c87b783488a6038ac3cb34cbfc761ed803c01d7a5a45858ff1634222c",
+        ),
+        (
+            "byte_example",
+            "2baa4ca567b87d60cb7d4434c41956a5a00f9c7b0de97414f7bdf8c9872c5680",
+        ),
+        (
+            "studio_app",
+            "c10f37984c423cb37d4965d9de9f4a0df5420a3820a4050974352b943f577249",
+        ),
+    ]
+    .map(|(name, sha)| checked_input(root, name, 1536, sha));
+    for panel in 0..2 {
+        let first = panel * 768;
+        let mut order = [0, 2, 1, 3];
+        if panel == 1 {
+            order.reverse();
+        }
+        for block in [96, 384] {
+            let mut stream = Vec::new();
+            for at in (first..first + 768).step_by(block) {
+                for source in order {
+                    let first_block = stream.is_empty();
+                    let into = if source < 2 { 1 } else { 3 };
+                    stream.extend(
+                        sources[source][at..at + block]
+                            .iter()
+                            .enumerate()
+                            .map(|(pos, &byte)| {
+                                (byte, into + usize::from(first_block || pos >= 64))
+                            }),
+                    );
+                }
+            }
+            let (fixed, counts) = score_budget_arm(&stream, &base, &marginal, false);
+            let (expanded, expanded_counts) =
+                score_budget_arm(&stream, &expanded, &marginal, false);
+            assert_eq!(counts, expanded_counts);
+            assert_eq!(counts[0], 3072);
+            let mut local = [LocalPriorSlot::default(); 128];
+            let mut last = [None::<usize>; 128];
+            let mut diag = [[(0_u32, 0.0); 3]; 2];
+            let (online, online_counts) = score_prior_budget(
+                &stream,
+                &base,
+                &marginal,
+                Some(&mut local),
+                |i, touched, p0, p| {
+                    let block_start = i / block * block;
+                    let bucket = match touched {
+                        Some((slot, hit)) => {
+                            let bucket = if hit {
+                                if last[slot].unwrap() < block_start {
+                                    1
+                                } else {
+                                    2
+                                }
+                            } else {
+                                0
+                            };
+                            last[slot] = Some(i);
+                            bucket
+                        }
+                        None => 0,
+                    };
+                    // Auditing only. Last-touch timestamps and the join offset
+                    // are never consumed by the models or their reset logic.
+                    if i >= block && i - block_start < 64 {
+                        let into = usize::from(stream[i].1 == 3);
+                        diag[into][bucket].0 += 1;
+                        diag[into][bucket].1 += p0.log2() - p.log2();
+                    }
+                },
+            );
+            assert_eq!(counts, online_counts);
+            // The audit does not affect the prediction path.
+            assert_eq!(online, score_budget_arm(&stream, &base, &marginal, true).0);
+            for (bin, label) in [
+                "all",
+                "to_prose_64",
+                "other_prose",
+                "to_rust_64",
+                "other_rust",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let n = counts[bin];
+                let [f, e, o] =
+                    [fixed[bin], expanded[bin], online[bin]].map(|bits| bits / f64::from(n));
+                println!("SWITCH_SCORE,{panel},{block},{label},{n},{f:.9},{e:.9},{o:.9}");
+            }
+            for (direction, group) in ["prose", "rust"].into_iter().zip(diag) {
+                let n: u32 = group.iter().map(|(n, _)| n).sum();
+                assert_eq!(n, counts[if direction == "prose" { 1 } else { 3 }]);
+                for (label, (size, excess)) in ["no_match", "last_before", "last_within"]
+                    .into_iter()
+                    .zip(group)
+                {
+                    println!(
+                        "SWITCH_SUPPORT,{panel},{block},{direction},{label},{size},{:.9}",
+                        excess / f64::from(n)
+                    );
+                }
+            }
         }
     }
 }

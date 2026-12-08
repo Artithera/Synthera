@@ -3374,6 +3374,58 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_ranked_prior_online_budget -- --ignored --nocapture
 ```
 
+#### Online correction through shorter switches
+
+Keep the three recipes above fixed and score two new, disjoint
+3,072-byte panels from unused repository source paths. Each panel uses
+768 bytes per input and arranges them into either 96- or 384-byte
+alternating prose/Rust blocks. Within a panel the two schedules use
+exactly the same bytes per source in their original order. They differ
+in joins and in when those bytes arrive. No prediction reset is made
+at joins. Both fit inputs and the 4 KiB ceiling are unchanged.
+
+| Panel / block bytes | 256 frozen rows | 332 frozen rows | 256 rows + online |
+| --- | ---: | ---: | ---: |
+| A / 96 | 4.610091 | 4.556768 | 4.498858 |
+| A / 384 | 4.577567 | 4.523665 | 4.452818 |
+| B / 96 | 4.119742 | 4.056536 | 4.054924 |
+| B / 384 | 4.090571 | 4.027720 | 3.997281 |
+
+Online still lowers loss, but versus expanded coverage the lead
+narrows from 0.0708 to 0.0579 BPB on A and from 0.0304 to 0.0016
+on B at faster switches. In the first 64 bytes after joins the online
+arm loses to expansion in three of eight direction/panel/schedule
+bins. B loses going into Rust on both schedules. No general transition
+advantage from two short same-repository panels.
+
+The audit tags early matches by whether the slot was last updated
+before or within the current block. That metadata never enters scoring
+and the last update does not describe every count in the slot. Slots
+last updated before the current block contribute less loss than the
+256-row frozen base in seven of the eight bins; the exception is
+B entering Rust with 384-byte blocks (+0.0301 BPB over that whole
+early bin). Within-block matches also hurt in that exception. These
+are contributions, not a test of expiring slots, and an unrestricted
+expiry rule is not supported by this audit alone.
+
+All 44 diagnostic rows repeated exactly on one CPU. The earlier 31
+size/score rows still match #132 byte for byte. Diagnostics add no
+inference state; no new timing claim or model-format changes. Next
+compare spending part of the same 4 KiB on broader frozen coverage
+and part on online correction, rather than dropping either one.
+
+Reuse the two fitted inputs and add fresh pinned excerpts:
+
+```bash
+pin=2dbc65dda5421bb28667d7fba0766299f32b1a39
+git show "$pin:data/README.md" | head -c 1536 > "$d/data_notes"
+git show "$pin:SECURITY.md" | head -c 1536 > "$d/security_notes"
+git show "$pin:examples/byte_bigram.rs" | head -c 1536 > "$d/byte_example"
+git show "$pin:src/native/app.rs" | head -c 1536 > "$d/studio_app"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_switch_diagnostic -- --ignored --nocapture
+```
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
