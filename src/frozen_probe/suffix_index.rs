@@ -1319,11 +1319,12 @@ fn step_prior_cache<const WAYS: usize, const K: u32>(
     key: u16,
     target: u8,
     base: f64,
-) -> (f64, bool) {
+) -> (f64, u8) {
     let bucket = &mut local[start..start + WAYS];
     let way = bucket
         .iter()
         .position(|slot| slot.len != 0 && slot.key == key);
+    let used = way.map_or(0, |i| bucket[i].len);
     let p = way.map_or(base, |i| bucket[i].predict::<K>(key, target, base));
     let i = way.unwrap_or(WAYS - 1);
     bucket[i].observe(key, target);
@@ -1331,7 +1332,7 @@ fn step_prior_cache<const WAYS: usize, const K: u32>(
     if i != 0 {
         bucket[..=i].rotate_right(1);
     }
-    (p, way.is_some())
+    (p, used)
 }
 
 #[test]
@@ -1342,7 +1343,10 @@ fn two_way_prior_moves_hits_to_front_and_evicts_only_lru() {
     let mut colliders = (1..=u16::MAX).filter(|&k| local_prior_index(k, 27) == 0);
     let b = colliders.next().unwrap();
     let c = colliders.next().unwrap();
-    let mut step = |key, target| step_prior_cache::<2, 16>(&mut slots, 0, key, target, 0.25);
+    let mut step = |key, target| {
+        let (p, used) = step_prior_cache::<2, 16>(&mut slots, 0, key, target, 0.25);
+        (p, used != 0)
+    };
     assert_eq!(step(a, 7), (0.25, false));
     assert_eq!(step(b, 8), (0.25, false));
     assert_eq!(step(a, 7), (5.0 / 17.0, true));
@@ -1366,8 +1370,20 @@ fn score_prior_budget_ways<const WAYS: usize, const K: u32>(
     stream: &[(u8, usize)],
     model: &RankedPriorRows,
     marginal: &[f64; VOCAB],
-    mut local: Option<&mut [LocalPriorSlot]>,
+    local: Option<&mut [LocalPriorSlot]>,
     mut audit: impl FnMut(usize, Option<(usize, bool)>, f64, f64),
+) -> ([f64; 5], [u32; 5]) {
+    score_prior_budget_history::<WAYS, K>(stream, model, marginal, local, |i, event, base, p| {
+        audit(i, event.map(|(bucket, used)| (bucket, used != 0)), base, p);
+    })
+}
+
+fn score_prior_budget_history<const WAYS: usize, const K: u32>(
+    stream: &[(u8, usize)],
+    model: &RankedPriorRows,
+    marginal: &[f64; VOCAB],
+    mut local: Option<&mut [LocalPriorSlot]>,
+    mut audit: impl FnMut(usize, Option<(usize, u8)>, f64, f64),
 ) -> ([f64; 5], [u32; 5]) {
     let mut bits = [0.0; 5];
     let mut counts = [0; 5];
@@ -1388,8 +1404,8 @@ fn score_prior_budget_ways<const WAYS: usize, const K: u32>(
             .filter(|_| row.is_some_and(|index| model.allows_correction(index)))
         {
             let index = local_prior_index(history, shift) * WAYS;
-            let (p, hit) = step_prior_cache::<WAYS, K>(local, index, history, byte, base_p);
-            (p, Some((index, hit)))
+            let (p, used) = step_prior_cache::<WAYS, K>(local, index, history, byte, base_p);
+            (p, Some((index, used)))
         } else {
             (base_p, None)
         };
@@ -1637,8 +1653,9 @@ fn compare_prior_cache_placement(
         counts: [u32; 5],
         eligible: [u32; 5],
         hits: [u32; 5],
-        // Test-only full trace records touched bucket and exact hit, not just counts.
-        touched: Vec<Option<(usize, bool)>>,
+        // Test-only trace records the pre-update occupancy of the exact key.
+        touched: Vec<Option<(usize, u8)>>,
+        loss: Vec<f64>,
     }
 
     fn run<const WAYS: usize, const K: u32>(
@@ -1649,17 +1666,19 @@ fn compare_prior_cache_placement(
         let mut eligible = [0; 5];
         let mut hits = [0; 5];
         let mut touched = Vec::with_capacity(stream.len());
-        let (bits, counts) = score_prior_budget_ways::<WAYS, K>(
+        let mut loss = Vec::with_capacity(stream.len());
+        let (bits, counts) = score_prior_budget_history::<WAYS, K>(
             stream,
             &models.hybrid,
             &models.marginal,
             Some(&mut local),
-            |i, event, _, _| {
+            |i, event, _, p| {
                 touched.push(event);
-                if let Some((_, hit)) = event {
+                loss.push(-p.log2());
+                if let Some((_, used)) = event {
                     for bin in [0, stream[i].1] {
                         eligible[bin] += 1;
-                        hits[bin] += u32::from(hit);
+                        hits[bin] += u32::from(used != 0);
                     }
                 }
             },
@@ -1670,6 +1689,7 @@ fn compare_prior_cache_placement(
             eligible,
             hits,
             touched,
+            loss,
         }
     }
     let direct = run::<1, 16>(models, stream);
@@ -1681,6 +1701,55 @@ fn compare_prior_cache_placement(
         assert_eq!(old.counts, counts);
         assert_eq!(old.counts, strong.counts);
         assert_eq!(old.touched, strong.touched);
+    }
+    for (layout, old, strong) in [
+        ("direct", &direct, &direct_strong),
+        ("two_way", &two_way, &two_strong),
+    ] {
+        // Audit the same causal histories at both weights. Last timestamp
+        // is looked up before recording the current observation.
+        let mut last = vec![None; 1 << 16];
+        let mut history = 0_u16;
+        let mut strata = [[[(0_u32, 0.0_f64); 3]; 2]; 5];
+        for (i, &(byte, bin)) in stream.iter().enumerate() {
+            let diff = strong.loss[i] - old.loss[i];
+            if let Some((_, used)) = old.touched[i] {
+                let previous = last[usize::from(history)].replace(i);
+                if used != 0 {
+                    let age = usize::from(i - previous.expect("hit had a prior touch") > 64);
+                    let fill = match used {
+                        1..=7 => 0,
+                        8..=27 => 1,
+                        28 => 2,
+                        _ => unreachable!("ring has at most 28 observations"),
+                    };
+                    for scope in [0, bin] {
+                        strata[scope][age][fill].0 += 1;
+                        strata[scope][age][fill].1 += diff;
+                    }
+                } else {
+                    assert_eq!(diff, 0.0);
+                }
+            } else {
+                assert_eq!(diff, 0.0);
+            }
+            history = (history << 8) | u16::from(byte);
+        }
+        for (scope, bin) in PRIOR_BINS.into_iter().enumerate() {
+            let rows = strata[scope].iter().flatten();
+            assert_eq!(rows.clone().map(|x| x.0).sum::<u32>(), old.hits[scope]);
+            let sum: f64 = rows.map(|x| x.1).sum();
+            assert!((sum - (strong.bits[scope] - old.bits[scope])).abs() < 1e-8);
+            for (age, by_fill) in ["at_most_64", "over_64"].into_iter().zip(strata[scope]) {
+                for (fill, (n, delta)) in ["1_to_7", "8_to_27", "full"].into_iter().zip(by_fill) {
+                    let all = counts[scope];
+                    println!(
+                        "WEIGHT_HISTORY,{schedule},{layout},{bin},{age},{fill},{n},{all},{:.9}",
+                        delta / f64::from(all)
+                    );
+                }
+            }
+        }
     }
     assert_eq!(direct.eligible, two_way.eligible);
     assert_eq!((direct.bits, counts), models.score_hybrid(stream));
