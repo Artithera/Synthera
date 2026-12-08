@@ -3698,6 +3698,46 @@ Reuse the pinned inputs and previous command. No mutable inference
 state or production change. Before making a history-dependent choice,
 evaluate a frozen rule on a new source with enough full-ring hits.
 
+### A full ring is not enough to choose a weight
+
+Use an exact, synthetic control before selecting an occupancy rule.
+One resident key has a full 28-observation cache with binary successors
+and a frozen probability of 0.5. Compare existing weights 16 and 32,
+which isolates the only point where a full-ring-only policy would
+differ from fixed 16. Evaluate two stationary distributions (true
+probability 0.5 or 0.875) and switches between them. For each switch,
+let 0, 7, 14 or 28 new observations replace old ones. There are no
+collisions, evictions, source labels or fitted data in this control.
+
+Enumerate the product of two binomial count distributions for the old
+and new observations. For every possible resulting successor count,
+call the same slot predictor as the benchmark and score the next
+outcome under its true distribution. The true probabilities are used
+only to compute expected loss, never by prediction. This is conditional
+log loss in bits per successor, not corpus BPB:
+
+| True regime | 32 minus 16 at 0 | At 7 | At 14 | At 28 |
+| --- | ---: | ---: | ---: | ---: |
+| Stationary 0.5 | −0.00499 | −0.00499 | −0.00499 | −0.00499 |
+| Stationary 0.875 | +0.07241 | +0.07241 | +0.07241 | +0.07241 |
+| 0.5 → 0.875 | −0.00499 | +0.02649 | +0.04944 | +0.07241 |
+| 0.875 → 0.5 | −0.09798 | −0.05245 | −0.02447 | −0.00499 |
+
+Negative favors 32. Stronger shrinkage helps when the frozen estimate
+is calibrated or old observations pull in the wrong direction after a
+return. It hurts once the local history carries useful evidence of a
+persistent departure from the frozen estimate. The ring is full in
+every cell, so fullness cannot distinguish the cases. This supplies
+a counterexample to blanket full-ring weighting, not an estimate of
+how frequently either effect occurs in real prose or code. No policy,
+production score, or storage layout changed.
+
+Reproduce with `cargo test --release --locked --lib
+saturated_prior_weight -- --nocapture`. All 16 control rows repeated
+exactly and all 1,176 pinned prior rows matched the unmodified base.
+Next require a fresh natural holdout to judge how frequent these
+regimes are; do not fit a new gate to this synthetic control.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

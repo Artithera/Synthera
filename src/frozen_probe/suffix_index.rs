@@ -2087,3 +2087,63 @@ fn heldout_ranked_prior_allocation_transfer() {
         }
     }
 }
+
+// Exact single-key Bernoulli control. This is an evaluator oracle, never
+// knowledge available to the cache and not a natural byte-stream model.
+fn binary_count_mass(n: usize, q: f64) -> Vec<f64> {
+    let mut mass = vec![(1.0 - q).powi(n as i32)];
+    for k in 0..n {
+        mass.push(mass[k] * ((n - k) as f64 / (k + 1) as f64) * (q / (1.0 - q)));
+    }
+    assert!((mass.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    mass
+}
+
+fn saturated_weight_control(before: f64, after: f64, observed_after: usize) -> [f64; 2] {
+    const RING: usize = 28;
+    let old = binary_count_mass(RING - observed_after, before);
+    let new = binary_count_mass(observed_after, after);
+    let mut score = [0.0; 2];
+    for (x, m1) in old.into_iter().enumerate() {
+        for (y, &m2) in new.iter().enumerate() {
+            let mut slot = LocalPriorSlot::default();
+            for i in 0..RING {
+                slot.observe(7, u8::from(i < x + y));
+            }
+            let (p16, p32) = (slot.predict::<16>(7, 1, 0.5), slot.predict::<32>(7, 1, 0.5));
+            for (k, p) in [p16, p32].into_iter().enumerate() {
+                score[k] -= m1 * m2 * (after * p.log2() + (1.0 - after) * (1.0 - p).log2());
+            }
+        }
+    }
+    score
+}
+
+#[test]
+fn saturated_prior_weight_has_opposite_effect_under_calibration_and_shift() {
+    let scenarios = [
+        ("stationary_calibrated", 0.5, 0.5),
+        ("stationary_shifted", 0.875, 0.875),
+        ("shift_away", 0.5, 0.875),
+        ("shift_back", 0.875, 0.5),
+    ];
+    for (label, before, after) in scenarios {
+        for t in [0, 7, 14, 28] {
+            let [k16, k32] = saturated_weight_control(before, after, t);
+            let oracle = -after * after.log2() - (1.0 - after) * (1.0 - after).log2();
+            assert!(k16 >= oracle && k32 >= oracle);
+            if after == 0.5 {
+                assert!(k32 < k16);
+            } else if before == after || t == 28 {
+                assert!(k16 < k32);
+            }
+            if before != after && t == 28 {
+                assert_eq!([k16, k32], saturated_weight_control(after, after, 0));
+            }
+            println!(
+                "SATURATED_CONTROL,{label},{t},{oracle:.9},{k16:.9},{k32:.9},{:.9}",
+                k32 - k16
+            );
+        }
+    }
+}
