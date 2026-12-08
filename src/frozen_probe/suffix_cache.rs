@@ -196,3 +196,130 @@ fn heldout_bounded_suffix_lookup() {
         }
     }
 }
+
+type Counts = ([u32; VOCAB], u32);
+
+fn shared_counts(cache: &Cache, history: u128) -> (Counts, Counts) {
+    let key = cache.key(history);
+    let (mut short, mut long) = (([0; VOCAB], 0), ([0; VOCAB], 0));
+    for row in &cache.ring {
+        if row.key[..2] == key[..2] {
+            let y = row.target as usize;
+            short.0[y] += 1;
+            short.1 += 1;
+            if row.key == key {
+                long.0[y] += 1;
+                long.1 += 1;
+            }
+        }
+    }
+    (short, long)
+}
+
+fn backoff_counts<'a>(short: &'a Counts, long: &'a Counts) -> &'a Counts {
+    if long.1 > 0 {
+        long
+    } else {
+        short
+    }
+}
+
+#[test]
+fn shared_suffix_counts_match_separate_rings_with_rollover() {
+    let capacity = 3;
+    let (mut short, mut long) = (Cache::new(2, capacity), Cache::new(8, capacity));
+    let a = u64::from_be_bytes(*b"aaaaaaXY") as u128;
+    let b = u64::from_be_bytes(*b"bbbbbbXY") as u128;
+    let c = u64::from_be_bytes(*b"ccccccYZ") as u128;
+    let input = [(a, b'0'), (b, b'1'), (b, b'2'), (c, b'3'), (c, b'4')];
+    for (history, target) in input {
+        for query in [a, b, c] {
+            let (s, l) = shared_counts(&long, query);
+            assert_eq!(s, short.counts(query));
+            assert_eq!(l, long.counts(query));
+            let selected = backoff_counts(&s, &l);
+            assert_eq!(*selected, if l.1 > 0 { l } else { s });
+        }
+        short.observe(history, target);
+        long.observe(history, target);
+    }
+    let (s, l) = shared_counts(&long, a);
+    assert_eq!(
+        (s.1, l.1, backoff_counts(&s, &l).0[b'2' as usize]),
+        (1, 0, 1)
+    );
+    let (s, l) = shared_counts(&long, c);
+    assert_eq!((s.1, l.1, backoff_counts(&s, &l).1), (2, 2, 2));
+}
+
+#[test]
+#[ignore = "pinned held-out suffix backoff; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_shared_suffix_backoff() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let fit = checked_input(
+        root,
+        "fit",
+        32768,
+        "6fc6a081973e8c62b32cfb1e126924f76629733f7592d9db0b4f69130e29b63b",
+    );
+    let fit_counts = RefCounts::new(&fit);
+    let prior_counts = TriCounts::new(&fit);
+    for (name, len, sha) in [
+        (
+            "online_tail",
+            16384,
+            "9f3ef05bd0a350c6e412f9b9ca7779fdc4fed64006b7b86ab5d71459fed15e5c",
+        ),
+        (
+            "cross_tail",
+            7788,
+            "7bd313a5f70b2b1521ac53c47dc7acfe1d4405168e350e74ea9613fd1624142d",
+        ),
+        (
+            "readme",
+            8192,
+            "5e1db82fdd63d6de05319e53e95521b88288709cea047653ef555012ef86c4b8",
+        ),
+    ] {
+        let bytes = checked_input(root, name, len, sha);
+        let mut cache = Cache::new(8, CACHE_CAPACITY);
+        let payload_bytes = cache.ring.capacity() * size_of::<Entry>();
+        assert_eq!(payload_bytes, 68 * 1024);
+        let mut all: [Metrics; 4] = std::array::from_fn(|_| Metrics::default());
+        let mut coverage = [0_u64; 3]; // neither, short-only, long
+        let (mut previous, mut input, mut history) = (START, START, 0_u128);
+        for (index, target) in bytes.into_iter().enumerate() {
+            let prior = std::array::from_fn(|y| {
+                prior_counts.probability(&fit_counts, (previous, input), y)
+            });
+            let (short, long) = shared_counts(&cache, history);
+            coverage[usize::from(short.1 > 0) + usize::from(long.1 > 0)] += 1;
+            let arm = [
+                prior.map(|v| v as f32),
+                distribution(&prior, &short),
+                distribution(&prior, &long),
+                distribution(&prior, backoff_counts(&short, &long)),
+            ];
+            for (metrics, prediction) in all.iter_mut().zip(&arm) {
+                metrics.record(prediction, target);
+            }
+            if index >= MAX_ORDER {
+                cache.observe(history, target);
+            }
+            history = (history << 8) | u128::from(target);
+            (previous, input) = (input, target.into());
+        }
+        assert_eq!(coverage.iter().sum::<u64>(), len as u64);
+        for (label, metric) in ["frozen", "short", "long", "backoff"].into_iter().zip(all) {
+            println!(
+                "SUFFIX_BACKOFF,{name},{label},{len},{payload_bytes},{},{},{},{:.9},{:.9}",
+                coverage[0],
+                coverage[1],
+                coverage[2],
+                metric.bits_per_byte(),
+                metric.accuracy()
+            );
+        }
+    }
+}
