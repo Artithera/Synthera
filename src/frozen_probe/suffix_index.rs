@@ -605,3 +605,124 @@ fn heldout_suffix_prior_domain_control() {
         }
     }
 }
+
+const SELECTOR_BLOCK: usize = 4096;
+const SELECTOR_ARMS: [&str; 5] = ["prose", "rust", "equal", "causal", "label"];
+
+fn selector_weight(log_odds: f64) -> f64 {
+    1.0 / (1.0 + (-log_odds).exp())
+}
+
+fn selector_update(log_odds: f64, prose: f64, rust: f64) -> f64 {
+    // Discount the previous log odds with a 64-byte half-life. Limit
+    // confidence to 99:1 so a stale expert cannot dominate indefinitely.
+    let limit = 99.0_f64.ln();
+    (log_odds * (-std::f64::consts::LN_2 / 64.0).exp() + (rust / prose).ln()).clamp(-limit, limit)
+}
+
+#[test]
+fn selector_updates_only_future_predictions() {
+    let neutral = selector_weight(0.0);
+    assert_eq!(neutral, 0.5);
+    let first = 0.25 * (1.0 - neutral) + 0.5 * neutral;
+    assert_eq!(first, 0.375);
+    let after = selector_update(0.0, 0.25, 0.5);
+    assert!((selector_weight(after) - 2.0 / 3.0).abs() < 1e-12);
+    assert!(selector_update(after, 0.5, 0.5) < after);
+    assert!((selector_weight(selector_update(0.0, 1e-12, 1.0)) - 0.99).abs() < 1e-12);
+}
+
+// The probability of the actual target is sufficient for log loss; no top-1
+// statistic can be recovered from these traces. History persists at each join.
+fn selector_trace(reference: &RefCounts, trigram: &TriCounts, bytes: &[u8]) -> Vec<f64> {
+    let (mut previous, mut input) = (START, START);
+    bytes
+        .iter()
+        .map(|&target| {
+            let p = trigram.probability(reference, (previous, input), usize::from(target));
+            (previous, input) = (input, target.into());
+            p
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "pinned mixed-domain frozen-prior scoring; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_causal_prior_selector() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let prose = backoff_fit(root);
+    let inputs = BLEND_TEST.map(|(_, name, len, sha)| checked_input(root, name, len, sha));
+    let (_, online_sha) = TRANSFER_TEST[2];
+    let online = checked_input(root, "online_third", 16_384, online_sha);
+    let streams = [[0, 2, 1, 3], [3, 1, 2, 0]].map(|order| {
+        let inputs = [&inputs[0], &inputs[1], &inputs[2], &online];
+        let offset = usize::from(order[0] == 3) * SELECTOR_BLOCK;
+        let bytes: Vec<_> = order
+            .into_iter()
+            .flat_map(|i| inputs[i][offset..offset + SELECTOR_BLOCK].iter().copied())
+            .collect();
+        (order, bytes)
+    });
+    let [prose_predictions, rust_predictions] = [prose, rust].map(|corpus| {
+        let ref_counts = RefCounts::new(&corpus);
+        let trigram = TriCounts::new(&corpus);
+        println!(
+            "SELECT_MEM,{},{},{}",
+            std::mem::size_of::<RefCounts>(),
+            std::mem::size_of::<TriCounts>(),
+            trigram.0.len()
+        );
+        streams
+            .each_ref()
+            .map(|(_, bytes)| selector_trace(&ref_counts, &trigram, bytes))
+    });
+    for (j, (order, bytes)) in streams.iter().enumerate() {
+        let mut odds = 0.0;
+        let mut bins = [[0.0; 5]; 4];
+        let mut counts = [0_u32; 4];
+        for i in 0..bytes.len() {
+            let block = i / SELECTOR_BLOCK;
+            let pos = i % SELECTOR_BLOCK;
+            let rust_block = order[block] < 2;
+            let bin = if block == 0 {
+                0
+            } else if pos < 64 {
+                1
+            } else if pos < 256 {
+                2
+            } else {
+                3
+            };
+            let (p, q) = (prose_predictions[j][i], rust_predictions[j][i]);
+            let w = selector_weight(odds);
+            for (total, probability) in bins[bin].iter_mut().zip([
+                p,
+                q,
+                (p + q) * 0.5,
+                p * (1.0 - w) + q * w,
+                if rust_block { q } else { p },
+            ]) {
+                assert!(probability.is_finite() && probability > 0.0 && probability <= 1.0);
+                *total -= probability.log2();
+            }
+            counts[bin] += 1;
+            odds = selector_update(odds, p, q);
+        }
+        assert_eq!(counts, [4096, 192, 576, 11520]);
+        for (k, arm) in SELECTOR_ARMS.into_iter().enumerate() {
+            let overall = bins.iter().map(|loss| loss[k]).sum::<f64>() / bytes.len() as f64;
+            let [initial, early, middle, late] =
+                std::array::from_fn(|i| bins[i][k] / f64::from(counts[i]));
+            println!(
+                "SELECT_SCORE,{j},{arm},{overall:.9},{initial:.9},{early:.9},{middle:.9},{late:.9}"
+            );
+        }
+    }
+}
