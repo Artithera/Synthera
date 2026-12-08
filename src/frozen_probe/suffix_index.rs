@@ -10,8 +10,8 @@ struct Bucket {
     last: u16,
 }
 
-struct BucketCache {
-    rows: Vec<Entry>,
+struct BucketCache<const N: usize> {
+    rows: Vec<Entry<N>>,
     link: Vec<u16>,
     buckets: Vec<Bucket>,
     next_slot: usize,
@@ -21,13 +21,19 @@ fn bucket(short: u16) -> usize {
     (u32::from(short).wrapping_mul(0x9e37_79b1) >> 20) as usize
 }
 
-fn short_key(key: &[u8; MAX_ORDER]) -> u16 {
+fn key8<const N: usize>(history: u128) -> [u8; N] {
+    u128::from(history as u64).to_le_bytes()[..N]
+        .try_into()
+        .unwrap()
+}
+
+fn short_key(key: &[u8]) -> u16 {
     u16::from_le_bytes([key[0], key[1]])
 }
 
-impl BucketCache {
+impl<const N: usize> BucketCache<N> {
     fn new(capacity: usize) -> Self {
-        assert!(capacity > 0 && capacity <= usize::from(NIL));
+        assert!(matches!(N, 8 | MAX_ORDER) && capacity > 0 && capacity <= usize::from(NIL));
         Self {
             rows: Vec::with_capacity(capacity),
             link: vec![NIL; capacity],
@@ -42,7 +48,7 @@ impl BucketCache {
     }
 
     fn counts(&self, history: u128) -> (Counts, Counts) {
-        let key = u128::from(history as u64).to_le_bytes();
+        let key = key8::<N>(history);
         let short_key = short_key(&key);
         let (mut short, mut long) = (([0; VOCAB], 0), ([0; VOCAB], 0));
         let mut slot = self.buckets[bucket(short_key)].first;
@@ -66,7 +72,7 @@ impl BucketCache {
         let i = self.next_slot;
         let slot = i as u16;
         let row = Entry {
-            key: u128::from(history as u64).to_le_bytes(),
+            key: key8(history),
             target,
         };
         let dest = bucket(short_key(&row.key));
@@ -95,9 +101,103 @@ impl BucketCache {
     }
 
     fn payload_bytes(&self) -> usize {
-        self.rows.capacity() * size_of::<Entry>()
+        self.rows.capacity() * size_of::<Entry<N>>()
             + self.link.capacity() * size_of::<u16>()
             + self.buckets.capacity() * size_of::<Bucket>()
+    }
+}
+
+struct PackedScan {
+    ring: VecDeque<Entry<8>>,
+    capacity: usize,
+}
+
+impl PackedScan {
+    fn new(capacity: usize) -> Self {
+        Self {
+            ring: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn counts(&self, history: u128) -> (Counts, Counts) {
+        let key = key8::<8>(history);
+        let (mut short, mut long) = (([0; VOCAB], 0), ([0; VOCAB], 0));
+        for row in &self.ring {
+            if row.key[..2] == key[..2] {
+                let y = row.target as usize;
+                short.0[y] += 1;
+                short.1 += 1;
+                if row.key == key {
+                    long.0[y] += 1;
+                    long.1 += 1;
+                }
+            }
+        }
+        (short, long)
+    }
+
+    fn observe(&mut self, history: u128, target: u8) {
+        if self.ring.len() == self.capacity {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(Entry {
+            key: key8(history),
+            target,
+        });
+    }
+}
+
+struct Controls {
+    scan: Cache,
+    packed_scan: PackedScan,
+    index: BucketCache<MAX_ORDER>,
+    packed_index: BucketCache<8>,
+}
+
+impl Controls {
+    fn new(capacity: usize) -> Self {
+        Self {
+            scan: Cache::new(8, capacity),
+            packed_scan: PackedScan::new(capacity),
+            index: BucketCache::new(capacity),
+            packed_index: BucketCache::new(capacity),
+        }
+    }
+
+    fn assert_histograms(&self, history: u128, position: usize) {
+        let expected = shared_counts(&self.scan, history);
+        assert_eq!(
+            self.index.counts(history),
+            expected,
+            "wide index byte {position}"
+        );
+        assert_eq!(
+            self.packed_scan.counts(history),
+            expected,
+            "compact scan byte {position}"
+        );
+        assert_eq!(
+            self.packed_index.counts(history),
+            expected,
+            "compact index byte {position}"
+        );
+    }
+
+    fn observe(&mut self, history: u128, target: u8) {
+        self.scan.observe(history, target);
+        self.packed_scan.observe(history, target);
+        self.index.observe(history, target);
+        self.packed_index.observe(history, target);
+    }
+
+    fn payload_bytes(&self) -> [usize; 4] {
+        [
+            self.scan.ring.capacity() * size_of::<Entry>(),
+            self.index.payload_bytes(),
+            self.packed_scan.ring.capacity() * size_of::<Entry<8>>(),
+            self.packed_index.payload_bytes(),
+        ]
     }
 }
 
@@ -106,32 +206,25 @@ fn bucket_suffix_cache_filters_collisions_and_preserves_fifo() {
     let collision = (1..=u16::MAX).find(|&s| bucket(s) == bucket(0)).unwrap();
     let keys = [0, u128::from(collision), 1 << 16, 1, 1 << 64];
     for cap in [1, 2, 4, 9] {
-        let mut scan = Cache::new(8, cap);
-        let mut indexed = BucketCache::new(cap);
+        let mut controls = Controls::new(cap);
         for i in 0..200 {
             for &key in &keys {
-                assert_eq!(indexed.counts(key), shared_counts(&scan, key));
+                controls.assert_histograms(key, i);
             }
             let history = keys[(i * 7 + i / 4) % keys.len()];
-            scan.observe(history, i as u8);
-            indexed.observe(history, i as u8);
+            controls.observe(history, i as u8);
         }
     }
+    assert_eq!(size_of::<Entry<8>>(), 9);
 }
 
 fn assert_trace(bytes: &[u8]) {
-    let mut scan = Cache::new(8, CACHE_CAPACITY);
-    let mut indexed = BucketCache::new(CACHE_CAPACITY);
+    let mut controls = Controls::new(CACHE_CAPACITY);
     let mut history = 0;
     for (i, &target) in bytes.iter().enumerate() {
-        assert_eq!(
-            indexed.counts(history),
-            shared_counts(&scan, history),
-            "histograms differ at byte {i}"
-        );
+        controls.assert_histograms(history, i);
         if i >= MAX_ORDER {
-            scan.observe(history, target);
-            indexed.observe(history, target);
+            controls.observe(history, target);
         }
         history = (history << 8) | u128::from(target);
     }
@@ -169,66 +262,80 @@ fn heldout_exact_suffix_index() {
     let fit = backoff_fit(root);
     let reference = RefCounts::new(&fit);
     let prior = TriCounts::new(&fit);
-    const REPS: usize = 7;
+    const REPS: usize = 8;
+    const LABELS: [&str; 4] = ["wide_scan", "wide_index", "compact_scan", "compact_index"];
+    // Each arm appears twice in every order position across measured passes.
+    const ORDER: [[usize; 4]; 4] = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
     for (name, len, sha) in BACKOFF_TEST {
         let bytes = checked_input(root, name, len, sha);
         assert_trace(&bytes);
-        let scan_bytes = Cache::new(8, CACHE_CAPACITY).ring.capacity() * size_of::<Entry>();
-        let index_bytes = BucketCache::new(CACHE_CAPACITY).payload_bytes();
-        assert_eq!((scan_bytes, index_bytes), (68 * 1024, 92 * 1024));
-        let scan = || {
-            score_path(
+        let payload = Controls::new(CACHE_CAPACITY).payload_bytes();
+        assert_eq!(payload, [68, 92, 36, 60].map(|kib| kib * 1024));
+        let measure = |arm| match arm {
+            0 => score_path(
                 Cache::new(8, CACHE_CAPACITY),
                 &bytes,
                 &reference,
                 &prior,
                 shared_counts,
                 Cache::observe,
-            )
-        };
-        let indexed = || {
-            score_path(
-                BucketCache::new(CACHE_CAPACITY),
+            ),
+            1 => score_path(
+                BucketCache::<MAX_ORDER>::new(CACHE_CAPACITY),
                 &bytes,
                 &reference,
                 &prior,
                 BucketCache::counts,
                 BucketCache::observe,
-            )
+            ),
+            2 => score_path(
+                PackedScan::new(CACHE_CAPACITY),
+                &bytes,
+                &reference,
+                &prior,
+                PackedScan::counts,
+                PackedScan::observe,
+            ),
+            3 => score_path(
+                BucketCache::<8>::new(CACHE_CAPACITY),
+                &bytes,
+                &reference,
+                &prior,
+                BucketCache::counts,
+                BucketCache::observe,
+            ),
+            _ => unreachable!(),
         };
-        let (mut scan_ns, mut index_ns) = ([0; REPS], [0; REPS]);
+        let mut elapsed = [[0; REPS]; 4];
+        let mut reference_score = None;
         for i in 0..=REPS {
-            let ((st, sm), (it, im)) = if i % 2 == 0 {
-                (scan(), indexed())
-            } else {
-                let (it, im) = indexed();
-                (scan(), (it, im))
-            };
-            assert_eq!(sm.bytes, len as u64);
-            assert_eq!(sm.bytes, im.bytes);
-            assert_eq!(sm.negative_log_likelihood, im.negative_log_likelihood);
-            assert_eq!(sm.accuracy(), im.accuracy());
-            if i == 0 {
-                println!(
-                    "INDEX_SCORE,{name},{len},{scan_bytes},{index_bytes},{:.9},{:.9}",
-                    sm.bits_per_byte(),
-                    sm.accuracy()
-                );
-            } else {
-                scan_ns[i - 1] = st;
-                index_ns[i - 1] = it;
+            for arm in ORDER[i % ORDER.len()] {
+                let (ns, score) = measure(arm);
+                assert_eq!(score.bytes, len as u64);
+                let outcome = (score.negative_log_likelihood, score.accuracy());
+                assert_eq!(outcome, *reference_score.get_or_insert(outcome));
+                if i == 0 {
+                    println!(
+                        "PACKED_SCORE,{name},{},{len},{},{:.9},{:.9}",
+                        LABELS[arm],
+                        payload[arm],
+                        score.bits_per_byte(),
+                        score.accuracy()
+                    );
+                } else {
+                    elapsed[arm][i - 1] = ns;
+                }
             }
         }
-        scan_ns.sort_unstable();
-        index_ns.sort_unstable();
-        println!(
-            "INDEX_TIME,{name},{REPS},{},{},{},{},{},{}",
-            scan_ns[REPS / 2],
-            index_ns[REPS / 2],
-            scan_ns[0],
-            scan_ns[REPS - 1],
-            index_ns[0],
-            index_ns[REPS - 1],
-        );
+        for (arm, mut ns) in elapsed.into_iter().enumerate() {
+            ns.sort_unstable();
+            let median = (ns[REPS / 2 - 1] + ns[REPS / 2]) / 2;
+            println!(
+                "PACKED_TIME,{name},{},{REPS},{median},{},{}",
+                LABELS[arm],
+                ns[0],
+                ns[REPS - 1],
+            );
+        }
     }
 }

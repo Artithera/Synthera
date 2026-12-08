@@ -2871,6 +2871,44 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_exact_suffix_index -- --ignored --nocapture
 ```
 
+### Does the exact index need 92 KiB?
+
+The old row stored an eight-byte key in a 16-byte array
+and carried a one-byte answer. Drop the eight redundant
+zero bytes, not any context. A Rust `[u8; 8]` plus `u8`
+occupies nine bytes, with size checked in a unit test.
+Compare both the linear scan and the same bucket index
+with these compact rows and with the original wider rows.
+All four use 4,096 observations, the same buckets for the
+indexed arms, and the same frozen prior and scoring rule.
+The existing collision/eviction test and the untimed
+per-byte parity trace now compare all four arms.
+
+| Same held-out excerpt | 68 KiB scan ms | 92 KiB index ms | 36 KiB scan ms | 60 KiB index ms |
+| --- | ---: | ---: | ---: | ---: |
+| Online adaptation, second block | 118.93 | 84.82 | 120.82 | 85.16 |
+| Cross-domain adaptation, remainder | 55.40 | 41.01 | 55.69 | 40.48 |
+| README prefix | 57.64 | 42.81 | 58.80 | 42.28 |
+
+The compact index needs 60 KiB of cache arrays, down
+32 KiB from the wide index and 8 KiB below the original
+scan. It still needs 24 KiB more than the compact scan.
+Across two series all short and long histograms matched,
+as did all 12 score rows. Compact-index medians were within
+2.5% of wide-index medians; that difference is not a claim
+of faster indexing. It took about 27–30% less time than
+the scan using the same compact rows (the 36 KiB arm).
+
+Medians above are from the first of two series, each
+eight passes per arm after warm-up, rotating order on one
+pinned AMD EPYC 9V74 CPU (Rust 1.85.0 release). Use the
+same `heldout_exact_suffix_index` command and pinned
+inputs. Timed scope and storage accounting are unchanged.
+The result is specific to these excerpts; it neither
+establishes a production speedup nor controls for unrelated
+writing styles. A separate hold-out set is a higher-value
+next test than another layout change on these inputs.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

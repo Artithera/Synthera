@@ -7,8 +7,8 @@ const MAX_ORDER: usize = 16;
 const CACHE_CAPACITY: usize = 4096;
 const PRIOR_MASS: f64 = 4.0;
 
-struct Entry {
-    key: [u8; MAX_ORDER],
+struct Entry<const N: usize = MAX_ORDER> {
+    key: [u8; N],
     target: u8,
 }
 
