@@ -3278,6 +3278,45 @@ these two layouts, holding the data, probabilities, and timed work
 fixed. A few more stored bytes are worthwhile only if they cut enough
 lookup time to justify retaining the packed baseline for later work.
 
+#### Bitmap rank avoids the second binary search
+
+For each row, replace the sorted successor-byte array with a 256-bit
+presence mask. For a present successor, count the set bits before it
+to find its compact u16 count. Keep the same context search, row totals,
+smoothing, counts and 256 fitted contexts. Absent successors still
+have zero observed count; absent contexts fall back to the same
+unigram. All original bit-for-bit checks pass with the third layout,
+including boundary-byte tests for the four 64-bit mask words.
+
+Fitted storage including the unigram and headers is **19,380 bytes**,
+vs 14,692 for sorted sparse and 134,160 for dense. This is 4,688 bytes
+more than sorted sparse and 85.6% less than dense. Accuracy is unchanged
+on the same four 8 KiB excerpts. The updated benchmark uses the command
+above and measures the same probability lookup and checksum. Warm all
+three arms; rotate their order over 15 rounds, 32 passes each. Both
+runs use Rust 1.85 release on one pinned AMD EPYC 9V74 CPU.
+
+| Excerpt | Dense median ns/byte (runs 1 / 2) | Sorted sparse | Bitmap rank |
+| --- | ---: | ---: | ---: |
+| Cross-domain prose | 15.08 / 14.68 | 16.36 / 16.14 | 12.53 / 12.23 |
+| CPU prose | 12.93 / 13.83 | 16.25 / 17.10 | 12.53 / 13.75 |
+| Rust CLI | 12.77 / 14.71 | 16.40 / 17.11 | 12.17 / 12.61 |
+| Rust format | 14.79 / 14.62 | 15.98 / 15.52 | 12.29 / 11.76 |
+
+Bitmap rank cuts median lookup time by 19.6–26.3% against sorted sparse
+in these matched runs. Medians are also lower than dense, but some
+differences are small and timing ranges overlap. This supports the
+bitmap layout as a speed-and-storage baseline on this CPU, not a
+portable throughput claim. Sorted sparse is still smaller. Input
+construction, allocator overhead and the rest of inference are not
+measured. No production code or model-format changes.
+
+Next hold the pooled contexts fixed and test whether a small budget
+is better spent on adaptive corrections for those contexts or more
+pooled contexts. Use held-out files not used to select the correction
+rows, and keep the base, fit examples and incremental byte limit
+matched. The layout result alone does not establish an adaptation gain.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

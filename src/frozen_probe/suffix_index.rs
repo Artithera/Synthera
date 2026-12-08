@@ -1008,6 +1008,97 @@ fn exact_sparse_prior_preserves_context_and_successor_misses() {
     }
 }
 
+struct RankedPriorRows {
+    keys: Box<[u16]>,
+    totals: Box<[u16]>,
+    starts: Box<[u32]>,
+    masks: Box<[[u64; 4]]>,
+    counts: Box<[u16]>,
+}
+
+impl RankedPriorRows {
+    fn from_dense(rows: &[CompactPriorRow]) -> Self {
+        let mut starts = vec![0];
+        let mut masks = Vec::new();
+        let mut counts = Vec::new();
+        for row in rows {
+            let mut mask = [0_u64; 4];
+            for (byte, &count) in row.counts.iter().enumerate() {
+                if count != 0 {
+                    mask[byte / 64] |= 1_u64 << (byte % 64);
+                    counts.push(count);
+                }
+            }
+            masks.push(mask);
+            starts.push(u32::try_from(counts.len()).unwrap());
+        }
+        Self {
+            keys: rows.iter().map(|row| row.context).collect(),
+            totals: rows.iter().map(|row| row.total).collect(),
+            starts: starts.into_boxed_slice(),
+            masks: masks.into_boxed_slice(),
+            counts: counts.into_boxed_slice(),
+        }
+    }
+
+    fn fitted_bytes(&self, marginal: &[f64; VOCAB]) -> usize {
+        std::mem::size_of_val(self)
+            + std::mem::size_of_val(self.keys.as_ref())
+            + std::mem::size_of_val(self.totals.as_ref())
+            + std::mem::size_of_val(self.starts.as_ref())
+            + std::mem::size_of_val(self.masks.as_ref())
+            + std::mem::size_of_val(self.counts.as_ref())
+            + std::mem::size_of_val(marginal)
+    }
+
+    fn probability(&self, marginal: &[f64; VOCAB], key: Option<u16>, target: u8) -> f64 {
+        let byte = usize::from(target);
+        let backoff = marginal[byte];
+        let index = key.and_then(|context| self.keys.binary_search(&context).ok());
+        index.map_or(backoff, |i| {
+            let word = byte / 64;
+            let flag = 1_u64 << (byte % 64);
+            let mask = &self.masks[i];
+            let count = if mask[word] & flag == 0 {
+                0
+            } else {
+                let previous_words: u32 = mask[..word].iter().map(|x| x.count_ones()).sum();
+                let lower_bits = (mask[word] & (flag - 1)).count_ones();
+                self.counts[self.starts[i] as usize + (previous_words + lower_bits) as usize]
+            };
+            (f64::from(count) + 16.0 * backoff) / (f64::from(self.totals[i]) + 16.0)
+        })
+    }
+}
+
+#[test]
+fn bitmap_rank_preserves_counts_at_every_word_boundary() {
+    let mut row = CompactPriorRow {
+        context: 0xabcd,
+        total: 0,
+        counts: [0; VOCAB],
+    };
+    for (i, byte) in [0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255]
+        .into_iter()
+        .enumerate()
+    {
+        let count = i as u16 + 1;
+        row.counts[byte] = count;
+        row.total += count;
+    }
+    let dense = [row];
+    let ranked = RankedPriorRows::from_dense(&dense);
+    let marginal = [1.0 / VOCAB as f64; VOCAB];
+    for key in [None, Some(0xffff), Some(dense[0].context)] {
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                compact_prior_p(&dense, &marginal, key, byte).0.to_bits(),
+                ranked.probability(&marginal, key, byte).to_bits()
+            );
+        }
+    }
+}
+
 fn time_prior_lookup(
     trace: &[(Option<u16>, u8)],
     predict: impl Fn(Option<u16>, u8) -> f64,
@@ -1044,6 +1135,7 @@ fn heldout_exact_sparse_pooled_prior() {
     }
     let dense = fit_compact_rows(&[&prose, &rust], 256).into_boxed_slice();
     let sparse = SparsePriorRows::from_dense(&dense);
+    let ranked = RankedPriorRows::from_dense(&dense);
     let dense_bytes = std::mem::size_of_val(&dense)
         + std::mem::size_of_val(dense.as_ref())
         + std::mem::size_of_val(&marginal);
@@ -1054,18 +1146,26 @@ fn heldout_exact_sparse_pooled_prior() {
         dense_bytes,
         sparse.fitted_bytes(&marginal)
     );
+    println!("RANKED_SIZE,{}", ranked.fitted_bytes(&marginal));
     let d = |key, byte| compact_prior_p(&dense, &marginal, key, byte).0;
     let s = |key, byte| sparse.probability(&marginal, key, byte);
+    let r = |key, byte| ranked.probability(&marginal, key, byte);
+    let identical = |key, byte| {
+        let p = d(key, byte);
+        assert_eq!(p.to_bits(), s(key, byte).to_bits());
+        assert_eq!(p.to_bits(), r(key, byte).to_bits());
+        p
+    };
     for key in [None]
         .into_iter()
         .chain(dense.iter().map(|row| Some(row.context)))
     {
         for byte in 0..=u8::MAX {
-            assert_eq!(d(key, byte).to_bits(), s(key, byte).to_bits());
+            identical(key, byte);
         }
     }
     for key in 0..=u16::MAX {
-        assert_eq!(d(Some(key), 0).to_bits(), s(Some(key), 0).to_bits());
+        identical(Some(key), 0);
     }
     for (name, sha) in COMPACT_SOURCES {
         let bytes = checked_input(root, name, 8192, sha);
@@ -1079,29 +1179,29 @@ fn heldout_exact_sparse_pooled_prior() {
             .collect();
         let loss: f64 = trace
             .iter()
-            .map(|&(key, byte)| {
-                let p = d(key, byte);
-                assert_eq!(p.to_bits(), s(key, byte).to_bits());
-                -p.log2()
-            })
+            .map(|&(key, byte)| -identical(key, byte).log2())
             .sum();
         println!(
             "SPARSE_SCORE,{name},{},{:.9}",
             bytes.len(),
             loss / bytes.len() as f64
         );
-        let mut times = [[0; 15]; 2];
-        let _ = (time_prior_lookup(&trace, d), time_prior_lookup(&trace, s)); // warm both
-        for i in 0..15 {
-            if i % 2 == 0 {
-                times[0][i] = time_prior_lookup(&trace, d);
-                times[1][i] = time_prior_lookup(&trace, s);
-            } else {
-                times[1][i] = time_prior_lookup(&trace, s);
-                times[0][i] = time_prior_lookup(&trace, d);
+        let mut times = [[0; 15]; 3];
+        let time = |arm| match arm {
+            0 => time_prior_lookup(&trace, d),
+            1 => time_prior_lookup(&trace, s),
+            _ => time_prior_lookup(&trace, r),
+        };
+        for arm in 0..3 {
+            time(arm);
+        }
+        for round in 0..15 {
+            for slot in 0..3 {
+                let arm = (round + slot) % 3;
+                times[arm][round] = time(arm);
             }
         }
-        for (label, mut ns) in ["dense", "sparse"].into_iter().zip(times) {
+        for (label, mut ns) in ["dense", "sparse", "ranked"].into_iter().zip(times) {
             ns.sort_unstable();
             let per_byte = |i: usize| ns[i] as f64 / (32 * trace.len()) as f64;
             println!(
