@@ -2795,16 +2795,22 @@ fn heldout_external_native_prior_transfer() {
 #[test]
 #[ignore = "matched prequential context-order control on pinned external docs"]
 fn heldout_external_online_context_order() {
-    external_online_context_order(false);
+    external_online_context_order(compare_online_context_order);
 }
 
 #[test]
 #[ignore = "collision attribution on pinned external docs; not a memory-matched candidate"]
 fn heldout_external_online_collision_replay() {
-    external_online_context_order(true);
+    external_online_context_order(replay_key_collisions);
 }
 
-fn external_online_context_order(collision_replay: bool) {
+#[test]
+#[ignore = "matched 4096-byte dedicated-slot probe on pinned external docs"]
+fn heldout_external_online_static_slots() {
+    external_online_context_order(compare_static_slots);
+}
+
+fn external_online_context_order(compare: fn(&PriorBudgetModels, &str, &str, &[u8])) {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
     let models = prior_budget_models(root);
@@ -2814,11 +2820,7 @@ fn external_online_context_order(collision_replay: bool) {
     ] {
         for &(label, digest) in excerpts {
             let d = checked_input(root, &format!("{cohort}-{label}"), 32_768, digest);
-            if collision_replay {
-                replay_key_collisions(&models, cohort, label, &d);
-            } else {
-                compare_online_context_order(&models, cohort, label, &d);
-            }
+            compare(&models, cohort, label, &d);
         }
     }
 }
@@ -2971,6 +2973,103 @@ fn replay_key_collisions(models: &PriorBudgetModels, cohort: &str, label: &str, 
     let [m1, m2] = missed;
     println!(
         "COLLISION_REPLAY,{cohort},{label},{},{b1:.9},{b2:.9},{d1:.9},{d2:.9},{h1},{h2},{u1},{u2},{m1},{m2}",
+        n[0],
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+struct DedicatedPriorSlot {
+    bytes: [u8; 28],
+    len: u8,
+    next: u8,
+}
+
+impl DedicatedPriorSlot {
+    fn step(&mut self, byte: u8, base: f64) -> (f64, bool) {
+        let hit = self.len > 0;
+        let p = if hit {
+            let matches = self.bytes[..usize::from(self.len)]
+                .iter()
+                .filter(|&&b| b == byte)
+                .count();
+            (matches as f64 + 16.0 * base) / (f64::from(self.len) + 16.0)
+        } else {
+            base
+        };
+        self.bytes[usize::from(self.next)] = byte;
+        self.next = (self.next + 1) % self.bytes.len() as u8;
+        self.len = (self.len + 1).min(self.bytes.len() as u8);
+        (p, hit)
+    }
+}
+
+struct StaticPriorSlots {
+    row_to_slot: [u8; 256],
+    slots: [DedicatedPriorSlot; 128],
+}
+
+fn compare_static_slots(models: &PriorBudgetModels, cohort: &str, label: &str, data: &[u8]) {
+    assert_eq!(models.base.keys.len(), 256);
+    let mut order: [usize; 256] = std::array::from_fn(|i| i);
+    order.sort_unstable_by_key(|&i| {
+        (
+            std::cmp::Reverse(models.base.totals[i]),
+            models.base.keys[i],
+        )
+    });
+    let mut selected = StaticPriorSlots {
+        row_to_slot: [u8::MAX; 256],
+        slots: [DedicatedPriorSlot::default(); 128],
+    };
+    for (slot, &row) in order[..128].iter().enumerate() {
+        selected.row_to_slot[row] = slot as u8;
+    }
+    assert_eq!(std::mem::size_of_val(&selected), ONLINE_BUDGET);
+    let mut bounded = [LocalPriorSlot::default(); 128];
+    let mut all_rows = [LocalPriorSlot::default(); 256];
+    let stream: Vec<_> = data.iter().map(|&byte| (byte, 1)).collect();
+    let mut history = 0_u16;
+    let mut extra_bits = [0.0; 2];
+    let mut tally = [0_u32; 5];
+    let (bounded_bits, n) = score_prior_budget_history::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut bounded),
+        |i, active, base, _| {
+            let byte = data[i];
+            let (chosen_p, all_p) = if let Some((_, used)) = active {
+                let row = models.base.keys.binary_search(&history).unwrap();
+                let (all_p, all_used) =
+                    step_prior_cache::<1, 16>(&mut all_rows, row, history, byte, base);
+                tally[0] += 1;
+                tally[1] += u32::from(used != 0);
+                tally[4] += u32::from(all_used != 0);
+                let index = selected.row_to_slot[row];
+                let chosen_p = if index == u8::MAX {
+                    base
+                } else {
+                    let (p, hit) = selected.slots[usize::from(index)].step(byte, base);
+                    assert_eq!(p.to_bits(), all_p.to_bits());
+                    assert_eq!(hit, all_used != 0);
+                    tally[2] += 1;
+                    tally[3] += u32::from(hit);
+                    p
+                };
+                (chosen_p, all_p)
+            } else {
+                (base, base)
+            };
+            extra_bits[0] -= chosen_p.log2();
+            extra_bits[1] -= all_p.log2();
+            history = (history << 8) | u16::from(byte);
+        },
+    );
+    let [hashed, chosen, all] =
+        [bounded_bits[0], extra_bits[0], extra_bits[1]].map(|v| v / f64::from(n[0]));
+    let [eligible, hash_hits, selected_rows, select_hits, all_hits] = tally;
+    println!(
+        "STATIC_SLOT_TRANSFER,{cohort},{label},{},{hashed:.9},{chosen:.9},{all:.9},{eligible},{hash_hits},{selected_rows},{select_hits},{all_hits}",
         n[0],
     );
 }

@@ -185,3 +185,58 @@ Reuse the pinned input directory from the matched control. The 12
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_collision_replay -- --ignored --nocapture --test-threads=1
 ```
+
+## Dedicated slots under the same 4 KiB cap
+
+The collision-free reference used twice the budget. This test reserves
+128 collision-free slots for the frozen rows most frequent in the original
+fit (ties use ascending context key). Selection is independent of all
+held-out bytes. Each cache slot keeps 28 values, a length and a cursor.
+The 256-byte row-to-slot table is included: 128 × 30 + 256 = 4,096
+bytes, equal to 128 × 32 in the hashed control. The frozen prior is
+shared. Build-time scratch and process memory are not part of those
+sizes. For an eligible but unselected row the candidate predicts with
+the frozen prior alone. For selected rows its probabilities and hit
+flags match the 8 KiB collision-free reference exactly.
+
+| Stream | Hashed 4 KiB BPB | Dedicated 4 KiB BPB | Direct 8 KiB BPB |
+| --- | ---: | ---: | ---: |
+| QGIS installation | 4.560153 | 4.480399 | 4.235335 |
+| Vim release notes | 4.378285 | 4.228690 | 4.041610 |
+| Inkscape authoring | 3.790341 | 3.736258 | 3.580102 |
+| PRRTE CLI reference | 3.955005 | 3.784059 | 3.572654 |
+| charset-normalizer | 4.209299 | 4.091588 | 3.895206 |
+| fonttools | 4.583085 | 4.516978 | 4.268260 |
+| more-itertools | 2.221985 | 2.183276 | 1.810751 |
+| pdfplumber | 4.156397 | 4.080595 | 3.827928 |
+| pydantic | 4.513319 | 4.775031 | 4.120705 |
+| pypdfium2 | 4.407679 | 4.276747 | 4.112198 |
+| svgelements | 4.471017 | 4.429690 | 4.162356 |
+| yarl | 4.581481 | 4.387965 | 3.987553 |
+
+Dedicated slots improved 11 of 12 streams by 0.039–0.194 BPB.
+Pydantic worsened by 0.262 BPB. Its selected rows occurred at 65.7%
+of eligible positions, compared with 73.8–85.9% on the other streams.
+That lower coverage is consistent with a mismatch between the frozen
+fit and the held-out document; this result does not establish a
+coverage threshold for selecting a cache. The selected policy recovered
+20.3% of the summed 8 KiB improvement across the 12 equally long
+streams (counting the Pydantic loss), or 9.4–44.7% per winning stream.
+This recovers some of the loss from collisions, not most of it.
+
+The result does not justify replacing the hashed slots by default.
+A useful next comparison is a budget-matched split between dedicated
+slots and a small shared region for other eligible rows, with the split
+fixed before scoring and tested on new documents. This test reuses the
+pinned streams and does not measure speed, end-to-end loss or peak memory.
+
+Reuse the same input directory. Twelve `STATIC_SLOT_TRANSFER` rows
+reproduce exactly. The probe prints the three losses and counts of
+eligible bytes, hash hits, selected bytes, dedicated hits and full
+direct hits. The 388 previous external score/audit rows and 1,286 older
+rows were unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_static_slots -- --ignored --nocapture --test-threads=1
+```
