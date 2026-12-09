@@ -162,6 +162,8 @@ cargo run --release --bin synthera -- train --model seed.synthera --data data/tr
 
 Checkpoints save the complete weights, router, configuration and training-byte count in a single `.synthera` file. Lazy inference loads bounded groups into memory on demand; training still loads the full weights. Checkpoints are never overwritten. Byte-level CPU training on gigabytes of text can be very slow. The benchmarking mode compares sparse and all-group execution at equal parameter count and measures held-out bits per byte, accuracy and throughput; it is not an external Transformer baseline.
 
+The [application documentation probe](docs/APPLICATION_DOC_TRANSFER.md) tests bounded online byte adaptation on four external projects.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for mechanisms and limitations, and [AGENTS.md](AGENTS.md) for zero-dependency repository rules.
 
 ## Bounded GitHub research

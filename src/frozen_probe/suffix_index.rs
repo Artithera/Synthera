@@ -2744,11 +2744,55 @@ fn heldout_external_metadata_prior_transfer() {
     for (label, digest) in EXTERNAL_METADATA_EXCERPTS {
         let data = checked_input(root, &format!("metadata-{label}"), 32_768, digest);
         assert!(data.windows(64).all(|w| !seen.contains(w)));
-        compare_metadata_carry(label, &models, &data);
+        compare_external_carry("METADATA_TRANSFER", label, &models, &data);
     }
 }
 
-fn compare_metadata_carry(label: &str, models: &PriorBudgetModels, data: &[u8]) {
+const EXTERNAL_NATIVE_EXCERPTS: [(&str, &str); 4] = [
+    (
+        "qgis-install",
+        "c70b1e8126e20472f50a29889131fbeb2876c9f7e2caa7012068a2add5f981fe",
+    ),
+    (
+        "vim-version9",
+        "ef599659406e0f1b7a2477931f51a0971503b5ea55f7235385f544ff3e639424",
+    ),
+    (
+        "inkscape-authors",
+        "c6985f022c61079b0d4bf8594fada656f7010edef742a5b767dafdef28e559e5",
+    ),
+    (
+        "prrte-cli",
+        "7d77587270053f4a8e25a6ceabc185eee4ae7e400dbd06f9c764593b56f42555",
+    ),
+];
+
+#[test]
+#[ignore = "pinned external application docs; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_native_prior_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let fit_windows: std::collections::BTreeSet<_> =
+        fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (label, digest) in EXTERNAL_NATIVE_EXCERPTS {
+        let data = checked_input(root, &format!("native-{label}"), 32_768, digest);
+        assert!(
+            data.windows(64).all(|w| !fit_windows.contains(w)),
+            "{label}"
+        );
+        compare_external_carry("NATIVE_TRANSFER", label, &models, &data);
+    }
+}
+
+fn compare_external_carry(row_kind: &str, label: &str, models: &PriorBudgetModels, data: &[u8]) {
     const BLOCK: usize = 4096;
     let stream: Vec<_> = data
         .iter()
@@ -2798,10 +2842,7 @@ fn compare_metadata_carry(label: &str, models: &PriorBudgetModels, data: &[u8]) 
         .enumerate()
     {
         let [f, c, r] = [frozen, carry, reset].map(|bits| bits[i] / f64::from(n[i]));
-        println!(
-            "METADATA_TRANSFER,{label},{scope},{},{f:.9},{c:.9},{r:.9}",
-            n[i]
-        );
+        println!("{row_kind},{label},{scope},{},{f:.9},{c:.9},{r:.9}", n[i]);
     }
 }
 
