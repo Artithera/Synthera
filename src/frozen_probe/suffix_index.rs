@@ -2792,6 +2792,89 @@ fn heldout_external_native_prior_transfer() {
     }
 }
 
+#[test]
+#[ignore = "matched prequential context-order control on pinned external docs"]
+fn heldout_external_online_context_order() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    for (cohort, excerpts) in [
+        ("native", EXTERNAL_NATIVE_EXCERPTS.as_slice()),
+        ("metadata", EXTERNAL_METADATA_EXCERPTS.as_slice()),
+    ] {
+        for &(label, digest) in excerpts {
+            let d = checked_input(root, &format!("{cohort}-{label}"), 32_768, digest);
+            compare_online_context_order(&models, cohort, label, &d);
+        }
+    }
+}
+
+fn compare_online_context_order(
+    models: &PriorBudgetModels,
+    cohort: &str,
+    label: &str,
+    data: &[u8],
+) {
+    // All arms carry the same frozen two-byte prior. Only the cache key
+    // differs; update the short-key arm only where the long-key arm observes.
+    let stream: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (b, if i < 4096 { 1 } else { 2 }))
+        .collect();
+    let (fixed, n) = score_budget_arm(&stream, &models.expanded, &models.marginal, false);
+    let mut previous = 0_u8;
+    let mut long = [LocalPriorSlot::default(); 128];
+    let mut short = [LocalPriorSlot::default(); 128];
+    assert_eq!(std::mem::size_of_val(&short), ONLINE_BUDGET);
+    assert_eq!(std::mem::size_of_val(&long), ONLINE_BUDGET);
+    let mut audit = [[0.0; 2]; 3];
+    let mut hits = [[0_u32; 2]; 3];
+    let (long_bits, long_n) = score_prior_budget_history::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut long),
+        |i, event, base, long_p| {
+            let (byte, bin) = stream[i];
+            let (short_p, short_used, long_used) = if let Some((_, long_used)) = event {
+                assert!(i >= 2);
+                let key = u16::from(previous);
+                let (short_p, short_used) = step_prior_cache::<1, 16>(
+                    &mut short,
+                    local_prior_index(key, 25),
+                    key,
+                    byte,
+                    base,
+                );
+                (short_p, short_used, long_used)
+            } else {
+                assert_eq!(long_p.to_bits(), base.to_bits());
+                (base, 0, 0)
+            };
+            assert!(short_p > 0.0 && short_p <= 1.0);
+            for scope in [0, bin] {
+                audit[scope][0] -= base.log2();
+                audit[scope][1] -= short_p.log2();
+                hits[scope][0] += u32::from(short_used > 0);
+                hits[scope][1] += u32::from(long_used > 0);
+            }
+            previous = byte;
+        },
+    );
+    assert_eq!(n, long_n);
+    assert_eq!(n, [32_768, 4096, 28_672, 0, 0]);
+    for (i, scope) in ["all", "first4k", "last28k"].into_iter().enumerate() {
+        let [b, f, s, l] =
+            [audit[i][0], fixed[i], audit[i][1], long_bits[i]].map(|sum| sum / f64::from(n[i]));
+        let [short_hits, long_hits] = hits[i];
+        println!(
+            "ONLINE_CONTEXT_ORDER,{cohort},{label},{scope},{},{b:.9},{f:.9},{s:.9},{l:.9},{short_hits},{long_hits}",
+            n[i],
+        );
+    }
+}
+
 fn compare_external_carry(row_kind: &str, label: &str, models: &PriorBudgetModels, data: &[u8]) {
     const BLOCK: usize = 4096;
     let stream: Vec<_> = data

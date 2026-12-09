@@ -80,3 +80,53 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 The 20 `NATIVE_TRANSFER` score rows reproduced exactly on a second run.
 The 320 previous deterministic external rows and 1,286 earlier prior probe
 rows were unchanged. The probe is opt-in and does not change production code.
+
+## Matched control: one-byte versus two-byte cache keys
+
+Does the previous gain require a two-byte key for the online updates,
+or can a shorter key recover it by pooling more observations? Keep the
+frozen two-byte prior, 128 direct-mapped slots, smoothing weight 16 and
+last 28 observations per slot. Compare indexing the cache by the
+preceding one or two bytes. Both arms predict before updating, start
+cold on each stream, and learn only on the same positions where the
+frozen two-byte prior has an eligible row. A hit means the slot already
+has observations for the exact key, not that its prediction was correct.
+The frozen expanded control is unchanged.
+
+| Held-out stream | Fixed expansion BPB | One-byte key BPB | Two-byte key BPB |
+| --- | ---: | ---: | ---: |
+| QGIS installation | 5.187878 | 4.641281 | 4.560153 |
+| Vim release notes | 4.738113 | 4.471140 | 4.378285 |
+| Inkscape authoring | 4.240690 | 3.896477 | 3.790341 |
+| PRRTE CLI reference | 4.294256 | 4.113916 | 3.955005 |
+| charset-normalizer | 4.432978 | 4.278807 | 4.209299 |
+| fonttools | 4.964676 | 4.608488 | 4.583085 |
+| more-itertools | 2.967419 | 2.210497 | 2.221985 |
+| pdfplumber | 4.474622 | 4.218658 | 4.156397 |
+| pydantic | 5.278311 | 4.597638 | 4.513319 |
+| pypdfium2 | 4.575467 | 4.463288 | 4.407679 |
+| svgelements | 4.835164 | 4.503206 | 4.471017 |
+| yarl | 5.024517 | 4.492555 | 4.581481 |
+
+The one-byte key hit more often on all 12 streams and beat fixed
+expansion on each. The two-byte key still predicted better on ten,
+including all four application streams by 0.081–0.159 BPB. The one-byte
+key won on more-itertools by 0.011 BPB and yarl by 0.089 BPB.
+This separates hit frequency from prediction quality: more pooled
+observations can help or blur a useful distinction. Shortening the key
+also changes collision patterns and observation age, so the comparison
+does not isolate why either key wins on an individual stream. The
+one-byte arm is a control for the correction only, not a standalone
+one-byte model. These are reused, hash-pinned streams and no new
+generalization, speed, or production-model result is claimed.
+
+Use the same local directory with the application files prepared above
+and the eight [pinned package descriptions](ARCHITECTURE.md#longer-package-descriptions-sustained-online-gain-with-periodic-resets).
+The 36 deterministic rows include the whole stream, first 4 KiB, and
+last 28 KiB, with both exact-key hit counts. The 340 previous external
+score/audit rows and 1,286 earlier rows reproduced unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_context_order -- --ignored --nocapture --test-threads=1
+```
