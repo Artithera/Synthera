@@ -3163,8 +3163,20 @@ fn heldout_external_online_locale_open_gate() {
 }
 
 fn compare_open_gate(models: &PriorBudgetModels, data: &[u8], cohort: &str, label: &str) {
+    compare_cache_admission::<false>(models, data, cohort, label);
+}
+
+fn compare_cache_admission<const PROTECT: bool>(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    cohort: &str,
+    label: &str,
+) {
     let mut gated = [LocalPriorSlot::default(); 128];
     let mut open = gated;
+    let mut protected = gated;
+    assert_eq!(std::mem::size_of_val(&protected), ONLINE_BUDGET);
+    let (mut protected_bits, mut rejects) = (0.0, 0);
     assert_eq!(std::mem::size_of_val(&gated), ONLINE_BUDGET);
     assert_eq!(std::mem::size_of_val(&open), ONLINE_BUDGET);
     let mut history = 0_u16;
@@ -3192,6 +3204,27 @@ fn compare_open_gate(models: &PriorBudgetModels, data: &[u8], cohort: &str, labe
         } else {
             base
         };
+        if PROTECT {
+            let resident = &protected[slot];
+            let protected_resident = !gate
+                && resident.len != 0
+                && resident.key != history
+                && models
+                    .base
+                    .keys
+                    .binary_search(&resident.key)
+                    .is_ok_and(|r| models.base.allows_correction(r));
+            let p = if i < 2 || protected_resident {
+                rejects += usize::from(i >= 2);
+                base
+            } else {
+                step_prior_cache::<1, 16>(&mut protected, slot, history, byte, base).0
+            };
+            if gate {
+                assert_eq!(p.to_bits(), old.to_bits());
+            }
+            protected_bits -= p.log2();
+        }
         let bits = [base, old, new].map(|p| -p.log2());
         for (total, value) in totals.iter_mut().zip(bits) {
             *total += value;
@@ -3212,13 +3245,68 @@ fn compare_open_gate(models: &PriorBudgetModels, data: &[u8], cohort: &str, labe
     });
     assert_eq!(totals[1].to_bits(), reference.to_bits());
     let n = data.len() as f64;
+    let pinned = gated.iter().filter(|slot| slot.len != 0).count();
     let [frozen, gated, open] = totals.map(|v| v / n);
     let [new_gain, old_gain] = loss_gain.map(|v| v / n);
     assert!((new_gain + old_gain - (gated - open)).abs() < 1e-10);
+    if PROTECT {
+        let protected = protected_bits / n;
+        println!(
+            "LOCALE_PROTECTED_GATE,{cohort},{label},{},{gated:.9},{open:.9},{protected:.9},{rejects},{pinned}",
+            data.len(),
+        );
+        return;
+    }
     println!(
         "LOCALE_OPEN_GATE,{cohort},{label},{},{frozen:.9},{gated:.9},{open:.9},{eligible},{new_hits},{new_gain:.9},{old_gain:.9}",
         data.len(),
     );
+}
+
+const BLENDER_LOCALES: [(&str, &str); 4] = [
+    (
+        "de",
+        "a2788095ae9120f6c69d97fdcf50da604087c76585a5df62e5874e42d7625afe",
+    ),
+    (
+        "es",
+        "88ff9ce05a1824ad2ad9be1182155d4949314a9d36a4c408ee820d1fad5832af",
+    ),
+    (
+        "ru",
+        "465a274a81f043a7dd13404d16b0dffc523ac6df2a95b34f8e5a08c6f22fbdfd",
+    ),
+    (
+        "ja",
+        "8faafc6633bb185347abbc12fd8ba26b1cc2f03614390c8321070b66f2c7b5a4",
+    ),
+];
+
+#[test]
+#[ignore = "test whether fitted keys crowd out novel keys when protected"]
+fn heldout_external_online_locale_protected_gate() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (cohort, n, inputs) in [
+        ("locale", 32_768, INKSCAPE_LOCALES),
+        ("gtk", 16_384, GTK_LOCALES),
+        ("blender", 16_384, BLENDER_LOCALES),
+    ] {
+        for (label, sha) in inputs {
+            let data = checked_input(root, &format!("{cohort}-{label}"), n, sha);
+            assert!(data.windows(64).all(|w| !seen.contains(w)), "{label}");
+            compare_cache_admission::<true>(&models, &data, cohort, label);
+        }
+    }
 }
 
 #[test]

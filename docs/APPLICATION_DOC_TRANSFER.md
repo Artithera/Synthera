@@ -479,3 +479,69 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 ```
 
 All eight output rows agreed in two Rust 1.85.0 runs.
+
+## Strict protection preserves old scores but gives up part of the gain
+
+A third 4096-byte arm allows every two-byte key until an originally
+eligible key occupies its slot. Eligible keys can replace any resident
+as before. A formerly excluded key cannot replace an eligible resident;
+on a rejected miss it uses the unchanged frozen probability and skips
+the update. The same slot key and frozen eligibility lookup do the work:
+no extra cache metadata, reserved slots or fit changes. The test asserts
+bit-identical predictions with the gated arm at every eligible position.
+No timing or process memory claim is made about the extra lookup.
+
+The four Blender message excerpts are a fresh check, alongside the
+eight previously used streams. Each arm starts cold; the probe reports
+BPB, rejected admissions and occupied eligible slots at stream end.
+
+| Catalog / locale | Gated BPB | Open BPB | Protected BPB | Rejected admissions | End slots held by eligible keys (of 128) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blender de | 5.2076 | 4.8057 | 5.0842 | 5289 | 103 |
+| Blender es | 4.3556 | 4.1655 | 4.2556 | 3775 | 104 |
+| Blender ja | 15.2674 | 8.5370 | 9.4768 | 2304 | 29 |
+| Blender ru | 14.6205 | 7.4612 | 8.7184 | 2618 | 29 |
+| GTK de | 5.3189 | 5.0616 | 5.1848 | 4773 | 100 |
+| GTK es | 4.8350 | 4.6483 | 4.7267 | 3992 | 101 |
+| GTK ja | 14.8372 | 10.5278 | 11.9120 | 5671 | 66 |
+| GTK ru | 14.5894 | 8.0035 | 9.1832 | 3436 | 50 |
+| Inkscape de | 5.5393 | 5.1144 | 5.3224 | 12179 | 106 |
+| Inkscape es | 4.9489 | 4.5161 | 4.7179 | 9780 | 105 |
+| Inkscape ja | 14.1246 | 9.7110 | 11.6304 | 14804 | 75 |
+| Inkscape ru | 13.7036 | 7.7286 | 9.8652 | 11692 | 55 |
+
+Strict protection improved over gating on all 12 streams, but open
+admission beat strict protection on all 12. On fresh Blender inputs,
+strict protection kept about 31% and 53% of the open gain in German
+and Spanish, versus 86% and 82% in Japanese and Russian. German and
+Spanish ended with 103–104 slots occupied by eligible keys; both
+other samples ended with 29. The missed opportunities depend on which
+keys the stream visits and how they collide, not on locale alone.
+A permanent preference removes interference with fitted keys but
+lets those keys hold slots even when their observations age, so it
+is not a free improvement over open admission. Next: a predeclared,
+bounded recency control that can let protected slots expire. No
+production code was changed.
+
+### Reproduce with Blender messages
+
+Keep all inputs from the two preceding probes. Repeat the same offline
+catalog extraction with `blender.mo`, 10,495 common single-line keys,
+a 16,384-byte cutoff and `blender-{de,es,ja,ru}` filenames. The new
+inputs share no exact 64-byte window with either fit, earlier external
+files, or one another. Translations of the same source are related
+and are not independent language samples.
+
+| Locale | SHA-256 of `/usr/share/locale/<locale>/LC_MESSAGES/blender.mo` |
+| --- | --- |
+| de | `ee35eb1ebac9a02ebc14ef8bf6e19aa50e240fa7590c2fb2be651b2ed452bdf9` |
+| es | `a249ca9ffd93c45ed6da8f090e4e22d9a56e8a3a22db4da1bd32e6d1ddafe35a` |
+| ja | `c4abcac0b5cc4c91fb33cd6e29cd50c836e89ed626ac1e1c2165c93b8953c68d` |
+| ru | `f3a52f53141564d7723a04e686c6acd3a1b79f3f7cb4ef855d7bba550cceae03` |
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_locale_protected_gate -- --ignored --nocapture --test-threads=1
+```
+
+Twelve output rows reproduced exactly in two Rust 1.85.0 runs.
