@@ -4085,6 +4085,54 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 All 40 new rows repeat exactly; the previous 40 external rows and
 1,286 earlier score/size/audit rows are unchanged. No production change.
 
+### Matched domain breaks: carry helps within a document, but can hurt after a switch
+
+Score bytes 4,096–8,191 of each of the same eight package descriptions.
+Prime the identical 4,096-byte cache with one 4,096-byte preamble:
+the preceding description bytes, a legal excerpt, or a Python source
+excerpt. The sorted description order chooses index `i % 4` from each
+previously established legal/Python array, independent of results.
+For all three arms the last two preamble bytes are the true two bytes
+before the target. At the boundary, carry the cache or reset only its
+slots. Fit, k=16, target and predict-before-observe order stay fixed.
+Reset target probabilities and the underlying frozen probabilities
+agree bit-for-bit across all preambles. Exclude all preamble scores.
+
+| Target | First 128: same / legal / Python | All 4,096: same / legal / Python |
+| --- | ---: | ---: |
+| charset-normalizer | -0.2714 / +0.0782 / +0.0937 | -0.0188 / +0.0160 / +0.0267 |
+| fonttools | -0.5234 / +0.0146 / +0.0118 | -0.0294 / +0.0009 / +0.0106 |
+| more-itertools | -0.0864 / +0.0000 / +0.0000 | -0.0805 / +0.0093 / +0.0178 |
+| pdfplumber | -0.0094 / +0.0265 / +0.0333 | -0.0174 / +0.0090 / +0.0097 |
+| pydantic | -0.6776 / +0.0378 / -0.0039 | -0.0547 / +0.0166 / +0.0207 |
+| pypdfium2 | -0.2587 / -0.1611 / -0.0205 | -0.0371 / -0.0003 / +0.0042 |
+| svgelements | -0.1812 / -0.0853 / +0.1161 | -0.0399 / +0.0003 / +0.0148 |
+| yarl | -0.0455 / +0.0208 / -0.0016 | -0.0213 / -0.0070 / +0.0103 |
+
+Values are carry minus reset in BPB; positive means reset is better.
+Keeping within-description history helps on all eight, by
+0.017–0.081 BPB over the target. Both mismatched sources reduce the
+benefit in every matched comparison. Reset wins over 4,096 target
+bytes after all eight Python preambles and six of eight legal
+preambles, with at most 0.027 BPB saved. The first 128 positions are
+more variable: after legal and Python preambles, reset wins 5/8 and
+4/8 respectively, with one tie each. Thus this is an average switch
+penalty, not a universal rule about the first bytes of a new document.
+The two small fixed source panels and spliced boundaries do not
+establish a blind reset policy, quantify natural transition rates or
+test production throughput.
+
+Reuse the exact package, legal, Python and fit fixtures:
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_domain_break -- --ignored --nocapture --test-threads=1
+```
+
+Both runs reproduce all 96 new rows, including bytes 128–511 and
+512–4,095 of each target. The 80 earlier external and 1,286 earlier
+score/size/audit rows are unchanged. No production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
