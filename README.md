@@ -41,6 +41,11 @@ cargo run --release --bin synthera -- generate --model trained.synthera --prompt
 cargo run --release --bin synthera -- benchmark --train data/train --eval data/validation --epochs 1 --out benchmark.csv
 ```
 
+Before training, `benchmark` rejects exact nonempty file duplicates across the
+training and held-out inputs, even under different names or in nested folders.
+It does not detect repeated passages or near-duplicates. Use independently
+sourced held-out data and keep both inputs unchanged during a run.
+
 ### Session-local plasticity comparison
 
 Run both modes on the same checkpoint and validation files:
