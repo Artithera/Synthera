@@ -3117,6 +3117,110 @@ fn heldout_external_online_locale_transfer() {
     }
 }
 
+const GTK_LOCALES: [(&str, &str); 4] = [
+    (
+        "de",
+        "1dfda40bab8d35a195a0f6375ab6f7183cde0a9226fd13ec2141c7727d84f84f",
+    ),
+    (
+        "es",
+        "6b5b566684c4130f45b721de9ee7bdbfd00bfe4d3f9388878d476a41c2aea864",
+    ),
+    (
+        "ru",
+        "1910c862a39599489f651f1278bfd01309bb2fae8d214188e05c2f3b8a2bc497",
+    ),
+    (
+        "ja",
+        "42ac16208465c311a6e5032ccc2ecfe2e04bb9dee2b5b577ceb2a3efd587e9ac",
+    ),
+];
+
+#[test]
+#[ignore = "matched 4 KiB online caches on pinned translated messages"]
+fn heldout_external_online_locale_open_gate() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (cohort, n, inputs) in [
+        ("locale", 32_768, INKSCAPE_LOCALES),
+        ("gtk", 16_384, GTK_LOCALES),
+    ] {
+        for (label, sha) in inputs {
+            let data = checked_input(root, &format!("{cohort}-{label}"), n, sha);
+            assert!(data.windows(64).all(|w| !seen.contains(w)), "{label}");
+            compare_open_gate(&models, &data, cohort, label);
+        }
+    }
+}
+
+fn compare_open_gate(models: &PriorBudgetModels, data: &[u8], cohort: &str, label: &str) {
+    let mut gated = [LocalPriorSlot::default(); 128];
+    let mut open = gated;
+    assert_eq!(std::mem::size_of_val(&gated), ONLINE_BUDGET);
+    assert_eq!(std::mem::size_of_val(&open), ONLINE_BUDGET);
+    let mut history = 0_u16;
+    let (mut eligible, mut new_hits) = (0, 0);
+    let mut totals = [0.0; 3];
+    let mut loss_gain = [0.0; 2];
+    for (i, &byte) in data.iter().enumerate() {
+        let row = (i >= 2)
+            .then(|| models.base.keys.binary_search(&history).ok())
+            .flatten();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let gate = row.is_some_and(|r| models.base.allows_correction(r));
+        let slot = local_prior_index(history, 25);
+        let old = if gate {
+            eligible += 1;
+            step_prior_cache::<1, 16>(&mut gated, slot, history, byte, base).0
+        } else {
+            base
+        };
+        let new = if i >= 2 {
+            let (p, used) = step_prior_cache::<1, 16>(&mut open, slot, history, byte, base);
+            assert!(used != 0 || p.to_bits() == base.to_bits());
+            new_hits += usize::from(!gate && used != 0);
+            p
+        } else {
+            base
+        };
+        let bits = [base, old, new].map(|p| -p.log2());
+        for (total, value) in totals.iter_mut().zip(bits) {
+            *total += value;
+        }
+        loss_gain[usize::from(gate)] += bits[1] - bits[2];
+        history = (history << 8) | u16::from(byte);
+    }
+    let mut reference_slots = [LocalPriorSlot::default(); 128];
+    let reference = score_online_timing_arm(models, data, |_, key, byte, base| {
+        step_prior_cache::<1, 16>(
+            &mut reference_slots,
+            local_prior_index(key, 25),
+            key,
+            byte,
+            base,
+        )
+        .0
+    });
+    assert_eq!(totals[1].to_bits(), reference.to_bits());
+    let n = data.len() as f64;
+    let [frozen, gated, open] = totals.map(|v| v / n);
+    let [new_gain, old_gain] = loss_gain.map(|v| v / n);
+    assert!((new_gain + old_gain - (gated - open)).abs() < 1e-10);
+    println!(
+        "LOCALE_OPEN_GATE,{cohort},{label},{},{frozen:.9},{gated:.9},{open:.9},{eligible},{new_hits},{new_gain:.9},{old_gain:.9}",
+        data.len(),
+    );
+}
+
 #[test]
 #[ignore = "paired CPU timing on pinned structured and application text"]
 fn heldout_external_online_mixed_timing() {

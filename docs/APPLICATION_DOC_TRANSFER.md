@@ -414,3 +414,68 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 The probe hashes the exact scored bytes. It is a byte test, so a cutoff
 may split an encoded character. Four output rows reproduced exactly in
 two runs of Rust 1.85.0.
+
+## Open the online gate without adding cache memory
+
+The previous comparison left the frozen eligibility rule in place. Here
+both online arms are 128 one-way hashed slots (4096 bytes each), with the
+same frozen probabilities, hash, exact keys, 28-byte histories and
+16-count smoothing. The gated arm predicts and updates only on eligible
+frozen rows; the open arm predicts then updates for every available
+two-byte history, including those not in the fit. Misses still use the
+identical frozen prediction. No evaluation text is used to fit rows or
+select this rule. Each arm starts cold for each file.
+
+The Inkscape streams above are a follow-up, not fresh confirmation.
+The four GTK message streams are new. The test checks the gated arm
+against the previous scorer bit-for-bit and partitions the open arm's
+loss change according to the old gate.
+
+| Catalog / locale | Frozen BPB | Gated 4 KiB | Open 4 KiB | Gain on newly eligible positions | Gain on previously eligible positions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inkscape de | 6.2573 | 5.5393 | 5.1144 | +0.6646 | −0.2396 |
+| Inkscape es | 5.6786 | 4.9489 | 4.5161 | +0.6648 | −0.2320 |
+| Inkscape ru | 13.9145 | 13.7036 | 7.7286 | +6.0909 | −0.1159 |
+| Inkscape ja | 14.2585 | 14.1246 | 9.7110 | +4.4907 | −0.0771 |
+| GTK de | 5.9404 | 5.3189 | 5.0616 | +0.4084 | −0.1511 |
+| GTK es | 5.5569 | 4.8350 | 4.6483 | +0.3859 | −0.1993 |
+| GTK ru | 14.6391 | 14.5894 | 8.0035 | +6.6120 | −0.0261 |
+| GTK ja | 14.9137 | 14.8372 | 10.5278 | +4.3596 | −0.0502 |
+
+The gain columns use the **whole stream** byte count as denominator and
+sum to gated minus open BPB (up to rounding). Opening eligibility helped
+all eight, by 0.187–0.433 BPB on German/Spanish and 4.309–6.586 on
+Russian/Japanese. GTK's old gate admitted 0.9% and 1.5% of positions in
+Russian and Japanese; the open cache found previous observations for
+11,469 and 8,900 formerly excluded predictions, respectively. Performance
+on originally eligible bytes fell in all eight: new keys share buckets
+with the old keys. The result establishes a cost of the gate in these
+streams, not a script effect, a general multilingual performance claim,
+or a finding about the mixed topology. Throughput was not measured.
+The next control is to protect originally eligible keys at the same
+total memory and quantify the lost capacity for new keys. Production
+defaults were not changed.
+
+### Reproduce with GTK messages
+
+Keep the Inkscape inputs and both pinned fits in `$d`. Apply the same
+local catalog extraction as above to `gtk30.mo` instead of `inkscape.mo`:
+the common key count must be 723; take 16,384 bytes and name the files
+`gtk-de`, `gtk-es`, `gtk-ru` and `gtk-ja`. No new input shares a 64-byte
+window with either fit or the previously scored external files, or with
+another new file. This is an exact-passage check, not a check for
+semantic overlap across translations or projects.
+
+| Locale | SHA-256 of `/usr/share/locale/<locale>/LC_MESSAGES/gtk30.mo` |
+| --- | --- |
+| de | `f350a66e4faa873899da1a8f0ba62b754bf41c1ccfd4c05123d4127514a351df` |
+| es | `28f6f78f379d0fa3303dcb8479327e634d3c7cfd59acebfe41e12783485857dd` |
+| ru | `b3e9ef1ca040de6640b6cfdee6f02cec56a9cf9b39e0c6701787c816bffc76ac` |
+| ja | `4749ddb1cd44b556f12bbf296de251b80122a06d58f4a0dd712da17406b25eab` |
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_locale_open_gate -- --ignored --nocapture --test-threads=1
+```
+
+All eight output rows agreed in two Rust 1.85.0 runs.
