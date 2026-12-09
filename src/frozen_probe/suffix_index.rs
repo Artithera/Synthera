@@ -2692,6 +2692,41 @@ fn time_external_prior_arms(
     }
 }
 
+const EXTERNAL_METADATA_EXCERPTS: [(&str, &str); 8] = [
+    (
+        "charset-normalizer",
+        "208a6f95e65e9315cfffee5c6a3d1df31c92d290f1c160b4547087fd71b882b6",
+    ),
+    (
+        "fonttools",
+        "53da61a9c7962538b8dee9d6be9bc02b738ef852542a2247bf5bfbe258dcee42",
+    ),
+    (
+        "more-itertools",
+        "398f1d5d3e549eae3fe8d0f373be9eeb1922d83841fe369212f8a526c6bbdac8",
+    ),
+    (
+        "pdfplumber",
+        "a4dbad8c131a5da155fd55e463adbfd20ffe279e732cc1371907fe82518fc36a",
+    ),
+    (
+        "pydantic",
+        "ca28f6487346ac131d56af7961b3ca58e7845ef20f99acad72ab251941cbd25f",
+    ),
+    (
+        "pypdfium2",
+        "0715296a1a64d8fd825dfce56d6cd3ebf70aa9def6e26acb96566d887f2abd46",
+    ),
+    (
+        "svgelements",
+        "3951b0a213db91e7de89e65839d2c3b502a2f46ad79d2f39baa34d769ae92293",
+    ),
+    (
+        "yarl",
+        "e6deed8fa2b9fb6fc5719a55ed9003c4c4d8ea16675b5c60b1594a2e52f7cf97",
+    ),
+];
+
 #[test]
 #[ignore = "longer pinned package descriptions; requires SYNTHERA_HORIZON_DIR"]
 fn heldout_external_metadata_prior_transfer() {
@@ -2706,40 +2741,7 @@ fn heldout_external_metadata_prior_transfer() {
         "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
     );
     let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
-    for (label, digest) in [
-        (
-            "charset-normalizer",
-            "208a6f95e65e9315cfffee5c6a3d1df31c92d290f1c160b4547087fd71b882b6",
-        ),
-        (
-            "fonttools",
-            "53da61a9c7962538b8dee9d6be9bc02b738ef852542a2247bf5bfbe258dcee42",
-        ),
-        (
-            "more-itertools",
-            "398f1d5d3e549eae3fe8d0f373be9eeb1922d83841fe369212f8a526c6bbdac8",
-        ),
-        (
-            "pdfplumber",
-            "a4dbad8c131a5da155fd55e463adbfd20ffe279e732cc1371907fe82518fc36a",
-        ),
-        (
-            "pydantic",
-            "ca28f6487346ac131d56af7961b3ca58e7845ef20f99acad72ab251941cbd25f",
-        ),
-        (
-            "pypdfium2",
-            "0715296a1a64d8fd825dfce56d6cd3ebf70aa9def6e26acb96566d887f2abd46",
-        ),
-        (
-            "svgelements",
-            "3951b0a213db91e7de89e65839d2c3b502a2f46ad79d2f39baa34d769ae92293",
-        ),
-        (
-            "yarl",
-            "e6deed8fa2b9fb6fc5719a55ed9003c4c4d8ea16675b5c60b1594a2e52f7cf97",
-        ),
-    ] {
+    for (label, digest) in EXTERNAL_METADATA_EXCERPTS {
         let data = checked_input(root, &format!("metadata-{label}"), 32_768, digest);
         assert!(data.windows(64).all(|w| !seen.contains(w)));
         compare_metadata_carry(label, &models, &data);
@@ -2801,4 +2803,112 @@ fn compare_metadata_carry(label: &str, models: &PriorBudgetModels, data: &[u8]) 
             n[i]
         );
     }
+}
+
+#[test]
+#[ignore = "matched external domain switches; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_domain_break() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    for (i, (label, digest)) in EXTERNAL_METADATA_EXCERPTS.into_iter().enumerate() {
+        let data = checked_input(root, &format!("metadata-{label}"), 32_768, digest);
+        let (legal, ld) = EXTERNAL_LEGAL_EXCERPTS[i % 4];
+        let (python, pd) = EXTERNAL_PYTHON_EXCERPTS[i % 4];
+        let legal_data = checked_input(root, &format!("legal-{legal}"), 4096, ld);
+        let python_data = checked_input(root, &format!("python-{python}"), 4096, pd);
+        let (mut reset_p, mut base_p) = (Vec::new(), Vec::new());
+        for (group, prefix_name, previous) in [
+            ("same", label, &data[..4096]),
+            ("legal", legal, legal_data.as_slice()),
+            ("python", python, python_data.as_slice()),
+        ] {
+            let score = compare_domain_break(
+                &models,
+                previous,
+                &data[..8192],
+                (group == "same", &mut reset_p, &mut base_p),
+            );
+            for (scope, (n, carry, reset)) in ["target", "first128", "next384", "tail3584"]
+                .into_iter()
+                .zip(score)
+            {
+                println!(
+                    "DOMAIN_BREAK,{label},{group},{prefix_name},{scope},{n},{carry:.9},{reset:.9}"
+                );
+            }
+        }
+    }
+}
+
+fn compare_domain_break(
+    models: &PriorBudgetModels,
+    previous: &[u8],
+    reference: &[u8],
+    (initial, reset_trace, base_trace): (bool, &mut Vec<u64>, &mut Vec<u64>),
+) -> [(u32, f64, f64); 4] {
+    const JOIN: usize = 4096;
+    assert_eq!(previous.len(), JOIN);
+    let stream: Vec<_> = previous[..JOIN - 2]
+        .iter()
+        .chain(&reference[JOIN - 2..])
+        .enumerate()
+        .map(|(i, &b)| {
+            let bin = match i {
+                0..=4095 => 1,
+                4096..=4223 => 2,
+                4224..=4607 => 3,
+                _ => 4,
+            };
+            (b, bin)
+        })
+        .collect();
+    let mut local = [LocalPriorSlot::default(); 128];
+    let mut preamble = Vec::with_capacity(JOIN);
+    let (carry, nc) = score_prior_budget_history::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut local),
+        |i, _, base, p| {
+            if i < JOIN {
+                preamble.push(p.to_bits());
+            } else if initial {
+                base_trace.push(base.to_bits());
+            } else {
+                assert_eq!(base_trace[i - JOIN], base.to_bits());
+            }
+        },
+    );
+    local.fill(LocalPriorSlot::default());
+    let (reset, nr) = score_prior_budget_with_reset::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut local),
+        Some(JOIN),
+        |i, event, base, p| {
+            if i < JOIN {
+                assert_eq!(preamble[i], p.to_bits());
+            } else {
+                assert_eq!(base_trace[i - JOIN], base.to_bits());
+                if i == JOIN {
+                    assert_eq!(p.to_bits(), base.to_bits());
+                    assert!(event.is_none_or(|(_, used)| used == 0));
+                }
+                if initial {
+                    reset_trace.push(p.to_bits());
+                } else {
+                    assert_eq!(reset_trace[i - JOIN], p.to_bits());
+                }
+            }
+        },
+    );
+    assert_eq!(nc, [8192, 4096, 128, 384, 3584]);
+    assert_eq!(nc, nr);
+    [2..5, 2..3, 3..4, 4..5].map(|window| {
+        let n: u32 = nc[window.clone()].iter().sum();
+        let bpb = |bits: [f64; 5]| bits[window.clone()].iter().sum::<f64>() / f64::from(n);
+        (n, bpb(carry), bpb(reset))
+    })
 }
