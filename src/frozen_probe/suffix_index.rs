@@ -1711,6 +1711,10 @@ fn compare_prior_cache_placement(
         let mut last = vec![None; 1 << 16];
         let mut history = 0_u16;
         let mut strata = [[[(0_u32, 0.0_f64); 3]; 2]; 5];
+        // Hindsight bound: select 32 only at a full hit and only if
+        // the actual next byte gets higher probability. This abuses the
+        // target on purpose to upper-bound any causal 16/32 selection.
+        let mut headroom = [(0_u32, 0_u32, 0.0_f64); 5];
         for (i, &(byte, bin)) in stream.iter().enumerate() {
             let diff = strong.loss[i] - old.loss[i];
             if let Some((_, used)) = old.touched[i] {
@@ -1726,6 +1730,12 @@ fn compare_prior_cache_placement(
                     for scope in [0, bin] {
                         strata[scope][age][fill].0 += 1;
                         strata[scope][age][fill].1 += diff;
+                        if used == 28 {
+                            let (full, wins, savings) = &mut headroom[scope];
+                            *full += 1;
+                            *wins += u32::from(diff < 0.0);
+                            *savings += (-diff).max(0.0);
+                        }
                     }
                 } else {
                     assert_eq!(diff, 0.0);
@@ -1736,6 +1746,20 @@ fn compare_prior_cache_placement(
             history = (history << 8) | u16::from(byte);
         }
         for (scope, bin) in PRIOR_BINS.into_iter().enumerate() {
+            let (full, wins, savings) = headroom[scope];
+            let n = counts[scope];
+            let baseline = old.bits[scope] / f64::from(n);
+            let max_gain = savings / f64::from(n);
+            let extra_frozen = frozen[scope] / f64::from(n);
+            assert_eq!(full, strata[scope][0][2].0 + strata[scope][1][2].0);
+            assert!(wins <= full && full <= old.hits[scope]);
+            assert!(max_gain >= 0.0 && max_gain <= baseline);
+            if wins == 0 {
+                assert_eq!(max_gain, 0.0);
+            }
+            println!(
+                "FULL_WEIGHT_BOUND,{schedule},{layout},{bin},{n},{full},{wins},{baseline:.9},{max_gain:.9},{extra_frozen:.9}"
+            );
             let rows = strata[scope].iter().flatten();
             assert_eq!(rows.clone().map(|x| x.0).sum::<u32>(), old.hits[scope]);
             let sum: f64 = rows.map(|x| x.1).sum();

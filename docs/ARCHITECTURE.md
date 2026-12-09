@@ -3771,6 +3771,48 @@ at fixed memory on an independent holdout, without fitting a gate here.
 Reproduce with `cargo test --release --locked --lib
 chronological_halves_bound -- --nocapture`.
 
+### A ceiling for changing the weight only at full cache hits
+
+The chronological control shows that order can matter at one full key.
+To see whether that is large enough to matter across a stream, replay the
+existing uneven, switch and transfer fixtures. Compare weights 16 and 32
+on the same cache history with the same 64 slots. At a full hit, let a
+hindsight calculation pick whichever weight gives the *observed next byte*
+the higher probability. Elsewhere keep weight 16. Sum only the avoided
+loss and divide by all scored bytes in the stream.
+
+This uses the answer and is not a predictor. It bounds the gain available
+to any rule restricted to using weight 16 or 32 only at full hits (or mixing
+those two predictions at those hits), with everything else unchanged.
+Whole-stream results across both layouts:
+
+| Fixture family | Comparisons | No full hits | Maximum full-hit share | Largest possible gain (BPB) |
+| --- | ---: | ---: | ---: | ---: |
+| Uneven | 4 | 0 | 2.26% | 0.001765 |
+| Short switches | 8 | 3 | 6.22% | 0.002094 |
+| Transfer | 8 | 2 | 1.92% | 0.000928 |
+
+On transfer the fixed frozen expansion beat the weight-16 split cache
+in seven of eight whole-stream comparisons. Even hindsight did not change
+any of those seven outcomes. The eighth already favored the two-way cache.
+One transfer scope (not the whole stream) did change ordering under the
+bound. The result confines the proposal: even a perfect full-hit-only
+choice between these weights could do little on these pinned streams.
+It says nothing about other weights, changing cache admission or history
+length, or independent text where full hits might be more common.
+
+Reproduce using the pinned inputs above:
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_ -- --ignored --nocapture --test-threads=1 \
+  | grep -o 'FULL_WEIGHT_BOUND.*' | sort
+```
+
+All 100 scope rows repeated exactly, and all 1,176 existing pinned rows
+matched byte-for-byte. No production change. Measure full-hit incidence on
+independent data before spending compute fitting a chronology-based gate.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
