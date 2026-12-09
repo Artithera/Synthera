@@ -240,3 +240,53 @@ rows were unchanged.
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_static_slots -- --ignored --nocapture --test-threads=1
 ```
+
+## One mixed allocation on fresh structured text
+
+Compare a single predeclared split: reserve 64 collision-free slots for
+the most frequent two-byte rows in the original fits and let all other
+eligible rows share a 64-slot hashed cache. A 256-bit row mask and
+population counts map dedicated rows to slots. The payload is
+64 × 30 + 64 × 32 + 32 = 4,000 bytes, 96 bytes under the 4 KiB cap.
+The two 4,096-byte controls and the 8,192-byte reference above are
+unchanged. All use the same frozen prior, smoothing and 28-byte
+per-key history limit. The probe requires bit-identical predictions
+on the dedicated rows versus the full direct reference.
+
+Test on the first 32,768 bytes of four newly selected installed sources:
+a GDAL datum table, Unicode 15.1 NamesList, a GCC 14 libstdc++ header
+and PGFPlots TeX macros. None shares an exact 64-byte window with
+either fit or with the 12 documents in the preceding cohort. Hashes
+pin the bytes used; no claims are made about shorter or near matches.
+
+| Held-out source | Hashed 4 KiB BPB | Dedicated 4 KiB BPB | Mixed 4,000 B BPB | Direct 8 KiB BPB |
+| --- | ---: | ---: | ---: | ---: |
+| GDAL PCI datum | 6.465304 | 6.566265 | 6.435822 | 6.359814 |
+| Unicode NamesList | 5.668270 | 5.885352 | 5.617315 | 5.418949 |
+| libstdc++ vector | 4.511479 | 4.374280 | 4.364302 | 4.116843 |
+| PGFPlots macros | 5.254336 | 5.401047 | 5.202974 | 4.927958 |
+
+The mixed cache beat hashing by 0.029–0.147 BPB and dedicated slots
+by 0.010–0.268 BPB on all four. Keeping shared slots avoided the losses
+of the dedicated-only arm on both tables and the TeX macro file.
+The mixed policy recovered 16–37% of the gap from hashing to the
+8 KiB reference, not most of it. The 64/64 split was chosen before
+scoring and is not claimed optimal. This is four structured sources,
+not a broad text benchmark, and measures neither scoring cost nor
+end-to-end model gains. Measure CPU cost on independent inputs before
+considering a default change.
+
+With the same two pinned fit files in `$d`, prepare the new inputs
+from installed source files without downloading or repackaging them:
+
+```sh
+head -c 32768 /usr/share/gdal/pci_datum.txt > "$d/fresh-gdal-datum"
+head -c 32768 /usr/share/unicode/NamesList.txt > "$d/fresh-unicode-names"
+head -c 32768 /usr/include/c++/14/bits/stl_vector.h > "$d/fresh-libstdcpp-vector"
+head -c 32768 /usr/share/texlive/texmf-dist/tex/generic/pgfplots/pgfplots.code.tex > "$d/fresh-pgfplots-macros"
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_mixed_slots -- --ignored --nocapture --test-threads=1
+```
+
+The four `MIXED_SLOT_TRANSFER` rows reproduced exactly. The preceding
+400 external and 1,286 earlier deterministic rows were unchanged.

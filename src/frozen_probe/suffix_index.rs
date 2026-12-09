@@ -3008,7 +3008,86 @@ struct StaticPriorSlots {
     slots: [DedicatedPriorSlot; 128],
 }
 
+struct MixedPriorSlots {
+    mask: [u64; 4],
+    dedicated: [DedicatedPriorSlot; 64],
+    shared: [LocalPriorSlot; 64],
+}
+
+impl MixedPriorSlots {
+    fn step(&mut self, row: usize, key: u16, byte: u8, base: f64) -> (f64, bool) {
+        let word = row / 64;
+        let bit = 1_u64 << (row % 64);
+        if self.mask[word] & bit == 0 {
+            let (p, used) = step_prior_cache::<1, 16>(
+                &mut self.shared,
+                local_prior_index(key, 26),
+                key,
+                byte,
+                base,
+            );
+            return (p, used != 0);
+        }
+        let rank = self.mask[..word]
+            .iter()
+            .map(|w| w.count_ones())
+            .sum::<u32>()
+            + (self.mask[word] & (bit - 1)).count_ones();
+        self.dedicated[rank as usize].step(byte, base)
+    }
+}
+
+const FRESH_STRUCTURED_EXCERPTS: [(&str, &str); 4] = [
+    (
+        "gdal-datum",
+        "04f5574a371e7ad75ee58ff631c7fca31c65b1ee5f50b86f655824ed8b1c3441",
+    ),
+    (
+        "unicode-names",
+        "1b3e97378ee1943f0c669f366276909241b3cf300fe12660c3f3e833aec26cc6",
+    ),
+    (
+        "libstdcpp-vector",
+        "8a4e4e649ba6627dc3633826114e09a46158dc39915c16fa8f487f4aadb47f52",
+    ),
+    (
+        "pgfplots-macros",
+        "1d4feb1a231053fb152cef542a979c6beaed2900c2565a5ced160dc89338d01e",
+    ),
+];
+
+#[test]
+#[ignore = "one predeclared mixed-cache split on fresh pinned structured text"]
+fn heldout_external_online_mixed_slots() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (label, digest) in FRESH_STRUCTURED_EXCERPTS {
+        let data = checked_input(root, &format!("fresh-{label}"), 32_768, digest);
+        assert!(data.windows(64).all(|w| !seen.contains(w)), "{label}");
+        compare_slot_allocation(&models, "structured", label, &data, true);
+    }
+}
+
 fn compare_static_slots(models: &PriorBudgetModels, cohort: &str, label: &str, data: &[u8]) {
+    compare_slot_allocation(models, cohort, label, data, false);
+}
+
+fn compare_slot_allocation(
+    models: &PriorBudgetModels,
+    cohort: &str,
+    label: &str,
+    data: &[u8],
+    test_mix: bool,
+) {
     assert_eq!(models.base.keys.len(), 256);
     let mut order: [usize; 256] = std::array::from_fn(|i| i);
     order.sort_unstable_by_key(|&i| {
@@ -3025,6 +3104,19 @@ fn compare_static_slots(models: &PriorBudgetModels, cohort: &str, label: &str, d
         selected.row_to_slot[row] = slot as u8;
     }
     assert_eq!(std::mem::size_of_val(&selected), ONLINE_BUDGET);
+    let mut mixed = MixedPriorSlots {
+        mask: [0; 4],
+        dedicated: [DedicatedPriorSlot::default(); 64],
+        shared: [LocalPriorSlot::default(); 64],
+    };
+    for &row in &order[..64] {
+        mixed.mask[row / 64] |= 1_u64 << (row % 64);
+    }
+    assert_eq!(mixed.mask.iter().map(|w| w.count_ones()).sum::<u32>(), 64);
+    assert_eq!(std::mem::size_of_val(&mixed), 4000);
+    let mut mix_bits = 0.0;
+    let mut mix_hits = 0_u32;
+    let mut mix_dedicated = 0_u32;
     let mut bounded = [LocalPriorSlot::default(); 128];
     let mut all_rows = [LocalPriorSlot::default(); 256];
     let stream: Vec<_> = data.iter().map(|&byte| (byte, 1)).collect();
@@ -3056,8 +3148,21 @@ fn compare_static_slots(models: &PriorBudgetModels, cohort: &str, label: &str, d
                     tally[3] += u32::from(hit);
                     p
                 };
+                if test_mix {
+                    let (p, hit) = mixed.step(row, history, byte, base);
+                    if mixed.mask[row / 64] & (1_u64 << (row % 64)) != 0 {
+                        assert_eq!(p.to_bits(), all_p.to_bits());
+                        assert_eq!(hit, all_used != 0);
+                        mix_dedicated += 1;
+                    }
+                    mix_bits -= p.log2();
+                    mix_hits += u32::from(hit);
+                }
                 (chosen_p, all_p)
             } else {
+                if test_mix {
+                    mix_bits -= base.log2();
+                }
                 (base, base)
             };
             extra_bits[0] -= chosen_p.log2();
@@ -3068,6 +3173,14 @@ fn compare_static_slots(models: &PriorBudgetModels, cohort: &str, label: &str, d
     let [hashed, chosen, all] =
         [bounded_bits[0], extra_bits[0], extra_bits[1]].map(|v| v / f64::from(n[0]));
     let [eligible, hash_hits, selected_rows, select_hits, all_hits] = tally;
+    if test_mix {
+        let mix = mix_bits / f64::from(n[0]);
+        println!(
+            "MIXED_SLOT_TRANSFER,{cohort},{label},{},{hashed:.9},{chosen:.9},{mix:.9},{all:.9},{eligible},{hash_hits},{selected_rows},{select_hits},{mix_hits},{mix_dedicated},{all_hits}",
+            n[0],
+        );
+        return;
+    }
     println!(
         "STATIC_SLOT_TRANSFER,{cohort},{label},{},{hashed:.9},{chosen:.9},{all:.9},{eligible},{hash_hits},{selected_rows},{select_hits},{all_hits}",
         n[0],
