@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -75,6 +76,45 @@ fn train_logged(model: &mut Model, data: &Path, epochs: u32, lr: f32,
         std::io::stdout().flush()?;
         Ok(())
     })
+}
+
+// Check the same recursive file set used by training and scoring. Only
+// nonempty files of a size present in both splits can be exact duplicates.
+fn reject_benchmark_overlap(train: &Path, heldout: &Path) -> Result<()> {
+    let mut heldout_by_size = BTreeMap::<u64, Vec<_>>::new();
+    for file in synthera::train::corpus_files(heldout)? {
+        let size = file.metadata()?.len();
+        if size != 0 {
+            heldout_by_size.entry(size).or_default().push(file);
+        }
+    }
+    let mut training_hashes = BTreeMap::<u64, BTreeMap<_, _>>::new();
+    for file in synthera::train::corpus_files(train)? {
+        let size = file.metadata()?.len();
+        if heldout_by_size.contains_key(&size) {
+            training_hashes
+                .entry(size)
+                .or_default()
+                .insert(synthera::hash::file(&file)?, file);
+        }
+    }
+    for (size, files) in heldout_by_size {
+        let Some(hashes) = training_hashes.get(&size) else {
+            continue;
+        };
+        for file in files {
+            let checksum = synthera::hash::file(&file)?;
+            if let Some(training_file) = hashes.get(&checksum) {
+                return Err(format!(
+                    "benchmark split overlap: training file {} and held-out file {} have identical bytes",
+                    training_file.display(),
+                    file.display()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn help() {
@@ -229,6 +269,7 @@ fn run(args: &[String]) -> Result<()> {
             if path == heldout { return Err("training and held-out paths must differ".into()); }
             let epochs = number(args, "--epochs", 2)?;
             let lr = number(args, "--lr", 0.04)?;
+            reject_benchmark_overlap(path, heldout)?;
             let mut results = Vec::new();
             for (name, active) in [("sesf_sparse", base.active), ("sesf_all_groups", base.groups)] {
                 let mut cfg = base.clone();
