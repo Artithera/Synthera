@@ -4133,6 +4133,46 @@ Both runs reproduce all 96 new rows, including bytes 128–511 and
 512–4,095 of each target. The 80 earlier external and 1,286 earlier
 score/size/audit rows are unchanged. No production change.
 
+### A blind reset from past loss did not improve the full stream
+
+On the 24 matched streams above, test one causal reset rule without
+providing the join, source labels or future bytes. In disjoint 128-byte
+blocks offset by 64 bytes from stream start, sum realized online loss
+minus the original frozen base loss. If a completed block exceeds
+four extra bits, clear only the cache before the *next* byte. Ignore
+incomplete blocks. No threshold search. The 4,096-byte cache is
+unchanged; the rule adds a running sum and decision state. No timing
+claim. Compare to continuous carry and two controls that know the
+join: reset immediately or 64 bytes later.
+
+| Preamble (8 each) | Resets before / after join | Known reset target gain | Known +64 target gain | Blind target gain | Blind whole-stream gain |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| same | 3 / 2 | -0.037396 | -0.037176 | -0.005394 | -0.006050 |
+| legal | 2 / 2 | +0.005574 | +0.001227 | -0.001528 | -0.002663 |
+| python | 4 / 3 | +0.014366 | +0.009412 | +0.002946 | -0.003967 |
+
+Gain is carry loss minus alternative loss, in BPB, averaged across
+the eight equally long cases per row. The blind rule lost overall
+in every group, including after Python switches where its target
+average alone was positive. Counting only targets would hide some
+of the cost of early resets. It reset during five of 16 switched
+targets, and two of eight intact targets; no switched target reset
+within the first 128 bytes. First post-switch resets occurred
+192–1,344 bytes after the join. Even a known 64-byte delay preserves
+about 66% of the immediate-reset gain on Python and 22% on legal, on
+average. That control says delay matters, not that a detector could
+achieve the same result. One rule on this small shared fixture set is
+not evidence against every causal reset rule. Do not adopt it.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_domain_break_online_trigger -- --ignored --nocapture --test-threads=1
+```
+
+The 144 new score/event rows repeated exactly; the previous 176
+external and 1,286 earlier score/size/audit rows are unchanged. No
+production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

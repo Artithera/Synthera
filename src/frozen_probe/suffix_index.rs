@@ -2808,6 +2808,16 @@ fn compare_metadata_carry(label: &str, models: &PriorBudgetModels, data: &[u8]) 
 #[test]
 #[ignore = "matched external domain switches; requires SYNTHERA_HORIZON_DIR"]
 fn heldout_external_domain_break() {
+    external_domain_break(false);
+}
+
+#[test]
+#[ignore = "causal reset diagnostic on pinned external shifts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_domain_break_online_trigger() {
+    external_domain_break(true);
+}
+
+fn external_domain_break(test_online_trigger: bool) {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
     let models = prior_budget_models(root);
@@ -2823,6 +2833,17 @@ fn heldout_external_domain_break() {
             ("legal", legal, legal_data.as_slice()),
             ("python", python, python_data.as_slice()),
         ] {
+            if test_online_trigger {
+                compare_domain_reset_trigger(
+                    label,
+                    group,
+                    prefix_name,
+                    &models,
+                    previous,
+                    &data[..8192],
+                );
+                continue;
+            }
             let score = compare_domain_break(
                 &models,
                 previous,
@@ -2848,21 +2869,7 @@ fn compare_domain_break(
     (initial, reset_trace, base_trace): (bool, &mut Vec<u64>, &mut Vec<u64>),
 ) -> [(u32, f64, f64); 4] {
     const JOIN: usize = 4096;
-    assert_eq!(previous.len(), JOIN);
-    let stream: Vec<_> = previous[..JOIN - 2]
-        .iter()
-        .chain(&reference[JOIN - 2..])
-        .enumerate()
-        .map(|(i, &b)| {
-            let bin = match i {
-                0..=4095 => 1,
-                4096..=4223 => 2,
-                4224..=4607 => 3,
-                _ => 4,
-            };
-            (b, bin)
-        })
-        .collect();
+    let stream = domain_break_stream(previous, reference);
     let mut local = [LocalPriorSlot::default(); 128];
     let mut preamble = Vec::with_capacity(JOIN);
     let (carry, nc) = score_prior_budget_history::<1, 16>(
@@ -2911,4 +2918,108 @@ fn compare_domain_break(
         let bpb = |bits: [f64; 5]| bits[window.clone()].iter().sum::<f64>() / f64::from(n);
         (n, bpb(carry), bpb(reset))
     })
+}
+
+fn domain_break_stream(previous: &[u8], reference: &[u8]) -> Vec<(u8, usize)> {
+    const JOIN: usize = 4096;
+    assert_eq!(previous.len(), JOIN);
+    previous[..JOIN - 2]
+        .iter()
+        .chain(&reference[JOIN - 2..])
+        .enumerate()
+        .map(|(i, &b)| {
+            let bin = match i {
+                0..=4095 => 1,
+                4096..=4223 => 2,
+                4224..=4607 => 3,
+                _ => 4,
+            };
+            (b, bin)
+        })
+        .collect()
+}
+
+fn compare_domain_reset_trigger(
+    label: &str,
+    group: &str,
+    prefix: &str,
+    models: &PriorBudgetModels,
+    previous: &[u8],
+    reference: &[u8],
+) {
+    use std::cell::Cell;
+    const JOIN: usize = 4096;
+    const BLOCK: usize = 128;
+    const OFFSET: usize = 64;
+    const THRESHOLD_BITS: f64 = 4.0;
+    let stream = domain_break_stream(previous, reference);
+    let score = |at| {
+        let mut local = [LocalPriorSlot::default(); 128];
+        score_prior_budget_with_reset::<1, 16>(
+            &stream,
+            &models.base,
+            &models.marginal,
+            Some(&mut local),
+            at,
+            |_, _, _, _| {},
+        )
+    };
+    let (carry, n) = score(None);
+    let (known, nk) = score(Some(JOIN));
+    let (late, nl) = score(Some(JOIN + OFFSET));
+
+    let scheduled = Cell::new(None);
+    let mut local = [LocalPriorSlot::default(); 128];
+    let mut regret = 0.0;
+    let mut triggers = Vec::new();
+    let (policy, np) = score_prior_budget_reset_if::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut local),
+        |i| scheduled.get() == Some(i),
+        |i, event, base, p| {
+            if scheduled.get() == Some(i) {
+                assert_eq!(p.to_bits(), base.to_bits());
+                assert!(event.is_none_or(|(_, used)| used == 0));
+                triggers.push(i);
+            }
+            regret += base.log2() - p.log2();
+            let next = i + 1;
+            if next % BLOCK == OFFSET {
+                if next >= BLOCK + OFFSET && regret > THRESHOLD_BITS {
+                    scheduled.set(Some(next));
+                }
+                regret = 0.0;
+            }
+        },
+    );
+    assert_eq!(n, nk);
+    assert_eq!(n, nl);
+    assert_eq!(n, np);
+    assert!(triggers
+        .iter()
+        .all(|i| i % BLOCK == OFFSET && *i >= BLOCK + OFFSET));
+    let before = triggers.iter().filter(|&&i| i < JOIN).count();
+    let after = triggers.len() - before;
+    let delay = triggers
+        .iter()
+        .find(|&&i| i >= JOIN)
+        .map_or(-1, |&i| (i - JOIN) as isize);
+    assert!(delay != 0);
+    println!("CAUSAL_RESET_EVENT,{label},{group},{prefix},{before},{after},{delay}");
+    for (scope, range) in [
+        ("all", 0..1),
+        ("target", 2..5),
+        ("first128", 2..3),
+        ("next384", 3..4),
+        ("tail3584", 4..5),
+    ] {
+        let count: u32 = n[range.clone()].iter().sum();
+        let [c, k, l, p] = [carry, known, late, policy]
+            .map(|b| b[range.clone()].iter().sum::<f64>() / f64::from(count));
+        println!(
+            "CAUSAL_RESET_SCORE,{label},{group},{prefix},{scope},{count},{c:.9},{k:.9},{l:.9},{p:.9}"
+        );
+    }
 }
