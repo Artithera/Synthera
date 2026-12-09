@@ -338,3 +338,79 @@ taskset -c 0 env SYNTHERA_HORIZON_DIR="$d" \
 Adjust the pinned logical CPU for the environment. Eight score rows
 reproduced exactly; 404 earlier external and 1,286 earlier deterministic
 probe rows were unchanged. No production code was changed.
+
+## An ASCII-heavy fit limits transfer to localized messages
+
+Does the same mixed allocation help when the input script changes?
+We kept the two frozen fits, 256 candidate rows, row eligibility,
+16-count smoothing, 28 observations per slot and allocation fixed.
+Four new cold 32 KiB streams were extracted from installed Inkscape 1.4
+message catalogs. All four catalogs use a common sorted list of source
+message IDs and contain translated values only; the byte cutoff means
+they need not contain the same number of messages. No evaluation file
+shares a 64-byte window with either fit or with any of the previous
+external inputs checked. The translation streams are not independent:
+they share upstream messages, and some share exact 64-byte windows.
+
+| Locale | Non-ASCII bytes | Eligible predictions | 4 KiB hashed BPB | 4000 B mixed BPB | 8 KiB direct BPB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| German | 3.4% | 51.8% | 5.539336 | 5.293645 | 5.061471 |
+| Spanish | 3.3% | 63.3% | 4.948891 | 4.774012 | 4.548281 |
+| Russian | 79.1% | 2.3% | 13.703576 | 13.694168 | 13.692974 |
+| Japanese | 80.8% | 2.7% | 14.124555 | 14.130154 | 14.114717 |
+
+Mixed lowered loss by 0.246 and 0.175 BPB on German and Spanish,
+by just 0.009 on Russian, and raised it by 0.006 on Japanese.
+Even eliminating collisions with fully dedicated 8 KiB storage only
+lowered hashed loss by about 0.011 and 0.010 BPB on Russian and Japanese.
+Every arm uses the same frozen prediction outside the eligible set.
+Changing the storage allocation alone cannot adapt those excluded
+predictions. This is a boundary of this fitted row set on these byte
+streams, not a proof that script alone causes the result or that the
+online estimator cannot adapt to those languages. Next, separate
+row eligibility from cache collisions under fixed predict-then-update
+rules, without fitting on evaluation. No production default changed;
+this comparison did not measure speed or process memory.
+
+### Reproduce the localized-message transfer probe
+
+Use the same SHA-pinned `fit` and `fit_rust` files in `$d` as above.
+This recipe only reads previously installed catalogs. Their SHA-256
+digests are listed so catalog revisions are not conflated:
+
+| Locale | SHA-256 of `/usr/share/locale/<locale>/LC_MESSAGES/inkscape.mo` |
+| --- | --- |
+| de | `84beed8589880fcff8d1b9188915f9c3a4385e9ac78a5adb2d2134bad2ee38db` |
+| es | `789db08b7ba3d51bbf35dd9fd31dce376b83c5e54908ffebdc5c8906778ae9e6` |
+| ru | `2e357c4429e62d4ab4ad94348e73d739608ab7b515e821b58e5ebce305a1e181` |
+| ja | `79c3e976e147b5c9c34bdacf2e01a7adf3e4047341f920a237d90d6c6908923c` |
+
+```sh
+python3 - "$d" <<'PYFIX'
+from gettext import GNUTranslations
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+catalogs = {}
+for locale in ("de", "es", "ru", "ja"):
+    with Path(f"/usr/share/locale/{locale}/LC_MESSAGES/inkscape.mo").open("rb") as f:
+        catalogs[locale] = GNUTranslations(f)._catalog
+common = set.intersection(*(set(c) for c in catalogs.values()))
+keys = sorted(k for k in common
+              if isinstance(k, str) and k and "\x04" not in k and "\n" not in k
+              and not k.startswith("translator-")
+              and all(c[k] and "\n" not in c[k] and c[k] != k
+                      for c in catalogs.values()))
+assert len(keys) == 8270
+for locale, c in catalogs.items():
+    data = "\n".join(c[k] for k in keys).encode("utf-8")[:32768]
+    (out / f"locale-{locale}").write_bytes(data)
+PYFIX
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_locale_transfer -- --ignored --nocapture --test-threads=1
+```
+
+The probe hashes the exact scored bytes. It is a byte test, so a cutoff
+may split an encoded character. Four output rows reproduced exactly in
+two runs of Rust 1.85.0.
