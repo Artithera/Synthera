@@ -3813,6 +3813,42 @@ All 100 scope rows repeated exactly, and all 1,176 existing pinned rows
 matched byte-for-byte. No production change. Measure full-hit incidence on
 independent data before spending compute fitting a chronology-based gate.
 
+### Delaying cache admission does not make every extra hit useful
+
+Compare three direct-mapped caches using the same frozen rows, weight 16,
+64 buckets, and 32 bytes per bucket (2,048 adaptive bytes). The original
+inserts on the first eligible observation and keeps 28 successors. A
+matched control inserts immediately but keeps 26. The delayed variant
+uses the two reclaimed bytes for an exact pending key and one unused
+cursor bit to mark it valid. Empty buckets fill immediately. Occupied
+buckets preserve the resident until the same pending key misses again
+without a different nonresident key intervening. Resident hits do not
+clear the pending key. No successor from a rejected miss enters the ring.
+
+On the ten existing pinned streams, delayed admission increased hits in
+eight, but beat the matched immediate control in only five. Its loss
+change ranged from −0.021318 to +0.007640 BPB. Shortening the ring alone
+changed loss by at most 0.000162 BPB and never changed hit counts. On
+transfer panel 0 with 384-byte blocks, admission gained 37 hits but made
+loss 0.007640 BPB worse. The existing same-budget two-way layout still
+beat the delayed variant on seven of ten streams.
+
+These are paired comparisons on reused excerpts, not independent text
+or throughput results. An extra hit can carry a poorer estimate of the
+next byte, and preserving or delaying a key changes which evidence is
+available. Optimize held-out loss rather than hit rate. No production
+layout or prediction policy changed.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_ranked_prior_ -- --ignored --nocapture --test-threads=1 \
+  | grep -o 'CACHE_ADMISSION.*' | sort
+```
+
+All ten rows repeated exactly, and all 1,276 earlier score/size/audit
+rows matched. A separate regression test covers exact pending key zero,
+resident protection, admission on a repeat miss, wrap, and equal size.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
