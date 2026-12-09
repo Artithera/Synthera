@@ -119,6 +119,17 @@ fn reject_benchmark_overlap(train: &Path, heldout: &Path) -> Result<()> {
     Ok(())
 }
 
+fn audit_benchmark_split(train: &Path, heldout: &Path, check_passages: bool) -> Result<()> {
+    if train == heldout {
+        return Err("training and held-out paths must differ".into());
+    }
+    reject_benchmark_overlap(train, heldout)?;
+    if check_passages {
+        benchmark_passages::reject_shared_passages(train, heldout)?;
+    }
+    Ok(())
+}
+
 fn help() {
     println!(r#"Synthera | Sparse Electrochemical State Fabric (SESF)
 
@@ -130,6 +141,7 @@ Usage:
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
   synthera inspect --model trained.synthera
   synthera corpus --dataset all [--data data] [--max-train-mib 16 | --split validation|test [--verify-only]]
+  synthera audit-split --train corpus/train --eval corpus/heldout [--check-passages]
   synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv --check-passages]
 
 Checkpoints are self-contained .synthera files. A separate routing interval uses v4.
@@ -138,7 +150,8 @@ Training streams raw bytes from files recursively, without loading a dataset int
 Training reports epoch/file progress, BPB, perplexity, accuracy, throughput, ETA and gradient clipping.
 --log-seconds controls live log frequency; 0 reports every 1 KiB, epoch summaries always print.
 Benchmark compares the same initialized parameterization with sparse and all-group execution.
---check-passages also audits for exact shared passages before training.
+audit-split runs the benchmark split checks without training or writing output files.
+--check-passages also audits for exact shared passages.
 Never evaluate on the training corpus when measuring generalization."#);
 }
 
@@ -265,17 +278,24 @@ fn run(args: &[String]) -> Result<()> {
                 model.trained_bytes, model.file_bytes, model.resident_groups(), model.routing_interval()
             );
         }
+        "audit-split" => {
+            let train = Path::new(required(args, "--train")?);
+            let heldout = Path::new(required(args, "--eval")?);
+            let check_passages = args.iter().any(|arg| arg == "--check-passages");
+            audit_benchmark_split(train, heldout, check_passages)?;
+            if check_passages {
+                println!("Split audit passed: no exact file duplicates or indexed passage matches.");
+            } else {
+                println!("Split audit passed: no exact file duplicates. Passages were not checked.");
+            }
+        }
         "benchmark" => {
             let base = config(args)?;
             let path = Path::new(required(args, "--train")?);
             let heldout = Path::new(required(args, "--eval")?);
-            if path == heldout { return Err("training and held-out paths must differ".into()); }
             let epochs = number(args, "--epochs", 2)?;
             let lr = number(args, "--lr", 0.04)?;
-            reject_benchmark_overlap(path, heldout)?;
-            if args.iter().any(|arg| arg == "--check-passages") {
-                benchmark_passages::reject_shared_passages(path, heldout)?;
-            }
+            audit_benchmark_split(path, heldout, args.iter().any(|arg| arg == "--check-passages"))?;
             let mut results = Vec::new();
             for (name, active) in [("sesf_sparse", base.active), ("sesf_all_groups", base.groups)] {
                 let mut cfg = base.clone();

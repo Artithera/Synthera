@@ -18,6 +18,18 @@ impl Fixture {
         self.run_benchmark(train, heldout, false)
     }
 
+    fn audit(&self, train: &Path, heldout: &Path, check_passages: bool) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_synthera"))
+            .args(["audit-split", "--train"])
+            .arg(train)
+            .arg("--eval")
+            .arg(heldout)
+            .args(check_passages.then_some("--check-passages"))
+            .current_dir(&self.0)
+            .output()
+            .unwrap()
+    }
+
     fn run_benchmark(&self, train: &Path, heldout: &Path, check_passages: bool) -> Output {
         Command::new(env!("CARGO_BIN_EXE_synthera"))
             .args(["benchmark", "--train"])
@@ -139,4 +151,40 @@ fn passage_audit_accepts_distinct_long_enough_files() {
     let out = fixture.run_benchmark(&train, &heldout, true);
     assert!(out.status.success(), "{out:?}");
     assert!(fixture.0.join("benchmark.csv").exists());
+}
+
+#[test]
+fn standalone_audit_distinguishes_file_and_passage_checks_without_output_files() {
+    let fixture = Fixture::new("audit");
+    let train = fixture.0.join("train");
+    let heldout = fixture.0.join("heldout");
+    let training = [b'a'; 513];
+    let evaluation = [b'a'; 512];
+    fs::write(&train, training).unwrap();
+    fs::write(&heldout, evaluation).unwrap();
+    let basic = fixture.audit(&train, &heldout, false);
+    assert!(basic.status.success(), "{basic:?}");
+    assert!(String::from_utf8_lossy(&basic.stdout).contains("Passages were not checked"));
+    let strict = fixture.audit(&train, &heldout, true);
+    assert!(!strict.status.success(), "{strict:?}");
+    assert!(strict.stdout.is_empty(), "{strict:?}");
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("share a 512-byte passage"));
+    assert_eq!(fs::read(&train).unwrap(), training);
+    assert_eq!(fs::read(&heldout).unwrap(), evaluation);
+
+    fs::write(&heldout, training).unwrap();
+    let duplicate = fixture.audit(&train, &heldout, false);
+    assert!(!duplicate.status.success(), "{duplicate:?}");
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("have identical bytes"));
+    let same = fixture.audit(&train, &train, false);
+    assert!(!same.status.success(), "{same:?}");
+    assert!(String::from_utf8_lossy(&same.stderr).contains("paths must differ"));
+
+    fs::write(&heldout, [b'b'; 512]).unwrap();
+    let clean = fixture.audit(&train, &heldout, true);
+    assert!(clean.status.success(), "{clean:?}");
+    let stdout = String::from_utf8_lossy(&clean.stdout);
+    assert!(stdout.contains("no exact file duplicates or indexed passage matches"));
+    assert!(!stdout.contains("START"));
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
 }
