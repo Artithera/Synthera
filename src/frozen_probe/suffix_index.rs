@@ -2339,3 +2339,94 @@ fn chronological_halves_bound_weight_choice_beyond_saturated_counts() {
         fixed[0], fixed[1]
     );
 }
+
+#[test]
+#[ignore = "external legal-text transfer on pinned local excerpts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_legal_prior_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+
+    fn cache<const WAYS: usize>(models: &PriorBudgetModels, stream: &[(u8, usize)]) -> [f64; 3] {
+        let mut local16 = [LocalPriorSlot::default(); HYBRID_SLOTS];
+        let mut local32 = local16;
+        let mut trace = Vec::with_capacity(stream.len());
+        let (fixed, n) = score_prior_budget_history::<WAYS, 16>(
+            stream,
+            &models.hybrid,
+            &models.marginal,
+            Some(&mut local16),
+            |_, event, _, p| trace.push((event, p)),
+        );
+        let mut full = 0;
+        let mut saved = 0.0;
+        score_prior_budget_history::<WAYS, 32>(
+            stream,
+            &models.hybrid,
+            &models.marginal,
+            Some(&mut local32),
+            |i, event, _, p| {
+                assert_eq!(event, trace[i].0);
+                if event.is_some_and(|(_, used)| used == 28) {
+                    full += 1;
+                    saved += (p.log2() - trace[i].1.log2()).max(0.0);
+                }
+            },
+        );
+        assert_eq!(n[0] as usize, stream.len());
+        [
+            fixed[0] / f64::from(n[0]),
+            f64::from(full),
+            saved / f64::from(n[0]),
+        ]
+    }
+
+    for (label, digest) in [
+        (
+            "Apache-2.0",
+            "d3d4204c5945ff7ac784118bab19298a96a193393b5cb4519580a347bfe34ac8",
+        ),
+        (
+            "Artistic",
+            "845edde5ea03dd803f2867e76a4bf5887f8537fc0efcae5e95e72806eab2b482",
+        ),
+        (
+            "GFDL-1.3",
+            "9637529cc0b601a184f4e7648b97a542a0bb89eceeee8b58fe31f8cfd3501ad3",
+        ),
+        (
+            "MPL-2.0",
+            "4898eff46016e92feb028caf4544eece7440e7fccabd6c48c8312e3e9145ccbc",
+        ),
+    ] {
+        let data = checked_input(root, &format!("legal-{label}"), 4096, digest);
+        assert!(data.windows(64).all(|window| !seen.contains(window)));
+        // Each file is scored cold, once, without artificial switches.
+        let stream: Vec<_> = data.into_iter().map(|byte| (byte, 2)).collect();
+        let [base, frozen, online] = [
+            (&models.base, false),
+            (&models.expanded, false),
+            (&models.base, true),
+        ]
+        .map(|(model, learn)| {
+            let (bits, n) = score_budget_arm(&stream, model, &models.marginal, learn);
+            assert_eq!(n[0], 4096);
+            bits[0] / f64::from(n[0])
+        });
+        let [direct, full_d, ceiling_d] = cache::<1>(&models, &stream);
+        let [two_way, full_t, ceiling_t] = cache::<2>(&models, &stream);
+        let (immediate, hits_i) = score_pending_prior::<false>(&models, &stream);
+        let (deferred, hits_f) = score_pending_prior::<true>(&models, &stream);
+        println!(
+            "LEGAL_TRANSFER,{label},4096,{base:.9},{frozen:.9},{online:.9},{direct:.9},{two_way:.9},{immediate:.9},{deferred:.9},{hits_i},{hits_f},{full_d:.0},{full_t:.0},{ceiling_d:.9},{ceiling_t:.9}"
+        );
+    }
+}

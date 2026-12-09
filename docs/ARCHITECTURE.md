@@ -3849,6 +3849,52 @@ All ten rows repeated exactly, and all 1,276 earlier score/size/audit
 rows matched. A separate regression test covers exact pending key zero,
 resident protection, admission on a repeat miss, wrap, and equal size.
 
+### Transfer beyond the repository: four legal documents
+
+Keep the original frozen fit (32 KiB of Synthera prose and 32 KiB of Rust)
+unchanged. Score 4,096 bytes each from the installed Apache 2.0, Artistic,
+GFDL 1.3, and MPL 2.0 license files, in native order with a fresh cache
+for each document. The SHA-256 digests are pinned in the test. No exact
+64-byte window from these excerpts appears in either fit input. This is
+a narrow external-domain check, not a general natural-language benchmark
+or a guarantee against shorter or paraphrased overlap. No corpus contents
+were added to Git or fetched over the network.
+
+BPB, lower is better. Frozen and online use the original roughly 4 KiB
+extra budget comparison (4,046 and 4,096 bytes). The two-way split keeps
+the fixed/online split from the earlier study:
+
+| Document | Base frozen | Expanded frozen | Full online | Two-way split |
+| --- | ---: | ---: | ---: | ---: |
+| Apache 2.0 | 3.800938 | 3.764668 | 3.539158 | 3.642783 |
+| Artistic | 3.740400 | 3.686092 | 3.556175 | 3.594805 |
+| GFDL 1.3 | 4.058489 | 4.016821 | 3.848065 | 3.926204 |
+| MPL 2.0 | 4.038493 | 3.993028 | 3.739614 | 3.843651 |
+
+The full online allocation beats the fixed expansion by 0.130–0.253 BPB
+here, opposite to the earlier same-repository transfer fixtures. Deferred
+admission improves over the matched immediate 26-byte control in all four
+documents, but beats the same-budget two-way split in only two. For the
+direct and two-way splits, even the full-hit hindsight ceiling on
+changing weight 16 to 32 reaches at most 0.003016 BPB. Budget allocation
+looks more consequential than tuning that weight on these excerpts.
+Keep the model unchanged pending more independent domains and cost
+measurements for the online arm.
+
+Reproduce with the previously pinned fit files in `$d` and local copies
+of the named texts. This exact test rejects differently formatted copies:
+
+```sh
+for f in Apache-2.0 Artistic GFDL-1.3 MPL-2.0; do
+  head -c 4096 "/usr/share/common-licenses/$f" > "$d/legal-$f"
+done
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_legal_prior_transfer -- --ignored --nocapture --test-threads=1
+```
+
+All four score rows repeated exactly. All 1,286 previous pinned result
+rows remained identical. No production change or throughput claim.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
