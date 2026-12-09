@@ -3738,6 +3738,39 @@ exactly and all 1,176 pinned prior rows matched the unmodified base.
 Next require a fresh natural holdout to judge how frequent these
 regimes are; do not fit a new gate to this synthetic control.
 
+### When counts hide which way the stream switched
+
+Pair the 14-observation switch cases from the previous control: the old and
+new halves are IID Bernoulli with probabilities 0.5 and 0.875, in opposite
+order and with equal prior odds. Both worlds have the same total-count
+distribution. A selector that sees only occupancy and the total successor
+count cannot tell which world it is in, even with perfect calibration on this
+mixture. It can still choose whichever of weights 16 and 32 has lower expected
+loss for the observed count.
+
+Exact binomial enumeration compares selection with different information.
+Both predictors still use all 28 observations; only the selection information
+changes. Selection is scored before the next outcome and only between these
+two existing weights. All values are expected bits per binary successor:
+
+| Information available to choose the weight | Loss |
+| --- | ---: |
+| Always 16 | 0.918181 |
+| Always 32 | 0.930667 |
+| Best choice for each total count | 0.917929 |
+| Best choice for each pair of chronological half-counts | 0.906391 |
+| Known switch direction, one weight per world | 0.905946 |
+
+The two chronological counts lower loss by 0.011538 versus the best
+total-count rule under this deliberately symmetric mixture. The selector
+is given the midpoint and the two data-generating regimes; neither is known
+on general text. This is an information bound, not a trained cache policy,
+throughput result, or evidence that chronological selection improves natural
+held-out data. It motivates testing whether recency adds predictive information
+at fixed memory on an independent holdout, without fitting a gate here.
+Reproduce with `cargo test --release --locked --lib
+chronological_halves_bound -- --nocapture`.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

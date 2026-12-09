@@ -2147,3 +2147,62 @@ fn saturated_prior_weight_has_opposite_effect_under_calibration_and_shift() {
         }
     }
 }
+
+#[test]
+fn chronological_halves_bound_weight_choice_beyond_saturated_counts() {
+    // Balanced, synthetic alternatives with identical occupancy and total
+    // count laws: 14 observations from each regime, in opposite order.
+    // All minima are evaluator bounds on choosing an existing weight, not
+    // a gate to use on unknown, potentially nonbinary streams.
+    const HALF: usize = 14;
+    const KEY: u16 = 7;
+    let calibrated = binary_count_mass(HALF, 0.5);
+    let shifted = binary_count_mass(HALF, 0.875);
+    let conditional_loss: [[[f64; 2]; 2]; 2 * HALF + 1] = std::array::from_fn(|count| {
+        let mut slot = LocalPriorSlot::default();
+        for i in 0..2 * HALF {
+            slot.observe(KEY, u8::from(i < count));
+        }
+        let p = [
+            slot.predict::<16>(KEY, 1, 0.5),
+            slot.predict::<32>(KEY, 1, 0.5),
+        ];
+        [0.875, 0.5].map(|q| p.map(|v| -q * v.log2() - (1.0 - q) * (1.0 - v).log2()))
+    });
+
+    let best = |loss: [f64; 2]| loss[0].min(loss[1]);
+    let mut count_mass = [[0.0; 2]; 2 * HALF + 1];
+    let mut by_count = [[0.0; 2]; 2 * HALF + 1];
+    let mut by_world = [[0.0; 2]; 2];
+    let mut ordered = 0.0;
+    for x in 0..=HALF {
+        for y in 0..=HALF {
+            let count = x + y;
+            let mass = [calibrated[x] * shifted[y], shifted[x] * calibrated[y]];
+            let mut pair = [0.0; 2];
+            for (world, m) in mass.into_iter().enumerate() {
+                count_mass[count][world] += m;
+                for (arm, loss) in pair.iter_mut().enumerate() {
+                    let weighted = 0.5 * m * conditional_loss[count][world][arm];
+                    *loss += weighted;
+                    by_world[world][arm] += weighted;
+                }
+            }
+            for (sum, loss) in by_count[count].iter_mut().zip(pair) {
+                *sum += loss;
+            }
+            ordered += best(pair);
+        }
+    }
+    assert!(count_mass.iter().all(|[a, b]| (a - b).abs() < 1e-12));
+    let counts: f64 = by_count.into_iter().map(best).sum();
+    let fixed = [0, 1].map(|arm| by_world.iter().map(|row| row[arm]).sum::<f64>());
+    let known_world: f64 = by_world.into_iter().map(best).sum();
+    assert!(known_world <= ordered && ordered < counts && counts < best(fixed));
+    assert!((counts - ordered) > 0.01);
+    assert!(best(fixed) - counts < 0.001);
+    println!(
+        "CHRONOLOGY_CONTROL,fixed16={:.9},fixed32={:.9},counts={counts:.9},ordered={ordered:.9},known_world={known_world:.9}",
+        fixed[0], fixed[1]
+    );
+}
