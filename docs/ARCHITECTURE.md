@@ -3971,6 +3971,52 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 All 16 matched rows repeat exactly; the original 12 Python, four legal,
 and 1,286 earlier audit rows are unchanged. No production change.
 
+### External prior: loss versus CPU scoring cost
+
+Measure the fixed expansion (4,046 incremental bytes) versus the
+full online cache (4,096 bytes) on the same eight pinned 4 KiB legal
+and Python excerpts. The unchanged loss columns confirm the timing
+harness is scoring the same predictions. On one pinned Linux x86-64
+AMD EPYC 9V74 CPU, build with Rust 1.85.0 in release mode. Do one
+untimed pass per arm, then nine paired rounds of 64 passes per arm
+in alternating order. Each pass starts with empty online state.
+The measurements include cache initialization, scoring, updating and
+bin accounting, but exclude file I/O, fit and elapsed time between
+arms. The deltas below use the median of paired wall-time ratios,
+not the ratio of independent medians.
+
+| Excerpt | Online BPB gain | Fixed ns/byte (median, runs 1 / 2) | Online ns/byte (median, runs 1 / 2) | Extra online time (runs 1 / 2) |
+| --- | ---: | ---: | ---: | ---: |
+| Apache-2.0 | 0.2255 | 22.46 / 25.49 | 26.43 / 27.35 | +18.1% / +8.1% |
+| Artistic | 0.1299 | 22.46 / 25.56 | 26.16 / 27.34 | +17.4% / +8.8% |
+| GFDL-1.3 | 0.1688 | 26.53 / 24.59 | 29.06 / 26.99 | +16.0% / +10.0% |
+| MPL-2.0 | 0.2534 | 26.45 / 23.68 | 28.06 / 26.09 | +6.8% / +9.4% |
+| calendar | 0.5869 | 22.83 / 21.21 | 25.30 / 26.29 | +12.8% / +23.6% |
+| difflib | 0.1846 | 24.05 / 24.20 | 27.42 / 27.50 | +11.2% / +16.7% |
+| statistics | 0.2076 | 24.76 / 22.41 | 26.64 / 25.37 | +2.3% / +15.1% |
+| textwrap | 0.3156 | 22.57 / 21.87 | 25.69 / 26.91 | +19.1% / +22.1% |
+
+Every excerpt's paired median is slower with online in both runs:
+2.3–23.5% more scoring time for 0.130–0.587 BPB lower loss. Individual
+rounds varied and sometimes favored online, so this is evidence of a
+tradeoff on this host, not a stable per-file latency estimate. It does
+not measure generation, training, end-to-end latency, peak RSS,
+different hardware or wider-domain quality. The comparisons describe
+incremental payloads, not allocator or process footprints.
+
+Reproduce using the original fit and eight already pinned excerpts:
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_prior_timing -- --ignored --nocapture --test-threads=1
+```
+
+Pin the command to one permitted logical CPU for comparable timing and
+repeat independently. Timing has no pass threshold. Eight new score
+rows and the earlier 1,318 deterministic rows are unchanged across
+timing runs or versus the prior fixtures, as applicable. No production
+change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.

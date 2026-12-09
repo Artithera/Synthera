@@ -2357,6 +2357,44 @@ fn chronological_halves_bound_weight_choice_beyond_saturated_counts() {
     );
 }
 
+const EXTERNAL_LEGAL_EXCERPTS: [(&str, &str); 4] = [
+    (
+        "Apache-2.0",
+        "d3d4204c5945ff7ac784118bab19298a96a193393b5cb4519580a347bfe34ac8",
+    ),
+    (
+        "Artistic",
+        "845edde5ea03dd803f2867e76a4bf5887f8537fc0efcae5e95e72806eab2b482",
+    ),
+    (
+        "GFDL-1.3",
+        "9637529cc0b601a184f4e7648b97a542a0bb89eceeee8b58fe31f8cfd3501ad3",
+    ),
+    (
+        "MPL-2.0",
+        "4898eff46016e92feb028caf4544eece7440e7fccabd6c48c8312e3e9145ccbc",
+    ),
+];
+
+const EXTERNAL_PYTHON_EXCERPTS: [(&str, &str); 4] = [
+    (
+        "calendar",
+        "21ca73d6f9f075f81524a25cdcb04db848505736b1a71074dc64f5928ef3582a",
+    ),
+    (
+        "difflib",
+        "135cc2b01af0bc2a3478508c9aeeb412df42e028a11d59d47ea668f5626ca6b9",
+    ),
+    (
+        "statistics",
+        "2302a9fd84693c2ffb62e5f60bf8437903e119fab1ddd83f2cfe29bff3489a10",
+    ),
+    (
+        "textwrap",
+        "b51dde8b43da792e553358269ba3804d30685d26744f81caac6555c88a179698",
+    ),
+];
+
 #[test]
 #[ignore = "external legal-text transfer on pinned local excerpts; requires SYNTHERA_HORIZON_DIR"]
 fn heldout_external_legal_prior_transfer() {
@@ -2406,24 +2444,7 @@ fn heldout_external_legal_prior_transfer() {
         ]
     }
 
-    for (label, digest) in [
-        (
-            "Apache-2.0",
-            "d3d4204c5945ff7ac784118bab19298a96a193393b5cb4519580a347bfe34ac8",
-        ),
-        (
-            "Artistic",
-            "845edde5ea03dd803f2867e76a4bf5887f8537fc0efcae5e95e72806eab2b482",
-        ),
-        (
-            "GFDL-1.3",
-            "9637529cc0b601a184f4e7648b97a542a0bb89eceeee8b58fe31f8cfd3501ad3",
-        ),
-        (
-            "MPL-2.0",
-            "4898eff46016e92feb028caf4544eece7440e7fccabd6c48c8312e3e9145ccbc",
-        ),
-    ] {
+    for (label, digest) in EXTERNAL_LEGAL_EXCERPTS {
         let data = checked_input(root, &format!("legal-{label}"), 4096, digest);
         assert!(data.windows(64).all(|window| !seen.contains(window)));
         // Each file is scored cold, once, without artificial switches.
@@ -2472,24 +2493,7 @@ fn external_python_prior_transfer(matched_reset: bool) {
         "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
     );
     let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
-    for (label, digest) in [
-        (
-            "calendar",
-            "21ca73d6f9f075f81524a25cdcb04db848505736b1a71074dc64f5928ef3582a",
-        ),
-        (
-            "difflib",
-            "135cc2b01af0bc2a3478508c9aeeb412df42e028a11d59d47ea668f5626ca6b9",
-        ),
-        (
-            "statistics",
-            "2302a9fd84693c2ffb62e5f60bf8437903e119fab1ddd83f2cfe29bff3489a10",
-        ),
-        (
-            "textwrap",
-            "b51dde8b43da792e553358269ba3804d30685d26744f81caac6555c88a179698",
-        ),
-    ] {
+    for (label, digest) in EXTERNAL_PYTHON_EXCERPTS {
         let data = checked_input(root, &format!("python-{label}"), 4096, digest);
         assert!(data.windows(64).all(|window| !seen.contains(window)));
         if matched_reset {
@@ -2598,5 +2602,74 @@ fn compare_python_cache_reset(label: &str, models: &PriorBudgetModels, data: &[u
         let [c, r, f] = [carried, reset, fixed]
             .map(|x| x[range.clone()].iter().sum::<f64>() / f64::from(count));
         println!("CACHE_RESET,{label},{phase},{count},{c:.9},{r:.9},{f:.9}");
+    }
+}
+
+#[test]
+#[ignore = "release-only wall time on pinned external excerpts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_prior_timing() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (group, files) in [
+        ("legal", EXTERNAL_LEGAL_EXCERPTS),
+        ("python", EXTERNAL_PYTHON_EXCERPTS),
+    ] {
+        for (label, digest) in files {
+            let data = checked_input(root, &format!("{group}-{label}"), 4096, digest);
+            assert!(data.windows(64).all(|window| !seen.contains(window)));
+            let stream: Vec<_> = data.into_iter().map(|byte| (byte, 2)).collect();
+            time_external_prior_arms(group, label, &models, &stream);
+        }
+    }
+}
+
+fn time_external_prior_arms(
+    group: &str,
+    label: &str,
+    models: &PriorBudgetModels,
+    stream: &[(u8, usize)],
+) {
+    const ROUNDS: usize = 9;
+    const REPEATS: usize = 64;
+    let arms = [(&models.expanded, false), (&models.base, true)];
+    let score = |arm: usize| {
+        let (model, learn) = arms[arm];
+        score_budget_arm(black_box(stream), model, &models.marginal, learn)
+    };
+    // Prime instruction/data caches and retain deterministic scores separately.
+    let [fixed, online] = [0, 1].map(|arm| {
+        let (bits, n) = score(arm);
+        assert_eq!(n[0] as usize, stream.len());
+        bits[0] / f64::from(n[0])
+    });
+    println!(
+        "EXTERNAL_COST_SCORE,{group},{label},{},{fixed:.9},{online:.9}",
+        stream.len()
+    );
+    let mut timings = [[0_u128; 2]; ROUNDS];
+    for (round, time) in timings.iter_mut().enumerate() {
+        for offset in 0..2 {
+            let arm = (round + offset) % 2;
+            let start = Instant::now();
+            for _ in 0..REPEATS {
+                black_box(score(arm));
+            }
+            time[arm] = start.elapsed().as_nanos();
+        }
+        let n = (REPEATS * stream.len()) as f64;
+        let [f, o] = time.map(|x| x as f64 / n);
+        println!(
+            "EXTERNAL_COST_TIME,{group},{label},{round},{f:.4},{o:.4},{:.6}",
+            o / f
+        );
     }
 }
