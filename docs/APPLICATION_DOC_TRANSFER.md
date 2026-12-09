@@ -130,3 +130,58 @@ score/audit rows and 1,286 earlier rows reproduced unchanged.
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_context_order -- --ignored --nocapture --test-threads=1
 ```
+
+## Did collisions account for the short-key wins?
+
+Replay the same 12 streams with a direct slot for every possible
+one-byte key and every admitted two-byte key. The short key indexes
+its slot by the prior byte; the long key uses its existing row index.
+Both direct arrays hold 256 slots (8,192 bytes), versus 128 slots
+(4,096 bytes) in each hashed control. The smoothing rule, frozen
+prior, chronological limit of 28 observations per key, eligibility
+and predict-before-update order are unchanged. This is a collision
+diagnostic, not a proposal at the original memory budget.
+
+| Stream | One-byte: BPB saved by removing evictions | Two-byte: BPB saved by removing evictions | Direct two-byte lead over direct one-byte |
+| --- | ---: | ---: | ---: |
+| QGIS installation | 0.0059 | 0.3248 | 0.4000 |
+| Vim release notes | 0.0584 | 0.3367 | 0.3711 |
+| Inkscape authoring | 0.0100 | 0.2102 | 0.3064 |
+| PRRTE CLI reference | 0.0289 | 0.3824 | 0.5123 |
+| charset-normalizer | 0.0345 | 0.3141 | 0.3491 |
+| fonttools | 0.0536 | 0.3148 | 0.2867 |
+| more-itertools | 0.0001 | 0.4112 | 0.3997 |
+| pdfplumber | 0.0015 | 0.3285 | 0.3892 |
+| pydantic | 0.0927 | 0.3926 | 0.3842 |
+| pypdfium2 | 0.0102 | 0.2955 | 0.3409 |
+| svgelements | 0.0000 | 0.3087 | 0.3409 |
+| yarl | 0.0300 | 0.5939 | 0.4750 |
+
+Removing evictions improved the two-byte arm by 0.210–0.594 BPB
+versus 0–0.093 for the one-byte arm. Direct two-byte keys won on all
+12 streams, including both earlier exceptions. In yarl, direct
+two-byte indexing cut loss from 4.5815 to 3.9876 BPB and restored
+7,348 exact-key hits. Collision effects were not limited to
+outright misses: across the streams, the bounded two-byte arm had
+7,366–18,445 positions with fewer prior observations than its direct
+counterpart. At positions with equal observation counts the test
+requires exact agreement, and it checks that the differences on
+the other positions account for the entire signed loss difference.
+
+Within these streams the short-key exceptions did not survive
+collision-free indexing. That does not make 8 KiB deployable at a 4 KiB
+cap, or show that more memory would beat every alternative use of it.
+A next matched-budget question is whether assigning 128 exact slots
+only to the most frequent eligible rows in the frozen fits retains
+enough of the benefit. That would trade away coverage rather than
+letting unrelated keys evict one another. No new data, production
+behavior, end-to-end loss or speed was measured.
+
+Reuse the pinned input directory from the matched control. The 12
+`COLLISION_REPLAY` rows repeat exactly; the 376 prior external and
+1,286 older deterministic rows are unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_collision_replay -- --ignored --nocapture --test-threads=1
+```

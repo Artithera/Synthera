@@ -2795,6 +2795,16 @@ fn heldout_external_native_prior_transfer() {
 #[test]
 #[ignore = "matched prequential context-order control on pinned external docs"]
 fn heldout_external_online_context_order() {
+    external_online_context_order(false);
+}
+
+#[test]
+#[ignore = "collision attribution on pinned external docs; not a memory-matched candidate"]
+fn heldout_external_online_collision_replay() {
+    external_online_context_order(true);
+}
+
+fn external_online_context_order(collision_replay: bool) {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
     let models = prior_budget_models(root);
@@ -2804,7 +2814,11 @@ fn heldout_external_online_context_order() {
     ] {
         for &(label, digest) in excerpts {
             let d = checked_input(root, &format!("{cohort}-{label}"), 32_768, digest);
-            compare_online_context_order(&models, cohort, label, &d);
+            if collision_replay {
+                replay_key_collisions(&models, cohort, label, &d);
+            } else {
+                compare_online_context_order(&models, cohort, label, &d);
+            }
         }
     }
 }
@@ -2873,6 +2887,92 @@ fn compare_online_context_order(
             n[i],
         );
     }
+}
+
+fn replay_key_collisions(models: &PriorBudgetModels, cohort: &str, label: &str, data: &[u8]) {
+    // Two pooled-key arrays for the bounded replay and the direct reference;
+    // the long direct reference indexes the same 256 admitted frozen rows.
+    assert_eq!(models.base.keys.len(), 256);
+    let stream: Vec<_> = data.iter().map(|&b| (b, 1)).collect();
+    let mut bounded_two = [LocalPriorSlot::default(); 128];
+    let mut bounded_one = [LocalPriorSlot::default(); 128];
+    let mut direct_one = [LocalPriorSlot::default(); 256];
+    let mut direct_two = [LocalPriorSlot::default(); 256];
+    assert_eq!(std::mem::size_of_val(&bounded_two), ONLINE_BUDGET);
+    assert_eq!(std::mem::size_of_val(&bounded_one), ONLINE_BUDGET);
+    assert_eq!(std::mem::size_of_val(&direct_two), 2 * ONLINE_BUDGET);
+    assert_eq!(std::mem::size_of_val(&direct_one), 2 * ONLINE_BUDGET);
+    let mut history = 0_u16;
+    let mut audit_bits = [0.0; 3];
+    let mut hits = [0_u32; 4];
+    let mut collision_bits = [0.0; 2];
+    let mut missed = [0_u32; 2];
+    let (bounded_long_bits, n) = score_prior_budget_history::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut bounded_two),
+        |i, active, base, long| {
+            let byte = data[i];
+            if let Some((_, bounded_used)) = active {
+                let low = history & 0xff;
+                let row = models.base.keys.binary_search(&history).unwrap();
+                let (p1, n1) = step_prior_cache::<1, 16>(
+                    &mut bounded_one,
+                    local_prior_index(low, 25),
+                    low,
+                    byte,
+                    base,
+                );
+                let (p2, n2) =
+                    step_prior_cache::<1, 16>(&mut direct_one, usize::from(low), low, byte, base);
+                let (p3, n3) = step_prior_cache::<1, 16>(&mut direct_two, row, history, byte, base);
+                assert!(n1 <= n2 && bounded_used <= n3);
+                if n1 == n2 {
+                    assert_eq!(p1.to_bits(), p2.to_bits());
+                }
+                if bounded_used == n3 {
+                    assert_eq!(long.to_bits(), p3.to_bits());
+                }
+                for (out, p) in audit_bits.iter_mut().zip([p1, p2, p3]) {
+                    *out -= p.log2();
+                }
+                for (out, used) in hits.iter_mut().zip([n1, bounded_used, n2, n3]) {
+                    *out += u32::from(used > 0);
+                }
+                for (arm, (n, direct, bounded, unbounded)) in
+                    [(n1, n2, p1, p2), (bounded_used, n3, long, p3)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    if n < direct {
+                        missed[arm] += 1;
+                        collision_bits[arm] += unbounded.log2() - bounded.log2();
+                    }
+                }
+            } else {
+                for out in &mut audit_bits {
+                    *out -= base.log2();
+                }
+            }
+            history = (history << 8) | u16::from(byte);
+        },
+    );
+    let [b1, b2, d1, d2] = [
+        audit_bits[0],
+        bounded_long_bits[0],
+        audit_bits[1],
+        audit_bits[2],
+    ];
+    assert!(((b1 - d1) - collision_bits[0]).abs() < 1e-7);
+    assert!(((b2 - d2) - collision_bits[1]).abs() < 1e-7);
+    let [b1, b2, d1, d2] = [b1, b2, d1, d2].map(|x| x / f64::from(n[0]));
+    let [h1, h2, u1, u2] = hits;
+    let [m1, m2] = missed;
+    println!(
+        "COLLISION_REPLAY,{cohort},{label},{},{b1:.9},{b2:.9},{d1:.9},{d2:.9},{h1},{h2},{u1},{u2},{m1},{m2}",
+        n[0],
+    );
 }
 
 fn compare_external_carry(row_kind: &str, label: &str, models: &PriorBudgetModels, data: &[u8]) {
