@@ -3077,6 +3077,46 @@ fn heldout_external_online_mixed_slots() {
     }
 }
 
+const INKSCAPE_LOCALES: [(&str, &str); 4] = [
+    (
+        "de",
+        "c01bee5e1944f31cb1d4a0a51a4e9f3442386b85a8c22da0f31d5c771987dd08",
+    ),
+    (
+        "es",
+        "04c72f22beb0fb15027ad77ffdf18d9c3135e016f6cff7050fb62ac89472719f",
+    ),
+    (
+        "ru",
+        "c83de757724a586c8f151b0ecc193858277a3b9c528746bfbfd6b4b3f886906b",
+    ),
+    (
+        "ja",
+        "77d8e60df3537e8f5b6534ba13daf00d1e155516c7fad6aa2ea179dd0bc7408c",
+    ),
+];
+
+#[test]
+#[ignore = "unchanged mixed allocation on pinned localized application messages"]
+fn heldout_external_online_locale_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (locale, digest) in INKSCAPE_LOCALES {
+        let data = checked_input(root, &format!("locale-{locale}"), 32_768, digest);
+        assert!(data.windows(64).all(|w| !seen.contains(w)), "{locale}");
+        compare_slot_allocation(&models, "inkscape-locale", locale, &data, true);
+    }
+}
+
 #[test]
 #[ignore = "paired CPU timing on pinned structured and application text"]
 fn heldout_external_online_mixed_timing() {
