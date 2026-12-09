@@ -1643,6 +1643,107 @@ fn audit_prior_allocation(models: &PriorBudgetModels, schedule: &str, stream: &[
     }
 }
 
+// Test-only matched-memory comparison: two bytes of history are traded for
+// a pending exact key. Its validity flag uses an unused bit in the cursor.
+#[derive(Clone, Copy, Default)]
+struct PendingPriorSlot {
+    key: u16,
+    pending_key: u16,
+    len: u8,
+    next: u8,
+    bytes: [u8; 26],
+}
+
+impl PendingPriorSlot {
+    const PENDING: u8 = 128;
+
+    fn step<const DEFER: bool>(&mut self, key: u16, byte: u8, base: f64) -> (f64, bool) {
+        let hit = self.len != 0 && self.key == key;
+        let p = if hit {
+            let hits = self.bytes[..usize::from(self.len)]
+                .iter()
+                .filter(|&&b| b == byte)
+                .count();
+            (hits as f64 + 16.0 * base) / (f64::from(self.len) + 16.0)
+        } else {
+            base
+        };
+        if !hit {
+            let repeat = self.next & Self::PENDING != 0 && self.pending_key == key;
+            if DEFER && self.len != 0 && !repeat {
+                self.pending_key = key;
+                self.next |= Self::PENDING;
+                return (p, hit);
+            }
+            *self = Self {
+                key,
+                ..Self::default()
+            };
+        }
+        let pos = self.next & !Self::PENDING;
+        self.bytes[usize::from(pos)] = byte;
+        self.next = (self.next & Self::PENDING) | ((pos + 1) % self.bytes.len() as u8);
+        self.len = (self.len + 1).min(self.bytes.len() as u8);
+        (p, hit)
+    }
+}
+
+#[test]
+fn pending_prior_charges_two_bytes_and_requires_two_matching_misses() {
+    assert_eq!(
+        std::mem::size_of::<PendingPriorSlot>(),
+        std::mem::size_of::<LocalPriorSlot>()
+    );
+    let mut slot = PendingPriorSlot::default();
+    let base = 0.25;
+    assert_eq!(slot.step::<true>(1, 7, base), (base, false));
+    assert_eq!(slot.step::<true>(0, 8, base), (base, false));
+    assert_eq!(slot.step::<true>(1, 7, base), (5.0 / 17.0, true));
+    assert_eq!(slot.step::<true>(0, 8, base), (base, false));
+    assert_eq!(slot.step::<true>(0, 8, base), (5.0 / 17.0, true));
+    for i in 0..80 {
+        // Interleaved one-off keys may replace the pending key but must not
+        // change the resident's hit count or corrupt the wrapping cursor.
+        let key = if i % 2 == 0 { 1 } else { 2 };
+        assert_eq!(slot.step::<true>(key, 9, base), (base, false));
+        assert!(slot.step::<true>(0, 8, base).1);
+    }
+    assert_eq!(slot.step::<true>(0, 8, base), (30.0 / 42.0, true));
+    let mut immediate = PendingPriorSlot::default();
+    immediate.step::<false>(1, 7, base);
+    immediate.step::<false>(0, 8, base);
+    assert!(!immediate.step::<false>(1, 7, base).1);
+}
+
+fn score_pending_prior<const DEFER: bool>(
+    models: &PriorBudgetModels,
+    stream: &[(u8, usize)],
+) -> (f64, u32) {
+    let mut cache = [PendingPriorSlot::default(); HYBRID_SLOTS];
+    assert_eq!(std::mem::size_of_val(&cache), HYBRID_FROZEN_BUDGET);
+    let mut history = 0_u16;
+    let mut loss = 0.0;
+    let mut hits = 0;
+    for (i, &(byte, _)) in stream.iter().enumerate() {
+        let row = (i >= 2)
+            .then(|| models.hybrid.keys.binary_search(&history).ok())
+            .flatten();
+        let base = models
+            .hybrid
+            .probability_for_row(&models.marginal, row, byte);
+        let (p, hit) = if row.is_some_and(|index| models.hybrid.allows_correction(index)) {
+            let index = local_prior_index(history, 26);
+            cache[index].step::<DEFER>(history, byte, base)
+        } else {
+            (base, false)
+        };
+        loss -= p.log2();
+        hits += u32::from(hit);
+        history = (history << 8) | u16::from(byte);
+    }
+    (loss / stream.len() as f64, hits)
+}
+
 fn compare_prior_cache_placement(
     models: &PriorBudgetModels,
     schedule: &str,
@@ -1693,6 +1794,14 @@ fn compare_prior_cache_placement(
         }
     }
     let direct = run::<1, 16>(models, stream);
+    let (immediate26, immediate_hits) = score_pending_prior::<false>(models, stream);
+    let (deferred26, deferred_hits) = score_pending_prior::<true>(models, stream);
+    let direct28 = direct.bits[0] / stream.len() as f64;
+    println!(
+        "CACHE_ADMISSION,{schedule},{},{},{immediate_hits},{deferred_hits},{direct28:.9},{immediate26:.9},{deferred26:.9}",
+        stream.len(),
+        direct.hits[0]
+    );
     let two_way = run::<2, 16>(models, stream);
     let direct_strong = run::<1, 32>(models, stream);
     let two_strong = run::<2, 32>(models, stream);
