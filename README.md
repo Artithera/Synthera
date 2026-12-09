@@ -43,8 +43,15 @@ cargo run --release --bin synthera -- benchmark --train data/train --eval data/v
 
 Before training, `benchmark` rejects exact nonempty file duplicates across the
 training and held-out inputs, even under different names or in nested folders.
-It does not detect repeated passages or near-duplicates. Use independently
-sourced held-out data and keep both inputs unchanged during a run.
+Add `--check-passages` to also reject exact shared passages before training.
+It indexes non-overlapping 512-byte held-out blocks and scans all training
+offsets. This detects any exact contiguous copy of at least 1,023 bytes
+within a pair of files, plus some shorter aligned copies. It does not detect
+near-duplicates, copies split across files, or all copies below 1,023 bytes.
+The optional check streams training bytes and rejects inputs above 65,536
+complete held-out blocks (32 MiB of indexed bytes), rather than silently
+sampling beyond that limit. Use independently sourced held-out data and
+keep both inputs unchanged during a run.
 
 ### Session-local plasticity comparison
 

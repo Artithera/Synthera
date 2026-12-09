@@ -13,6 +13,8 @@ use synthera::train::{
 };
 use synthera::Result;
 
+mod benchmark_passages;
+
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].as_str())
 }
@@ -128,7 +130,7 @@ Usage:
   synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
   synthera inspect --model trained.synthera
   synthera corpus --dataset all [--data data] [--max-train-mib 16 | --split validation|test [--verify-only]]
-  synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv]
+  synthera benchmark --train corpus/train --eval corpus/heldout [--groups 8 --active 2 --width 32 --chunk 32 --epochs 2 --lr 0.04 --log-seconds 5 --out results.csv --check-passages]
 
 Checkpoints are self-contained .synthera files. A separate routing interval uses v4.
 Existing files are never overwritten.
@@ -136,6 +138,7 @@ Training streams raw bytes from files recursively, without loading a dataset int
 Training reports epoch/file progress, BPB, perplexity, accuracy, throughput, ETA and gradient clipping.
 --log-seconds controls live log frequency; 0 reports every 1 KiB, epoch summaries always print.
 Benchmark compares the same initialized parameterization with sparse and all-group execution.
+--check-passages also audits for exact shared passages before training.
 Never evaluate on the training corpus when measuring generalization."#);
 }
 
@@ -270,6 +273,9 @@ fn run(args: &[String]) -> Result<()> {
             let epochs = number(args, "--epochs", 2)?;
             let lr = number(args, "--lr", 0.04)?;
             reject_benchmark_overlap(path, heldout)?;
+            if args.iter().any(|arg| arg == "--check-passages") {
+                benchmark_passages::reject_shared_passages(path, heldout)?;
+            }
             let mut results = Vec::new();
             for (name, active) in [("sesf_sparse", base.active), ("sesf_all_groups", base.groups)] {
                 let mut cfg = base.clone();
