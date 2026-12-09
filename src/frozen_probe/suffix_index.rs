@@ -2430,3 +2430,84 @@ fn heldout_external_legal_prior_transfer() {
         );
     }
 }
+
+#[test]
+#[ignore = "external Python source transfer on pinned installed excerpts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_python_prior_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (label, digest) in [
+        (
+            "calendar",
+            "21ca73d6f9f075f81524a25cdcb04db848505736b1a71074dc64f5928ef3582a",
+        ),
+        (
+            "difflib",
+            "135cc2b01af0bc2a3478508c9aeeb412df42e028a11d59d47ea668f5626ca6b9",
+        ),
+        (
+            "statistics",
+            "2302a9fd84693c2ffb62e5f60bf8437903e119fab1ddd83f2cfe29bff3489a10",
+        ),
+        (
+            "textwrap",
+            "b51dde8b43da792e553358269ba3804d30685d26744f81caac6555c88a179698",
+        ),
+    ] {
+        let data = checked_input(root, &format!("python-{label}"), 4096, digest);
+        assert!(data.windows(64).all(|window| !seen.contains(window)));
+        let stream: Vec<_> = data
+            .into_iter()
+            .enumerate()
+            .map(|(i, byte)| (byte, 1 + usize::from(i >= 512)))
+            .collect();
+
+        let (base, n) = score_budget_arm(&stream, &models.base, &models.marginal, false);
+        let (frozen, measured) =
+            score_budget_arm(&stream, &models.expanded, &models.marginal, false);
+        assert_eq!(n, measured);
+        let mut covered = [0_u32; 5];
+        let mut eligible = [0_u32; 5];
+        let mut hits = [0_u32; 5];
+        let mut local = [LocalPriorSlot::default(); 128];
+        let (online, measured) = score_prior_budget(
+            &stream,
+            &models.base,
+            &models.marginal,
+            Some(&mut local),
+            |i, hit, _, _| {
+                let bin = stream[i].1;
+                let extra = if i < 2 {
+                    false
+                } else {
+                    let key = u16::from_be_bytes([stream[i - 2].0, stream[i - 1].0]);
+                    hit.is_none() && models.expanded.keys.binary_search(&key).is_ok()
+                };
+                for scope in [0, bin] {
+                    covered[scope] += u32::from(extra);
+                    eligible[scope] += u32::from(hit.is_some());
+                    hits[scope] += u32::from(hit.is_some_and(|(_, exact)| exact));
+                }
+            },
+        );
+        assert_eq!(n, measured);
+        assert_eq!(n, [4096, 512, 3584, 0, 0]);
+        for (i, phase) in ["all", "first512", "rest"].into_iter().enumerate() {
+            assert!(hits[i] <= eligible[i] && covered[i] + eligible[i] <= n[i]);
+            let [b, f, o] = [base[i], frozen[i], online[i]].map(|bits| bits / f64::from(n[i]));
+            println!(
+                "PYTHON_TRANSFER,{label},{phase},{},{},{},{},{b:.9},{f:.9},{o:.9}",
+                n[i], covered[i], eligible[i], hits[i]
+            );
+        }
+    }
+}
