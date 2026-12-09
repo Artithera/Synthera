@@ -4017,6 +4017,74 @@ rows and the earlier 1,318 deterministic rows are unchanged across
 timing runs or versus the prior fixtures, as applicable. No production
 change.
 
+### Longer package descriptions: sustained online gain with periodic resets
+
+Use the first 32,768 body bytes from each of eight installed package
+descriptions, not their metadata headers. Unlike the earlier Python
+code excerpts, these are author-supplied prose, examples and markup
+from separate projects, but they are still a curated Python ecosystem
+cohort. No download or fitting on the descriptions. None shares a
+64-byte window with either frozen fit; one all-hyphen window is shared
+between two descriptions. Shorter or near-duplicate passages are not
+ruled out.
+
+Compare 4,046 B of fixed expansion against a 4,096 B online cache.
+Start cold for every description; compare retaining the cache against
+clearing only its slots every 4,096 bytes. All arms score identical
+bytes in the same order, with the two-byte context carried through
+each reset. Both online arms predict before observing and use the
+same k=16 rule. The test verifies identical frozen probabilities, exact
+online agreement before the first boundary, and base-only probability
+on each reset byte.
+
+| Package (installed version) | Fixed BPB | Online BPB | Periodic reset BPB |
+| --- | ---: | ---: | ---: |
+| charset-normalizer 3.5.3 | 4.432978 | 4.209299 | 4.235075 |
+| fonttools 4.61.1 | 4.964676 | 4.583085 | 4.616724 |
+| more-itertools 11.2.1 | 2.967419 | 2.221985 | 2.297774 |
+| pdfplumber 0.11.9 | 4.474622 | 4.156397 | 4.184891 |
+| pydantic 2.13.4 | 5.278311 | 4.513319 | 4.568988 |
+| pypdfium2 5.13.0 | 4.575467 | 4.407679 | 4.432918 |
+| svgelements 1.9.6 | 4.835164 | 4.471017 | 4.506530 |
+| yarl 1.25.1 | 5.024517 | 4.581481 | 4.628184 |
+
+Online reduces whole-description loss by 0.168–0.765 BPB in all
+eight. Resetting seven times costs 0.025–0.076 BPB when averaged
+over the whole description, retaining 85–93% of the loss gain over
+fixed expansion. Both online arms beat fixed in all 32 disjoint
+description/position bins. Repeated resets support a local adaptation
+advantage in this cohort; the saved state still has a measurable
+benefit. This is not evidence for arbitrary reset spacing, peak RSS,
+throughput or general language modeling.
+
+With the same already pinned fit files, prepare the fixtures from the
+installed versions above in a local directory `$d`. The test rejects
+metadata from different package descriptions by SHA-256.
+
+```sh
+python3 - "$d" <<'PYFIX'
+import importlib.metadata as meta
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for name in ("charset-normalizer", "fonttools", "more-itertools", "pdfplumber",
+             "pydantic", "pypdfium2", "svgelements", "yarl"):
+    dist = meta.distribution(name)
+    record, = (p for p in dist.files
+               if p.name == "METADATA" and p.parent.suffix == ".dist-info")
+    raw = dist.locate_file(record).read_bytes()
+    header = raw.partition(b"\n\n")[0]
+    sep = b"\r\n\r\n" if b"\r\n\r\n" in header else b"\n\n"
+    desc = raw.split(sep, 1)[1]
+    (root / f"metadata-{name}").write_bytes(desc[:32768])
+PYFIX
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_metadata_prior_transfer -- --ignored --nocapture --test-threads=1
+```
+
+All 40 new rows repeat exactly; the previous 40 external rows and
+1,286 earlier score/size/audit rows are unchanged. No production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
