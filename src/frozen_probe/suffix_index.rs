@@ -1392,8 +1392,26 @@ fn score_prior_budget_with_reset<const WAYS: usize, const K: u32>(
     stream: &[(u8, usize)],
     model: &RankedPriorRows,
     marginal: &[f64; VOCAB],
-    mut local: Option<&mut [LocalPriorSlot]>,
+    local: Option<&mut [LocalPriorSlot]>,
     reset_at: Option<usize>,
+    audit: impl FnMut(usize, Option<(usize, u8)>, f64, f64),
+) -> ([f64; 5], [u32; 5]) {
+    score_prior_budget_reset_if::<WAYS, K>(
+        stream,
+        model,
+        marginal,
+        local,
+        |i| reset_at == Some(i),
+        audit,
+    )
+}
+
+fn score_prior_budget_reset_if<const WAYS: usize, const K: u32>(
+    stream: &[(u8, usize)],
+    model: &RankedPriorRows,
+    marginal: &[f64; VOCAB],
+    mut local: Option<&mut [LocalPriorSlot]>,
+    mut reset_before: impl FnMut(usize) -> bool,
     mut audit: impl FnMut(usize, Option<(usize, u8)>, f64, f64),
 ) -> ([f64; 5], [u32; 5]) {
     let mut bits = [0.0; 5];
@@ -1406,7 +1424,7 @@ fn score_prior_budget_with_reset<const WAYS: usize, const K: u32>(
     });
     let mut history = 0_u16;
     for (i, &(byte, bin)) in stream.iter().enumerate() {
-        if reset_at == Some(i) {
+        if reset_before(i) {
             local
                 .as_deref_mut()
                 .expect("reset requires cache")
@@ -2670,6 +2688,117 @@ fn time_external_prior_arms(
         println!(
             "EXTERNAL_COST_TIME,{group},{label},{round},{f:.4},{o:.4},{:.6}",
             o / f
+        );
+    }
+}
+
+#[test]
+#[ignore = "longer pinned package descriptions; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_metadata_prior_transfer() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (label, digest) in [
+        (
+            "charset-normalizer",
+            "208a6f95e65e9315cfffee5c6a3d1df31c92d290f1c160b4547087fd71b882b6",
+        ),
+        (
+            "fonttools",
+            "53da61a9c7962538b8dee9d6be9bc02b738ef852542a2247bf5bfbe258dcee42",
+        ),
+        (
+            "more-itertools",
+            "398f1d5d3e549eae3fe8d0f373be9eeb1922d83841fe369212f8a526c6bbdac8",
+        ),
+        (
+            "pdfplumber",
+            "a4dbad8c131a5da155fd55e463adbfd20ffe279e732cc1371907fe82518fc36a",
+        ),
+        (
+            "pydantic",
+            "ca28f6487346ac131d56af7961b3ca58e7845ef20f99acad72ab251941cbd25f",
+        ),
+        (
+            "pypdfium2",
+            "0715296a1a64d8fd825dfce56d6cd3ebf70aa9def6e26acb96566d887f2abd46",
+        ),
+        (
+            "svgelements",
+            "3951b0a213db91e7de89e65839d2c3b502a2f46ad79d2f39baa34d769ae92293",
+        ),
+        (
+            "yarl",
+            "e6deed8fa2b9fb6fc5719a55ed9003c4c4d8ea16675b5c60b1594a2e52f7cf97",
+        ),
+    ] {
+        let data = checked_input(root, &format!("metadata-{label}"), 32_768, digest);
+        assert!(data.windows(64).all(|w| !seen.contains(w)));
+        compare_metadata_carry(label, &models, &data);
+    }
+}
+
+fn compare_metadata_carry(label: &str, models: &PriorBudgetModels, data: &[u8]) {
+    const BLOCK: usize = 4096;
+    let stream: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            let bin = match i / BLOCK {
+                0 => 1,
+                1 => 2,
+                2 | 3 => 3,
+                _ => 4,
+            };
+            (b, bin)
+        })
+        .collect();
+    let (frozen, n) = score_budget_arm(&stream, &models.expanded, &models.marginal, false);
+    assert_eq!(n, [32_768, 4096, 4096, 8192, 16_384]);
+    let mut local = [LocalPriorSlot::default(); 128];
+    let mut trace = Vec::with_capacity(stream.len());
+    let (carry, nc) = score_prior_budget_history::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut local),
+        |_, _, b, p| trace.push((b.to_bits(), p.to_bits())),
+    );
+    local.fill(LocalPriorSlot::default());
+    let (reset, nr) = score_prior_budget_reset_if::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut local),
+        |i| i != 0 && i % BLOCK == 0,
+        |i, event, base, p| {
+            assert_eq!(base.to_bits(), trace[i].0);
+            if i < BLOCK {
+                assert_eq!(p.to_bits(), trace[i].1);
+            } else if i % BLOCK == 0 {
+                assert_eq!(p.to_bits(), base.to_bits());
+                assert!(event.is_none_or(|(_, used)| used == 0));
+            }
+        },
+    );
+    assert_eq!(n, nc);
+    assert_eq!(n, nr);
+    for (i, scope) in ["all", "first4k", "next4k", "next8k", "last16k"]
+        .into_iter()
+        .enumerate()
+    {
+        let [f, c, r] = [frozen, carry, reset].map(|bits| bits[i] / f64::from(n[i]));
+        println!(
+            "METADATA_TRANSFER,{label},{scope},{},{f:.9},{c:.9},{r:.9}",
+            n[i]
         );
     }
 }
