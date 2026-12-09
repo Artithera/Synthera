@@ -3895,6 +3895,46 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 All four score rows repeated exactly. All 1,286 previous pinned result
 rows remained identical. No production change or throughput claim.
 
+### External source code: online gain grows after a cold start
+
+Keep the same fit and budget as in the legal-text test. Score bytes
+4,096–8,191 from four locally installed CPython 3.12 standard-library
+modules, with a cold cache at each start. Pin the actual excerpt bytes
+and reject exact 64-byte windows shared with the original fit. No source
+was downloaded or added to Git. This is a separate external domain, but
+four modules from one standard library are not independent collections.
+
+| Module | Base BPB | Expanded frozen BPB | Full online BPB | Frozen minus online, first 512 bytes | Frozen minus online, remaining 3,584 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calendar | 4.349800 | 4.330288 | 3.743401 | +0.432508 | +0.608941 |
+| difflib | 3.766531 | 3.727675 | 3.543085 | −0.004658 | +0.211625 |
+| statistics | 4.190430 | 4.131939 | 3.924379 | +0.042299 | +0.231168 |
+| textwrap | 3.775048 | 3.745826 | 3.430270 | +0.094694 | +0.347108 |
+
+Full online lowers whole-excerpt loss by 0.185–0.587 BPB versus fixed
+expansion. The difference is larger after the first 512 bytes in all four
+excerpts. The additional frozen rows cover 2.54–5.42% of whole-stream
+positions; full online has a resident context hit at 49.63–55.64%. Those
+rates describe opportunities, not equivalent mechanisms or sufficient
+explanations. Changes in text composition across the fixed boundary
+mean this is not an isolated causal estimate of warm-up. A matched
+reset at the *same* later positions could distinguish those effects.
+
+Reproduce with the two pinned original fit files and the installed Python
+library whose exact slice hashes match the test:
+
+```sh
+p=$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
+for f in calendar difflib statistics textwrap; do
+  dd if="$p/$f.py" of="$d/python-$f" bs=4096 skip=1 count=1 status=none
+done
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_python_prior_transfer -- --ignored --nocapture --test-threads=1
+```
+
+All 12 phase rows repeat exactly; 1,286 earlier score/size/audit rows and
+the four legal-transfer rows are unchanged. No production or throughput claim.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
