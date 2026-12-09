@@ -1382,7 +1382,18 @@ fn score_prior_budget_history<const WAYS: usize, const K: u32>(
     stream: &[(u8, usize)],
     model: &RankedPriorRows,
     marginal: &[f64; VOCAB],
+    local: Option<&mut [LocalPriorSlot]>,
+    audit: impl FnMut(usize, Option<(usize, u8)>, f64, f64),
+) -> ([f64; 5], [u32; 5]) {
+    score_prior_budget_with_reset::<WAYS, K>(stream, model, marginal, local, None, audit)
+}
+
+fn score_prior_budget_with_reset<const WAYS: usize, const K: u32>(
+    stream: &[(u8, usize)],
+    model: &RankedPriorRows,
+    marginal: &[f64; VOCAB],
     mut local: Option<&mut [LocalPriorSlot]>,
+    reset_at: Option<usize>,
     mut audit: impl FnMut(usize, Option<(usize, u8)>, f64, f64),
 ) -> ([f64; 5], [u32; 5]) {
     let mut bits = [0.0; 5];
@@ -1395,6 +1406,12 @@ fn score_prior_budget_history<const WAYS: usize, const K: u32>(
     });
     let mut history = 0_u16;
     for (i, &(byte, bin)) in stream.iter().enumerate() {
+        if reset_at == Some(i) {
+            local
+                .as_deref_mut()
+                .expect("reset requires cache")
+                .fill(LocalPriorSlot::default());
+        }
         let row = (i >= 2)
             .then(|| model.keys.binary_search(&history).ok())
             .flatten();
@@ -2434,6 +2451,16 @@ fn heldout_external_legal_prior_transfer() {
 #[test]
 #[ignore = "external Python source transfer on pinned installed excerpts; requires SYNTHERA_HORIZON_DIR"]
 fn heldout_external_python_prior_transfer() {
+    external_python_prior_transfer(false);
+}
+
+#[test]
+#[ignore = "matched cache reset on pinned installed excerpts; requires SYNTHERA_HORIZON_DIR"]
+fn heldout_external_python_matched_reset() {
+    external_python_prior_transfer(true);
+}
+
+fn external_python_prior_transfer(matched_reset: bool) {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
     let models = prior_budget_models(root);
@@ -2465,6 +2492,10 @@ fn heldout_external_python_prior_transfer() {
     ] {
         let data = checked_input(root, &format!("python-{label}"), 4096, digest);
         assert!(data.windows(64).all(|window| !seen.contains(window)));
+        if matched_reset {
+            compare_python_cache_reset(label, &models, &data);
+            continue;
+        }
         let stream: Vec<_> = data
             .into_iter()
             .enumerate()
@@ -2509,5 +2540,63 @@ fn heldout_external_python_prior_transfer() {
                 n[i], covered[i], eligible[i], hits[i]
             );
         }
+    }
+}
+
+fn compare_python_cache_reset(label: &str, models: &PriorBudgetModels, data: &[u8]) {
+    const RESET_AT: usize = 512;
+    let stream: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &byte)| {
+            let bin = match i {
+                0..=511 => 1,
+                512..=639 => 2,
+                640..=1023 => 3,
+                _ => 4,
+            };
+            (byte, bin)
+        })
+        .collect();
+    let mut cache = [LocalPriorSlot::default(); 128];
+    let mut carry = Vec::with_capacity(data.len());
+    let (carried, n) = score_prior_budget_history::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut cache),
+        |_, _, base, p| carry.push((base, p)),
+    );
+    cache.fill(LocalPriorSlot::default());
+    let (reset, measured) = score_prior_budget_with_reset::<1, 16>(
+        &stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut cache),
+        Some(RESET_AT),
+        |i, event, base, p| {
+            assert_eq!(base.to_bits(), carry[i].0.to_bits());
+            if i < RESET_AT {
+                assert_eq!(p.to_bits(), carry[i].1.to_bits());
+            } else if i == RESET_AT {
+                assert_eq!(p.to_bits(), base.to_bits());
+                assert!(event.is_none_or(|(_, count)| count == 0));
+            }
+        },
+    );
+    assert_eq!(n, measured);
+    let (fixed, measured) = score_budget_arm(&stream, &models.expanded, &models.marginal, false);
+    assert_eq!(n, measured);
+    assert_eq!(n, [4096, 512, 128, 384, 3072]);
+    for (phase, range) in [
+        ("post512", 2..5),
+        ("first128", 2..3),
+        ("next384", 3..4),
+        ("tail3072", 4..5),
+    ] {
+        let count: u32 = n[range.clone()].iter().sum();
+        let [c, r, f] = [carried, reset, fixed]
+            .map(|x| x[range.clone()].iter().sum::<f64>() / f64::from(count));
+        println!("CACHE_RESET,{label},{phase},{count},{c:.9},{r:.9},{f:.9}");
     }
 }

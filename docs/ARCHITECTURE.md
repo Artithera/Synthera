@@ -3935,6 +3935,42 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 All 12 phase rows repeat exactly; 1,286 earlier score/size/audit rows and
 the four legal-transfer rows are unchanged. No production or throughput claim.
 
+### Matched reset: carryover helps, but the cache rebuilds its lead
+
+On the same four Python slices, clear only the 4,096-byte online
+cache just before byte index 512. Carry and reset score identical
+positions with identical two-byte context, frozen fit, k=16, and
+predict-before-observe order. Verify identical pre-reset predictions,
+identical frozen probabilities throughout, and a frozen-only prediction
+on the reset byte. The 4,046-byte fixed expansion never adapts.
+
+| Module | Reset penalty, first 128 | Next 384 | Final 3,072 | All post-reset | Fixed minus reset online, all post-reset |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calendar | +0.228135 | +0.233574 | +0.020678 | +0.050897 | +0.558044 |
+| difflib | +0.153959 | +0.019132 | +0.009722 | +0.015881 | +0.195744 |
+| statistics | +0.037036 | +0.048568 | +0.005835 | +0.011528 | +0.219641 |
+| textwrap | +0.119831 | +0.010489 | +0.006045 | +0.010585 | +0.336523 |
+
+All values are bits per byte; a positive reset penalty means retaining
+history helped. Resetting cost 0.037–0.228 BPB over the first 128 bytes
+and only 0.006–0.021 BPB over the final 3,072. It removed about 3–8%
+of the full post-boundary online lead over fixed expansion. Reset
+online still beat fixed expansion over all 3,584 matched bytes in all
+four excerpts, although fixed won the first 128 in two. This isolates
+the effect of carrying state across one boundary, not how much of the
+earlier warm-up difference was due to text composition. It does not
+show that all reset boundaries are harmless or that online is faster.
+
+Use the same pinned inputs as above:
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_python_matched_reset -- --ignored --nocapture --test-threads=1
+```
+
+All 16 matched rows repeat exactly; the original 12 Python, four legal,
+and 1,286 earlier audit rows are unchanged. No production change.
+
 ### Research roadmap
 
 **Near term:** correctness tests, profiling, improved optimizer, data manifests and transparent benchmark output, fully learned sparse routing, sparse training gradient optimization, parameter-matched external baselines.
