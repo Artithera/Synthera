@@ -38,9 +38,13 @@ cargo run --release --bin synthera -- init --out seed.synthera
 cargo run --release --bin synthera -- train --model seed.synthera --data data/train --out trained.synthera --epochs 1
 cargo run --release --bin synthera -- eval --model trained.synthera --data data/validation
 cargo run --release --bin synthera -- generate --model trained.synthera --prompt "Once upon a time" --bytes 128
+cargo run --release --bin synthera -- audit-split --train data/train --eval data/validation --check-passages
 cargo run --release --bin synthera -- benchmark --train data/train --eval data/validation --epochs 1 --out benchmark.csv
 ```
 
+Use `audit-split` to run the same checks on a pair of inputs without
+starting training, creating a checkpoint, or writing a benchmark CSV.
+A clean result describes only the selected exact checks.
 Before training, `benchmark` rejects exact nonempty file duplicates across the
 training and held-out inputs, even under different names or in nested folders.
 Add `--check-passages` to also reject exact shared passages before training.
