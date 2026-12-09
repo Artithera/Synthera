@@ -290,3 +290,51 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 
 The four `MIXED_SLOT_TRANSFER` rows reproduced exactly. The preceding
 400 external and 1,286 earlier deterministic rows were unchanged.
+
+## CPU cost of the mixed cache
+
+Score the hashed and mixed arms separately, using the same frozen
+lookup, exact byte order and log-loss calculation. Each timed pass
+starts with a cold cache. Inputs, the frozen fit and the mixed
+membership mask are prepared outside the timer; cache initialization,
+prediction, updating and loss accumulation are included. No direct
+reference or instrumentation runs inside the timed loop, apart from
+checking each pass against its own deterministic loss. The hashed
+score also matches the existing audited scoring loop bit-for-bit.
+
+Two runs pinned to logical CPU 0 of one AMD EPYC 9V74 cloud machine,
+using release Rust 1.85.0. Each run used nine paired batches of 48
+passes per arm per document; which arm ran first alternated each round.
+The table reports the median of the nine paired mixed/hashed time
+ratios separately for each run. Timings are not a portable test
+assertion or end-to-end model speed measurement.
+
+| Source | Mixed BPB reduction | Mixed time increase, run 1 | Run 2 |
+| --- | ---: | ---: | ---: |
+| GDAL PCI datum | 0.0295 | 4.4% | 8.7% |
+| Unicode NamesList | 0.0510 | 9.9% | 8.4% |
+| libstdc++ vector | 0.1472 | 12.8% | 13.1% |
+| PGFPlots macros | 0.0514 | 6.8% | 5.7% |
+| QGIS installation | 0.0828 | 11.0% | 12.1% |
+| Vim release notes | 0.0999 | 18.5% | 10.2% |
+| Inkscape authoring | 0.0566 | 8.8% | 11.5% |
+| PRRTE CLI reference | 0.1469 | 16.6% | 15.5% |
+
+The mixed arm improved loss on all eight pinned inputs but took
+4.4–18.5% longer by the paired medians. Both runs showed the same
+direction on every input; the magnitude varied, particularly on Vim.
+These are byte-prior scoring costs on a single CPU, not inference
+throughput, actual process memory, or a reason to switch defaults.
+The four structured scores match the preceding untimed probe.
+
+With both sets of pinned inputs in the same directory:
+
+```sh
+taskset -c 0 env SYNTHERA_HORIZON_DIR="$d" \
+  cargo test --release --locked --lib heldout_external_online_mixed_timing \
+  -- --ignored --nocapture --test-threads=1
+```
+
+Adjust the pinned logical CPU for the environment. Eight score rows
+reproduced exactly; 404 earlier external and 1,286 earlier deterministic
+probe rows were unchanged. No production code was changed.

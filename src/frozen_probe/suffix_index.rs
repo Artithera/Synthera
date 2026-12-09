@@ -3077,6 +3077,124 @@ fn heldout_external_online_mixed_slots() {
     }
 }
 
+#[test]
+#[ignore = "paired CPU timing on pinned structured and application text"]
+fn heldout_external_online_mixed_timing() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let mut order: [usize; 256] = std::array::from_fn(|i| i);
+    assert_eq!(models.base.keys.len(), order.len());
+    order.sort_unstable_by_key(|&i| {
+        (
+            std::cmp::Reverse(models.base.totals[i]),
+            models.base.keys[i],
+        )
+    });
+    let mut mask = [0_u64; 4];
+    for &row in &order[..64] {
+        mask[row / 64] |= 1_u64 << (row % 64);
+    }
+    for (cohort, excerpts) in [
+        ("fresh", FRESH_STRUCTURED_EXCERPTS.as_slice()),
+        ("native", EXTERNAL_NATIVE_EXCERPTS.as_slice()),
+    ] {
+        for &(label, digest) in excerpts {
+            let data = checked_input(root, &format!("{cohort}-{label}"), 32_768, digest);
+            time_online_mixed(&models, mask, &data, cohort, label);
+        }
+    }
+}
+
+fn score_online_timing_arm(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    mut step: impl FnMut(usize, u16, u8, f64) -> f64,
+) -> f64 {
+    let mut bits = 0.0;
+    let mut history = 0_u16;
+    for (i, &byte) in data.iter().enumerate() {
+        let row = (i >= 2)
+            .then(|| models.base.keys.binary_search(&history).ok())
+            .flatten();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let p = if let Some(row) = row.filter(|&index| models.base.allows_correction(index)) {
+            step(row, history, byte, base)
+        } else {
+            base
+        };
+        bits -= p.log2();
+        history = (history << 8) | u16::from(byte);
+    }
+    bits
+}
+
+fn time_online_mixed(
+    models: &PriorBudgetModels,
+    mask: [u64; 4],
+    data: &[u8],
+    cohort: &str,
+    label: &str,
+) {
+    const REPS: usize = 48;
+    const ROUNDS: usize = 9;
+    let hashed = || {
+        let mut slots = [LocalPriorSlot::default(); 128];
+        score_online_timing_arm(black_box(models), black_box(data), |_, key, byte, base| {
+            step_prior_cache::<1, 16>(&mut slots, local_prior_index(key, 25), key, byte, base).0
+        })
+    };
+    let mixed = || {
+        let mut slots = MixedPriorSlots {
+            mask,
+            dedicated: [DedicatedPriorSlot::default(); 64],
+            shared: [LocalPriorSlot::default(); 64],
+        };
+        score_online_timing_arm(
+            black_box(models),
+            black_box(data),
+            |row, key, byte, base| slots.step(row, key, byte, base).0,
+        )
+    };
+    let h = hashed();
+    let m = mixed();
+    let ref_stream: Vec<_> = data.iter().map(|&b| (b, 1)).collect();
+    let mut ref_cache = [LocalPriorSlot::default(); 128];
+    let (reference, _) = score_prior_budget_history::<1, 16>(
+        &ref_stream,
+        &models.base,
+        &models.marginal,
+        Some(&mut ref_cache),
+        |_, _, _, _| {},
+    );
+    assert_eq!(h.to_bits(), reference[0].to_bits());
+    println!(
+        "MIXED_TIMING_SCORE,{cohort},{label},{},{:.9},{:.9}",
+        data.len(),
+        h / data.len() as f64,
+        m / data.len() as f64
+    );
+    let measure = |expected: f64, arm: &dyn Fn() -> f64| {
+        let start = Instant::now();
+        for _ in 0..REPS {
+            assert_eq!(black_box(arm()).to_bits(), expected.to_bits());
+        }
+        start.elapsed().as_nanos() as f64 / (REPS * data.len()) as f64
+    };
+    for round in 0..ROUNDS {
+        let (a, b) = if round % 2 == 0 {
+            (measure(h, &hashed), measure(m, &mixed))
+        } else {
+            let b = measure(m, &mixed);
+            (measure(h, &hashed), b)
+        };
+        println!(
+            "MIXED_TIMING_PAIR,{cohort},{label},{round},{a:.4},{b:.4},{:.8}",
+            b / a
+        );
+    }
+}
+
 fn compare_static_slots(models: &PriorBudgetModels, cohort: &str, label: &str, data: &[u8]) {
     compare_slot_allocation(models, cohort, label, data, false);
 }
