@@ -3484,6 +3484,64 @@ fn heldout_external_online_noncatalog_open_gate() {
 }
 
 #[test]
+#[ignore = "held-out 4 KiB open cache with matched target bytes and all prefix sources"]
+fn heldout_external_online_open_carry() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let mut inputs = Vec::new();
+    for (cohort, excerpts) in [("plain", NONCATALOG_EXCERPTS), ("gimp", GIMP_LOCALES)] {
+        for (label, sha) in excerpts {
+            let name = format!("{cohort}-{label}");
+            let data = checked_input(root, &name, 16_384, sha);
+            inputs.push((name, data));
+        }
+    }
+    let empty = [LocalPriorSlot::default(); 128];
+    assert_eq!(std::mem::size_of_val(&empty), ONLINE_BUDGET);
+    let cached: Vec<_> = inputs
+        .iter()
+        .map(|(_, data)| {
+            let mut slots = empty;
+            score_open_carry(&models, &data[..8192], &mut slots);
+            slots
+        })
+        .collect();
+    for (i, (target, data)) in inputs.iter().enumerate() {
+        let continuation = &data[8192..];
+        let cold = score_open_carry(&models, continuation, &mut { empty });
+        for (j, (prefix, _)) in inputs.iter().enumerate() {
+            let warm = score_open_carry(&models, continuation, &mut { cached[j] });
+            let initial_delta = (warm[0] - cold[0]) / 256.0;
+            let tail_delta = (warm[1] - cold[1]) / 7934.0;
+            let whole_delta = (warm.iter().sum::<f64>() - cold.iter().sum::<f64>()) / 8190.0;
+            let relation = if i == j { "same" } else { "other" };
+            println!(
+                "OPEN_CARRY,{target},{prefix},{relation},{initial_delta:.9},{tail_delta:.9},{whole_delta:.9}"
+            );
+        }
+    }
+}
+
+fn score_open_carry(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    slots: &mut [LocalPriorSlot; 128],
+) -> [f64; 2] {
+    let mut history = u16::from_be_bytes([data[0], data[1]]);
+    let mut bits = [0.0; 2];
+    for (i, &byte) in data[2..].iter().enumerate() {
+        let row = models.base.keys.binary_search(&history).ok();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let p =
+            step_prior_cache::<1, 16>(slots, local_prior_index(history, 25), history, byte, base).0;
+        bits[usize::from(i >= 256)] -= p.log2();
+        history = (history << 8) | u16::from(byte);
+    }
+    bits
+}
+
+#[test]
 #[ignore = "paired CPU timing on pinned structured and application text"]
 fn heldout_external_online_mixed_timing() {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
