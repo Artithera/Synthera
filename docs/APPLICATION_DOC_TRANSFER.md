@@ -862,3 +862,66 @@ their digests. Two Rust 1.85.0 runs matched all 96 rows, and all
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_source_reserve -- --ignored --nocapture --test-threads=1
 ```
+
+## Cache capacity cannot be read independently of bucket layout
+
+In the source-reserve replay, the 112-slot shared component
+occasionally beat 128 slots even without a reserve. Does that hold
+when the bucket map changes? Start cold on each of four newly
+pinned 16 KiB streams and cross 112 or 128 active direct-mapped
+slots with four fixed odd multipliers: `0x9e3779b1`,
+`0x85ebca6b`, `0xc2b2ae35` and `0x27d4eb2f`. For each key,
+multiply with 32-bit wrapping, then reduce to the slot count by
+multiplying in 64 bits and taking the upper 32 bits. The first
+multiplier at 128 slots reproduces the existing open-cache scores
+bit for bit. The other maps are controls, not fitted choices.
+
+The arms share exact two-byte keys, frozen priors, 28 observations
+per slot, K=16 smoothing and prediction before update. The first
+two bytes seed context and are not scored. This continuous-stream
+test removes switching and the reserve; it does not independently
+change the number of buckets while holding their assignments fixed.
+The 112-slot condition uses 3,584 bytes of active slot payload
+versus 4,096 bytes for 128 slots; this is not a peak-RAM measurement.
+
+| Held-out stream | 112 minus 128 BPB (maps 0, 1, 2, 3) | Span across maps at 128 slots |
+| --- | --- | ---: |
+| CPAN Perl source | +0.0125, +0.0420, +0.0159, +0.0245 | 0.0626 |
+| Python inspect source | +0.0314, +0.0335, +0.0305, +0.0019 | 0.0777 |
+| ISO 639-3 JSON | −0.2669, +0.1130, −0.0405, +0.0641 | 0.6321 |
+| Linux input-event header | −0.0351, +0.2684, +0.0971, +0.1725 | 0.4888 |
+
+Positive deltas favor 128 slots. The larger cache won 13 of 16
+paired comparisons. Both cases where the reference map favored
+112 slots flipped on other maps. The span at 128 alone exceeded
+the largest same-multiplier size effect for every stream. Hit
+count favored the same capacity as BPB in all 16 comparisons;
+this is descriptive, not proof that hit count determines log loss.
+Across these inputs, apparent advantages from shrinking one
+particular bucket table are not generally robust. No map is
+selected from held-out scores; the best map differed by stream.
+There is no default change, throughput measurement or claim about
+other text domains. Further tests of replacement or mapping should
+use multiple prespecified layouts rather than one favorable map.
+
+### Reproduce the capacity and map comparison
+
+Use the two pinned fits above and copy the first 16,384 raw bytes
+of each installed file without normalization:
+
+| Input | Installed source |
+| --- | --- |
+| `hash-cpan` | `/usr/share/perl/5.40.1/CPAN.pm` |
+| `hash-inspect` | `/usr/lib/python3.13/inspect.py` |
+| `hash-iso639` | `/usr/share/iso-codes/json/iso_639-3.json` |
+| `hash-linux-input` | `/usr/include/linux/input-event-codes.h` |
+
+The four exact digests are pinned; there are no exact 64-byte
+windows shared with each other or the cached prior fit and
+evaluation inputs. Two Rust 1.85.0 runs matched all 32 rows.
+The 800 prior deterministic external rows were unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_hash_capacity -- --ignored --nocapture --test-threads=1
+```
