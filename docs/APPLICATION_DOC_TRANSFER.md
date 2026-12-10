@@ -1039,3 +1039,54 @@ score rows match. Timings themselves are not deterministic.
 SYNTHERA_HORIZON_DIR="$d" taskset -c 0 cargo test --release --locked --lib \
   heldout_external_online_hash_ways_timing -- --ignored --nocapture --test-threads=1
 ```
+
+## Avoiding slot movement did not make two-way scoring faster
+
+Can an exact two-way implementation avoid moving the 32-byte
+slots? Keep both slots stationary and mark the most recent one
+with the high bit of the first slot's cursor. The normal cursor
+uses only values 0–27, and the recency bit is cleared before using
+that cursor for a history update. No extra slot or metadata bytes
+are needed: both arms retain the same 4,096-byte cache. A separate
+parity pass compares probability bits and hit counts before
+scoring each byte and checks both slots' keys, histories, lengths
+and cursors in logical most-recent order after the update.
+
+Reused the four excerpts and both maps from the preceding timing
+probe. Compiled with release Rust 1.85.0 and pinned to the same
+Linux host CPU model (EPYC 9V74, CPU 0). Three sequential trials
+used eight alternating-order paired batches of 48 cold passes
+per arm per case. Timed work excludes verification of slot
+contents, file reads and fitting, but includes reset, scoring,
+updates and a check of the final score.
+
+| Excerpt / map | Stationary / rotation time, trial 1 | Trial 2 | Trial 3 |
+| --- | ---: | ---: | ---: |
+| MIME / 0 | 1.047 | 1.064 | 1.035 |
+| MIME / 2 | 1.076 | 1.068 | 1.061 |
+| Time-zone rules / 0 | 1.080 | 1.035 | 1.041 |
+| Time-zone rules / 2 | 1.047 | 1.028 | 1.027 |
+| Python argparse / 0 | 1.055 | 1.048 | 1.052 |
+| Python argparse / 2 | 1.058 | 1.047 | 1.035 |
+| Perl Test::More / 0 | 1.084 | 1.097 | 1.090 |
+| Perl Test::More / 2 | 1.064 | 1.065 | 1.093 |
+
+Each entry is a median of paired ratios. The stationary
+implementation took 2.7–9.7% longer across all 24 case medians,
+and was slower in 174 of the 192 individual pairs. Predictions
+and recency histories matched, so the difference comes from
+the implementation on this host, not prediction quality.
+This does not isolate which operation costs more or rule out
+other stationary implementations. Keep physical rotation in
+the reference scorer; no production change or throughput claim.
+
+### Reproduce the packed-recency check
+
+Use the pinned two-way inputs and fits above. All three trials
+matched the eight earlier two-way scores. The 848 existing
+non-timing external rows were unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" taskset -c 0 cargo test --release --locked --lib \
+  heldout_external_online_two_way_stationary_timing -- --ignored --nocapture --test-threads=1
+```

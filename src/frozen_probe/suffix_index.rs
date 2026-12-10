@@ -4430,3 +4430,133 @@ fn timeable_hash_score<const WAYS: usize>(
     }
     bits
 }
+
+fn timeable_stationary_score<const STATIONARY: bool>(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    multiplier: u32,
+) -> [f64; 2] {
+    let mut slots = [LocalPriorSlot::default(); 128];
+    let mut history = u16::from_be_bytes([data[0], data[1]]);
+    let mut bits = [0.0; 2];
+    for (i, &byte) in data[2..].iter().enumerate() {
+        let row = models.base.keys.binary_search(&history).ok();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let hash = u64::from(u32::from(history).wrapping_mul(multiplier));
+        let index = ((hash >> 26) as usize) * 2;
+        let (p, _) = if STATIONARY {
+            step_stationary(&mut slots, index, history, byte, base)
+        } else {
+            step_prior_cache::<2, 16>(&mut slots, index, history, byte, base)
+        };
+        bits[usize::from(i >= 256)] -= p.log2();
+        history = (history << 8) | u16::from(byte);
+    }
+    bits
+}
+
+fn step_stationary(
+    slots: &mut [LocalPriorSlot; 128],
+    index: usize,
+    key: u16,
+    byte: u8,
+    base: f64,
+) -> (f64, u8) {
+    // The cursor uses values 0..28. Its high bit carries the physical MRU slot.
+    const SECOND_MRU: u8 = 0x80;
+    let mru = usize::from(slots[index].next & SECOND_MRU != 0);
+    let first = index + mru;
+    let second = index + (mru ^ 1);
+    let hit_first = slots[first].len != 0 && slots[first].key == key;
+    let i = if hit_first { first } else { second };
+    let used = if slots[i].key == key { slots[i].len } else { 0 };
+    let p = slots[i].predict::<16>(key, byte, base);
+    slots[i].next &= !SECOND_MRU;
+    slots[i].observe(key, byte);
+    slots[index].next = (slots[index].next & !SECOND_MRU) | if i == index { 0 } else { SECOND_MRU };
+    (p, used)
+}
+
+fn verify_stationary(models: &PriorBudgetModels, data: &[u8], multiplier: u32) {
+    let mut canonical = [LocalPriorSlot::default(); 128];
+    let mut stationary = canonical;
+    let mut history = u16::from_be_bytes([data[0], data[1]]);
+    for &byte in &data[2..] {
+        let row = models.base.keys.binary_search(&history).ok();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let index = ((u32::from(history).wrapping_mul(multiplier) >> 26) as usize) * 2;
+        let a = step_prior_cache::<2, 16>(&mut canonical, index, history, byte, base);
+        let b = step_stationary(&mut stationary, index, history, byte, base);
+        assert_eq!((a.0.to_bits(), a.1), (b.0.to_bits(), b.1));
+        let mru = usize::from(stationary[index].next & 0x80 != 0);
+        for k in 0..2 {
+            let a = canonical[index + k];
+            let b = stationary[index + (mru ^ k)];
+            assert_eq!(
+                (a.key, a.len, a.next, a.bytes),
+                (b.key, b.len, b.next & 0x7f, b.bytes)
+            );
+        }
+        history = (history << 8) | u16::from(byte);
+    }
+}
+
+#[test]
+#[ignore = "paired CPU timing of physical slot movement versus packed recency"]
+fn heldout_external_online_two_way_stationary_timing() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    const REPS: usize = 48;
+    let empty = [LocalPriorSlot::default(); 128];
+    assert_eq!(std::mem::size_of_val(&empty), ONLINE_BUDGET);
+    for (label, sha) in HASH_WAYS_EXCERPTS {
+        let data = checked_input(root, &format!("ways-{label}"), 16_384, sha);
+        for (map, multiplier) in [(0, 0x9e37_79b1), (2, 0xc2b2_ae35)] {
+            verify_stationary(&models, &data, multiplier);
+            let rotate = || {
+                timeable_stationary_score::<false>(
+                    black_box(&models),
+                    black_box(&data),
+                    black_box(multiplier),
+                )
+            };
+            let tagged = || {
+                timeable_stationary_score::<true>(
+                    black_box(&models),
+                    black_box(&data),
+                    black_box(multiplier),
+                )
+            };
+            let expected = rotate();
+            assert_eq!(expected.map(f64::to_bits), tagged().map(f64::to_bits));
+            let n = (data.len() - 2) as f64;
+            println!(
+                "STATIONARY_SCORE,{label},{map},{:.9}",
+                expected.iter().sum::<f64>() / n
+            );
+            let measure = |arm: &dyn Fn() -> [f64; 2]| {
+                let t = Instant::now();
+                for _ in 0..REPS {
+                    assert_eq!(
+                        black_box(arm()).map(f64::to_bits),
+                        expected.map(f64::to_bits)
+                    );
+                }
+                t.elapsed().as_nanos() as f64 / (REPS as f64 * n)
+            };
+            for round in 0..8 {
+                let (a, b) = if (round + map / 2) % 2 == 0 {
+                    (measure(&rotate), measure(&tagged))
+                } else {
+                    let b = measure(&tagged);
+                    (measure(&rotate), b)
+                };
+                println!(
+                    "STATIONARY_PAIR,{label},{map},{round},{a:.4},{b:.4},{:.8}",
+                    b / a
+                );
+            }
+        }
+    }
+}
