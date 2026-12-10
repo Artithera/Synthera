@@ -3443,6 +3443,46 @@ fn heldout_external_online_locale_expiring_gate() {
     }
 }
 
+const NONCATALOG_EXCERPTS: [(&str, &str); 4] = [
+    (
+        "perl-pod",
+        "03263fb8025717e15525d5eb8372de0c68b2d430610a39d6bbb109e776a8c0df",
+    ),
+    (
+        "libpsl-html",
+        "44a25c3cb296863bada64f7d645eedb8f4db0dd8fa64596bd283203ad8eb28bc",
+    ),
+    (
+        "tcl-clock",
+        "935f761dd406bdda5fc97791ece5f6ea4cfe7d1fc2dd6dfe63852d86da4da162",
+    ),
+    (
+        "tz-table",
+        "931431a1f273b71fb5f3165c27ce4c8d4fb5795515071b768fed9b7bcb9fad39",
+    ),
+];
+
+#[test]
+#[ignore = "test the open 4 KiB cache on pinned inputs outside translation catalogs"]
+fn heldout_external_online_noncatalog_open_gate() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (label, sha) in NONCATALOG_EXCERPTS {
+        let data = checked_input(root, &format!("plain-{label}"), 16_384, sha);
+        assert!(data.windows(64).all(|w| !seen.contains(w)), "{label}");
+        compare_open_gate(&models, &data, "noncatalog", label);
+    }
+}
+
 #[test]
 #[ignore = "paired CPU timing on pinned structured and application text"]
 fn heldout_external_online_mixed_timing() {

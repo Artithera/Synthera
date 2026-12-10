@@ -615,3 +615,58 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 ```
 
 All 16 score rows reproduced in two Rust 1.85.0 runs.
+
+## Open admission also helps on four non-catalog streams
+
+This checks whether the effect survives outside translated message
+catalogs. Four fresh, mostly ASCII inputs cover prose with POD
+markup, HTML API documentation, Tcl source and geographic time-zone
+tabular data. They use the same frozen probabilities and two-byte
+history, one-way hash, 128 slots of 32 bytes, 28 observations and
+16-count smoothing. The only difference between the online arms is
+whether an observation must pass the frozen row gate. Both caches
+start empty and predict before updating. No speed comparison was run.
+
+| Stream | Frozen BPB | Gated BPB | Open BPB | Old gate coverage | Gain on originally excluded | Gain on originally eligible |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Perl POD | 4.5253 | 4.1317 | 4.0449 | 70.3% | +0.2051 | −0.1183 |
+| libpsl HTML | 6.0260 | 5.1536 | 4.5866 | 43.1% | +0.9397 | −0.3728 |
+| Tcl clock source | 5.7152 | 4.5007 | 3.9617 | 59.4% | +0.6787 | −0.1398 |
+| tz database | 7.0895 | 6.5760 | 6.3326 | 36.8% | +0.4818 | −0.2384 |
+
+Gains are divided by all stream bytes, not the number of bytes in
+each class. The open cache won on all four, by 0.087–0.567 BPB, even
+though previously eligible predictions lost ground on every stream.
+The ordering of gains does not match the ordering of old gate
+coverage: the time-zone table has the lowest coverage, but not the
+largest gain. These are four offline technical excerpts, not
+general prose, independent evidence for multilingual behavior or
+end-to-end model results. A next step is a matched chronological
+test that measures how much a preceding domain helps or hurts the
+same target bytes. Production is unchanged.
+
+### Reproduce the non-catalog check
+
+Keep the two SHA-pinned fit files described above. Copy the first
+16,384 raw bytes, without rendering or normalization, from each
+already installed file to its named input in `$d`:
+
+| Input | Installed source |
+| --- | --- |
+| `plain-perl-pod` | `/usr/share/perl/5.40.1/Pod/Simple/Subclassing.pod` |
+| `plain-libpsl-html` | `/usr/share/gtk-doc/html/libpsl/libpsl-Public-Suffix-List-functions.html` |
+| `plain-tcl-clock` | `/usr/share/tcltk/tcl8.6/clock.tcl` |
+| `plain-tz-table` | `/usr/share/zoneinfo/zone1970.tab` |
+
+The probe verifies each exact input digest and no new stream shares
+any exact contiguous 64-byte window with either fit. The four new
+inputs do not share such windows with one another. The Tcl input
+has four matching 64-byte windows counted across three earlier
+evaluation files; these are not fit-to-evaluation overlaps.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_noncatalog_open_gate -- --ignored --nocapture --test-threads=1
+```
+
+All four score rows reproduced in two Rust 1.85.0 runs.
