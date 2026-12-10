@@ -4226,3 +4226,74 @@ fn score_source_reserve(
     }
     (bits, extra_bits, hits)
 }
+
+#[test]
+#[ignore = "held-out open-cache capacity crossed with four prespecified index maps"]
+fn heldout_external_online_hash_capacity() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    const INPUTS: [(&str, &str); 4] = [
+        (
+            "cpan",
+            "f9a9130438a57f0b53461b8365a9242f6cb333d65998a18a41dd77578eed5d48",
+        ),
+        (
+            "inspect",
+            "73b11c89eb591efa6b81795e031d1eff058384b73f9b8ab86531666682430d6f",
+        ),
+        (
+            "linux-input",
+            "ac642a3ec394be631994d38073afef3f31ddb28045d0f2c86745020d46c89cf8",
+        ),
+        (
+            "iso639",
+            "c27b40627e20afefe33fdb75dab1d75989313c14253d601de4632ca943dcaabf",
+        ),
+    ];
+    const MAPS: [u32; 4] = [0x9e37_79b1, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2f];
+    for (label, sha) in INPUTS {
+        let data = checked_input(root, &format!("hash-{label}"), 16_384, sha);
+        let mut reference = [LocalPriorSlot::default(); 128];
+        let reference_bits = score_open_carry(&models, &data, &mut reference);
+        for (map, &multiplier) in MAPS.iter().enumerate() {
+            for capacity in [112, 128] {
+                let mut slots = [LocalPriorSlot::default(); 128];
+                let (bits, hits, conflicts) =
+                    score_hash_capacity(&models, &data, &mut slots[..capacity], multiplier);
+                if map == 0 && capacity == 128 {
+                    assert_eq!(bits, reference_bits);
+                }
+                println!(
+                    "HASH_CAPACITY,{label},{map},{capacity},{:.9},{:.9},{hits},{conflicts}",
+                    bits.iter().sum::<f64>() / (data.len() - 2) as f64,
+                    bits[0] / 256.0,
+                );
+            }
+        }
+    }
+}
+
+fn score_hash_capacity(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    slots: &mut [LocalPriorSlot],
+    multiplier: u32,
+) -> ([f64; 2], usize, usize) {
+    let mut history = u16::from_be_bytes([data[0], data[1]]);
+    let mut bits = [0.0; 2];
+    let (mut hits, mut conflicts) = (0, 0);
+    for (i, &byte) in data[2..].iter().enumerate() {
+        let row = models.base.keys.binary_search(&history).ok();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let hash = u64::from(u32::from(history).wrapping_mul(multiplier));
+        let index = ((hash * slots.len() as u64) >> 32) as usize;
+        let occupied = slots[index].len != 0;
+        let (p, n) = step_prior_cache::<1, 16>(slots, index, history, byte, base);
+        hits += usize::from(n != 0);
+        conflicts += usize::from(occupied && n == 0);
+        bits[usize::from(i >= 256)] -= p.log2();
+        history = (history << 8) | u16::from(byte);
+    }
+    (bits, hits, conflicts)
+}
