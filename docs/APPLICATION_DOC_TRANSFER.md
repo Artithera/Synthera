@@ -985,3 +985,57 @@ rows. The 832 earlier deterministic external rows were unchanged.
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_hash_ways -- --ignored --nocapture --test-threads=1
 ```
+
+## CPU cost of the second slot
+
+Time the one-way and two-way open scorers on the same four pinned
+excerpts from the comparison above. Use the original map (0)
+and the third prespecified map (2), 128 slots of 32 bytes each,
+and the same frozen prior, hash, exact matching, smoothing, and
+recency rule. The timing kernel omits counts of hits and evictions;
+its two loss sums must exactly match the instrumented scorer before
+timing. Each pass begins with an empty cache, and every timed
+pass checks the score. Time includes cache reset, scoring and
+updates; it excludes reading the input and fitting. The denominator
+is 16,382 scored bytes per pass.
+
+Use release Rust 1.85.0 on one pinned logical CPU (CPU 0 of an
+AMD EPYC 9V74, Linux cloud). Run two sequential trials; each uses
+eight alternating-order paired batches of 32 passes per arm for
+every excerpt and map. The median of pairwise two-way / one-way
+times is the reported ratio. This measures host-specific
+sequential scoring time, not whole-model throughput.
+
+| Held-out excerpt / map | BPB improvement | Trial 1 time ratio | Trial 2 time ratio |
+| --- | ---: | ---: | ---: |
+| MIME XML / 0 | 0.4329 | 1.116 | 1.140 |
+| MIME XML / 2 | 0.4185 | 1.121 | 1.175 |
+| Time-zone rules / 0 | 0.3233 | 1.093 | 1.100 |
+| Time-zone rules / 2 | 0.8271 | 1.139 | 1.142 |
+| Python argparse / 0 | 0.1047 | 1.126 | 1.088 |
+| Python argparse / 2 | 0.0790 | 1.081 | 1.067 |
+| Perl Test::More / 0 | 0.0737 | 1.093 | 1.144 |
+| Perl Test::More / 2 | 0.0587 | 1.092 | 1.096 |
+
+Two-way scoring was 6.7–17.5% slower by these medians and took
+longer in 123 of 128 individual pairs. Individual batches were
+noisier (ratios 0.79–2.25), so do not read small differences
+between cases as settled. Saving about 0.83 BPB on time-zone
+map 2 cost about 14% here; saving about 0.06 BPB on Perl map 2
+cost about 9–10%. The extra cost is for the complete scoring
+path, not a measured attribution to the lookup, the recency
+swap, or the additional hits. No default changed. An informative
+follow-up would isolate recency bookkeeping without altering
+the two-way predictions.
+
+### Reproduce the paired timing
+
+Reuse the four pinned files and fits from the two-way check.
+Scores repeated across both measurements and match the earlier
+instrumented comparison; all 848 older deterministic external
+score rows match. Timings themselves are not deterministic.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" taskset -c 0 cargo test --release --locked --lib \
+  heldout_external_online_hash_ways_timing -- --ignored --nocapture --test-threads=1
+```

@@ -4299,32 +4299,33 @@ fn score_hash_ways<const WAYS: usize>(
     (bits, hits, conflicts)
 }
 
+const HASH_WAYS_EXCERPTS: [(&str, &str); 4] = [
+    (
+        "mime",
+        "a4a63d0cb68824bef0c0d61628ca55d2c0d3535a2947f1d06f932956adeeb302",
+    ),
+    (
+        "tzrules",
+        "bd5cd087565497b3ac5a9bfaf4e92edfeb4af7de723ced09e48fbec531e3d533",
+    ),
+    (
+        "argparse",
+        "ea46366b194198840d9e9e5bc0f90bd0df2dd60762e6ab47c3e3bdf61455b6e8",
+    ),
+    (
+        "perltest",
+        "5eb522920e4ee9b2f8d06fbfb213081c042e2f4ac8ea6e6e126fa96d59360f4f",
+    ),
+];
+
 #[test]
 #[ignore = "held-out open-cache layout sensitivity at two ways and equal payload"]
 fn heldout_external_online_hash_ways() {
     let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
     let root = Path::new(&root);
     let models = prior_budget_models(root);
-    const INPUTS: [(&str, &str); 4] = [
-        (
-            "mime",
-            "a4a63d0cb68824bef0c0d61628ca55d2c0d3535a2947f1d06f932956adeeb302",
-        ),
-        (
-            "tzrules",
-            "bd5cd087565497b3ac5a9bfaf4e92edfeb4af7de723ced09e48fbec531e3d533",
-        ),
-        (
-            "argparse",
-            "ea46366b194198840d9e9e5bc0f90bd0df2dd60762e6ab47c3e3bdf61455b6e8",
-        ),
-        (
-            "perltest",
-            "5eb522920e4ee9b2f8d06fbfb213081c042e2f4ac8ea6e6e126fa96d59360f4f",
-        ),
-    ];
     const MAPS: [u32; 4] = [0x9e37_79b1, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2f];
-    for (label, sha) in INPUTS {
+    for (label, sha) in HASH_WAYS_EXCERPTS {
         let data = checked_input(root, &format!("ways-{label}"), 16_384, sha);
         for (map, &multiplier) in MAPS.iter().enumerate() {
             let mut direct = [LocalPriorSlot::default(); 128];
@@ -4343,4 +4344,89 @@ fn heldout_external_online_hash_ways() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "paired CPU time for one-way and two-way open scoring at 4 KiB"]
+fn heldout_external_online_hash_ways_timing() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    const REPS: usize = 32;
+    for (label, sha) in HASH_WAYS_EXCERPTS {
+        let bytes = checked_input(root, &format!("ways-{label}"), 16_384, sha);
+        for (map, multiplier) in [(0, 0x9e37_79b1), (2, 0xc2b2_ae35)] {
+            let d = timeable_hash_score::<1>(&models, &bytes, multiplier);
+            let p = timeable_hash_score::<2>(&models, &bytes, multiplier);
+            let mut slots = [LocalPriorSlot::default(); 128];
+            assert_eq!(
+                d,
+                score_hash_ways::<1>(&models, &bytes, &mut slots, multiplier).0
+            );
+            slots.fill(LocalPriorSlot::default());
+            assert_eq!(
+                p,
+                score_hash_ways::<2>(&models, &bytes, &mut slots, multiplier).0
+            );
+            let n = (bytes.len() - 2) as f64;
+            println!(
+                "WAYS_TIMING_SCORE,{label},{map},{:.9},{:.9}",
+                d.iter().sum::<f64>() / n,
+                p.iter().sum::<f64>() / n
+            );
+            let direct = || {
+                timeable_hash_score::<1>(
+                    black_box(&models),
+                    black_box(&bytes),
+                    black_box(multiplier),
+                )
+            };
+            let paired = || {
+                timeable_hash_score::<2>(
+                    black_box(&models),
+                    black_box(&bytes),
+                    black_box(multiplier),
+                )
+            };
+            let measure = |score: [f64; 2], arm: &dyn Fn() -> [f64; 2]| {
+                let t = Instant::now();
+                for _ in 0..REPS {
+                    assert_eq!(black_box(arm()), score);
+                }
+                t.elapsed().as_nanos() as f64 / (REPS as f64 * n)
+            };
+            for round in 0..8 {
+                let (a, b) = if (round + map / 2) % 2 == 0 {
+                    (measure(d, &direct), measure(p, &paired))
+                } else {
+                    let b = measure(p, &paired);
+                    (measure(d, &direct), b)
+                };
+                println!(
+                    "WAYS_TIMING_PAIR,{label},{map},{round},{a:.4},{b:.4},{:.8}",
+                    b / a
+                );
+            }
+        }
+    }
+}
+
+fn timeable_hash_score<const WAYS: usize>(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    multiplier: u32,
+) -> [f64; 2] {
+    let mut slots = [LocalPriorSlot::default(); 128];
+    let mut history = u16::from_be_bytes([data[0], data[1]]);
+    let mut bits = [0.0; 2];
+    for (i, &byte) in data[2..].iter().enumerate() {
+        let row = models.base.keys.binary_search(&history).ok();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let hash = u64::from(u32::from(history).wrapping_mul(multiplier));
+        let index = (((hash * (slots.len() / WAYS) as u64) >> 32) as usize) * WAYS;
+        let (p, _) = step_prior_cache::<WAYS, 16>(&mut slots, index, history, byte, base);
+        bits[usize::from(i >= 256)] -= p.log2();
+        history = (history << 8) | u16::from(byte);
+    }
+    bits
 }
