@@ -545,3 +545,73 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 ```
 
 Twelve output rows reproduced exactly in two Rust 1.85.0 runs.
+
+## Expiring protection recovers most of the lost gain, not a new default
+
+This test protects eligible residents only until the next fixed
+512-byte boundary. An eligible observation grants protection again;
+a boundary clears just a high bit in each slot's observation count,
+not the key, count, ring position or contents. An eligible key can
+always replace a resident. A formerly excluded key can replace any
+unprotected resident, using the unchanged frozen fallback on misses.
+The rule was fixed before scoring. All arms keep 128 one-way slots,
+a 4096-byte payload, a 28-byte history and the same hash and smoothing.
+The sweep adds work, so this is not a speed measurement.
+
+The four new GIMP message excerpts are a fresh check alongside the
+12 preceding samples. Gains below are relative to open admission,
+use the whole-stream byte count as denominator, and are partitioned
+by whether a prediction passed the original frozen gate.
+
+| Catalog / locale | Open BPB | Strict BPB | Expiring BPB | Gain on originally eligible | Gain on originally excluded |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blender de | 4.8057 | 5.0842 | 4.8322 | +0.1027 | -0.1292 |
+| Blender es | 4.1655 | 4.2556 | 4.1523 | +0.1236 | -0.1105 |
+| Blender ja | 8.5370 | 9.4768 | 8.5364 | +0.0042 | -0.0036 |
+| Blender ru | 7.4612 | 8.7184 | 7.5000 | +0.0150 | -0.0538 |
+| GIMP de | 4.6900 | 4.8723 | 4.6700 | +0.1022 | -0.0821 |
+| GIMP es | 4.2695 | 4.3350 | 4.2626 | +0.1098 | -0.1029 |
+| GIMP ja | 9.7529 | 11.1419 | 9.7556 | +0.0612 | -0.0639 |
+| GIMP ru | 7.5918 | 8.5718 | 7.6050 | +0.0170 | -0.0302 |
+| GTK de | 5.0616 | 5.1848 | 5.0782 | +0.0869 | -0.1035 |
+| GTK es | 4.6483 | 4.7267 | 4.6639 | +0.1115 | -0.1272 |
+| GTK ja | 10.5278 | 11.9120 | 10.5847 | +0.0167 | -0.0736 |
+| GTK ru | 8.0035 | 9.1832 | 8.0681 | +0.0073 | -0.0719 |
+| Inkscape de | 5.1144 | 5.3224 | 5.1178 | +0.1416 | -0.1449 |
+| Inkscape es | 4.5161 | 4.7179 | 4.5709 | +0.1371 | -0.1920 |
+| Inkscape ja | 9.7110 | 11.6304 | 9.7619 | +0.0392 | -0.0902 |
+| Inkscape ru | 7.7286 | 9.8652 | 7.7377 | +0.0473 | -0.0564 |
+
+Expiring protection improved prediction loss over strict protection
+on all 16 streams and brought every result within 0.065 BPB of open
+admission. It helped originally eligible positions on all 16, but
+hurt originally excluded positions on all 16. Overall it beat open
+admission on only four, by at most 0.0201 BPB. That includes German
+and Spanish in the fresh GIMP catalog but not Russian or Japanese.
+This bounded time preference reduces, but does not eliminate, the
+tradeoff. It does not justify a new default or tuning the epoch on
+these samples; next compare unrestricted learning on independently
+sourced non-catalog text or under a controlled, chronological domain
+shift. Nothing in production changed.
+
+### Reproduce with GIMP messages
+
+Keep all previous pinned inputs. Use the same offline extraction
+for `gimp30.mo`, 2,340 common single-line keys, and 16,384-byte
+excerpts named `gimp-{de,es,ja,ru}`. No new input shares a 64-byte
+window with either fit, prior external inputs or another new input.
+This does not exclude shorter or semantic overlap.
+
+| Locale | SHA-256 of `/usr/share/locale/<locale>/LC_MESSAGES/gimp30.mo` |
+| --- | --- |
+| de | `7c1e77e015a2c12f39b42f41e926cd027e1e0e6cf65fa6cec6f541540ba328b1` |
+| es | `a0884812dedf7857e911e29f9f498efddbf47336d86fe155720b825664a1c5d0` |
+| ja | `86b39c014aec2512531be62a52bc0249afedda119b7b040c672b3c0f3b5f1e99` |
+| ru | `472d1160727b4b0ec25126698457a805509919b4cd0188e7fadeef802e47d9e6` |
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_locale_expiring_gate -- --ignored --nocapture --test-threads=1
+```
+
+All 16 score rows reproduced in two Rust 1.85.0 runs.
