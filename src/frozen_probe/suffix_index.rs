@@ -3163,10 +3163,10 @@ fn heldout_external_online_locale_open_gate() {
 }
 
 fn compare_open_gate(models: &PriorBudgetModels, data: &[u8], cohort: &str, label: &str) {
-    compare_cache_admission::<false>(models, data, cohort, label);
+    compare_cache_admission::<false, false>(models, data, cohort, label);
 }
 
-fn compare_cache_admission<const PROTECT: bool>(
+fn compare_cache_admission<const PROTECT: bool, const EXPIRE: bool>(
     models: &PriorBudgetModels,
     data: &[u8],
     cohort: &str,
@@ -3175,6 +3175,10 @@ fn compare_cache_admission<const PROTECT: bool>(
     let mut gated = [LocalPriorSlot::default(); 128];
     let mut open = gated;
     let mut protected = gated;
+    let mut leased = gated;
+    assert_eq!(std::mem::size_of_val(&leased), ONLINE_BUDGET);
+    let (mut leased_bits, mut leased_rejects) = (0.0, 0);
+    let mut leased_gain = [0.0; 2];
     assert_eq!(std::mem::size_of_val(&protected), ONLINE_BUDGET);
     let (mut protected_bits, mut rejects) = (0.0, 0);
     assert_eq!(std::mem::size_of_val(&gated), ONLINE_BUDGET);
@@ -3225,6 +3229,19 @@ fn compare_cache_admission<const PROTECT: bool>(
             }
             protected_bits -= p.log2();
         }
+        if EXPIRE {
+            if i % 512 == 0 {
+                expire_prior_leases(&mut leased);
+            }
+            let (p, rejected) = if i >= 2 {
+                step_leased_prior(&mut leased[slot], history, byte, base, gate)
+            } else {
+                (base, false)
+            };
+            leased_bits -= p.log2();
+            leased_rejects += usize::from(rejected);
+            leased_gain[usize::from(gate)] += p.log2() - new.log2();
+        }
         let bits = [base, old, new].map(|p| -p.log2());
         for (total, value) in totals.iter_mut().zip(bits) {
             *total += value;
@@ -3249,6 +3266,17 @@ fn compare_cache_admission<const PROTECT: bool>(
     let [frozen, gated, open] = totals.map(|v| v / n);
     let [new_gain, old_gain] = loss_gain.map(|v| v / n);
     assert!((new_gain + old_gain - (gated - open)).abs() < 1e-10);
+    if EXPIRE {
+        let leased = leased_bits / n;
+        let [gain_new, gain_old] = leased_gain.map(|v| v / n);
+        assert!((gain_new + gain_old - (open - leased)).abs() < 1e-10);
+        println!(
+            "LOCALE_EXPIRING_GATE,{cohort},{label},{},{gated:.9},{open:.9},{:.9},{leased:.9},{rejects},{leased_rejects},{gain_old:.9},{gain_new:.9}",
+            data.len(),
+            protected_bits / n,
+        );
+        return;
+    }
     if PROTECT {
         let protected = protected_bits / n;
         println!(
@@ -3304,7 +3332,113 @@ fn heldout_external_online_locale_protected_gate() {
         for (label, sha) in inputs {
             let data = checked_input(root, &format!("{cohort}-{label}"), n, sha);
             assert!(data.windows(64).all(|w| !seen.contains(w)), "{label}");
-            compare_cache_admission::<true>(&models, &data, cohort, label);
+            compare_cache_admission::<true, false>(&models, &data, cohort, label);
+        }
+    }
+}
+
+// The observation count is at most 28, so its high bit can carry a lease.
+const PRIOR_LEASE: u8 = 0x80;
+
+fn expire_prior_leases(cache: &mut [LocalPriorSlot]) {
+    for slot in cache {
+        slot.len &= !PRIOR_LEASE;
+    }
+}
+
+fn step_leased_prior(
+    slot: &mut LocalPriorSlot,
+    key: u16,
+    byte: u8,
+    base: f64,
+    eligible: bool,
+) -> (f64, bool) {
+    if !eligible && slot.key != key && slot.len & PRIOR_LEASE != 0 {
+        return (base, true);
+    }
+    slot.len &= !PRIOR_LEASE;
+    let p = step_prior_cache::<1, 16>(std::slice::from_mut(slot), 0, key, byte, base).0;
+    if eligible {
+        slot.len |= PRIOR_LEASE;
+    }
+    (p, false)
+}
+
+#[test]
+fn prior_lease_expires_without_resetting_counts() {
+    let mut slot = LocalPriorSlot::default();
+    let base = 0.25;
+    assert_eq!(
+        step_leased_prior(&mut slot, 2, 5, base, true),
+        (base, false)
+    );
+    assert_eq!(
+        step_leased_prior(&mut slot, 3, 7, base, false),
+        (base, true)
+    );
+    expire_prior_leases(std::slice::from_mut(&mut slot));
+    assert_eq!(slot.predict::<16>(2, 5, base), 5.0 / 17.0);
+    assert_eq!(
+        step_leased_prior(&mut slot, 3, 7, base, false),
+        (base, false)
+    );
+    assert_eq!(
+        step_leased_prior(&mut slot, 3, 7, base, false),
+        (5.0 / 17.0, false)
+    );
+    assert_eq!(
+        step_leased_prior(&mut slot, 2, 5, base, true),
+        (base, false)
+    );
+    assert_eq!(
+        step_leased_prior(&mut slot, 4, 5, base, true),
+        (base, false)
+    );
+}
+
+const GIMP_LOCALES: [(&str, &str); 4] = [
+    (
+        "de",
+        "5badea3e136f09897bda0572438b06fec7d5e6ba17c3be22deffc95c2d22ac84",
+    ),
+    (
+        "es",
+        "52730e125defabbd6501fbe57bcc7f4710a15e4e2e3b45b0e4434661deb044c4",
+    ),
+    (
+        "ru",
+        "9263a0f26430523c23a6699a9b92ca5ee52c61a02fae4083d65c0ff34716cd9f",
+    ),
+    (
+        "ja",
+        "04195c70103ad374e603c93b9fa0564802625bc6b256bdf3752fe3973a25c703",
+    ),
+];
+
+#[test]
+#[ignore = "test a fixed 512-byte protection epoch on pinned translated messages"]
+fn heldout_external_online_locale_expiring_gate() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    let fit = backoff_fit(root);
+    let fit_rust = checked_input(
+        root,
+        "fit_rust",
+        32_768,
+        "d28858291b91747d79114e1140618e5073b9d797829e891ba50f00e76b25b903",
+    );
+    let seen: std::collections::BTreeSet<_> = fit.windows(64).chain(fit_rust.windows(64)).collect();
+    for (cohort, n, inputs) in [
+        ("locale", 32_768, INKSCAPE_LOCALES),
+        ("gtk", 16_384, GTK_LOCALES),
+        ("blender", 16_384, BLENDER_LOCALES),
+        ("gimp", 16_384, GIMP_LOCALES),
+    ] {
+        for (label, sha) in inputs {
+            let data = checked_input(root, &format!("{cohort}-{label}"), n, sha);
+            assert!(data.windows(64).all(|w| !seen.contains(w)), "{label}");
+            compare_cache_admission::<true, true>(&models, &data, cohort, label);
         }
     }
 }
