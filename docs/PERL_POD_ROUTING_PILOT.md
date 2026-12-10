@@ -173,3 +173,71 @@ little-endian f32 logits starting at byte offset 44 and take their
 softmax. For each input file, average negative log-base-2 probability
 of its bytes. Use stable log-sum-exp and do not fit the bias to the
 test files. The split audit passed for both holdout directories.
+
+## Match the training CPU budget instead of the pass count
+
+The previous scoring comparison held training bytes constant. To test
+whether four active groups can use their stronger context contribution
+under an equal CPU ceiling, compare one and four active groups from
+the same initial checkpoints, with the same fit sources and rate.
+Train one pass per CLI invocation on one pinned AMD EPYC 9V74 Linux
+CPU, alternating arm order per round within each seed. Budget summed
+child user plus system time including startup and checkpoint writes
+but not evaluation. Preselect the last whole-pass checkpoint below
+each of 10 and 20 CPU seconds, and separately the first above it,
+without looking at any held-out scores.
+
+| CPU ceiling | Held-out file pair | One active BPB | Four active BPB |
+| ---: | --- | ---: | ---: |
+| 10 s | Original: localization and POD | 4.889 | 5.019 |
+| 10 s | Follow-up: diagnostics and MakeMaker | 4.921 | 5.087 |
+| 10 s | New: CPAN metadata and Test tutorial | 4.975 | 5.139 |
+| 20 s | Original: localization and POD | 4.688 | 4.923 |
+| 20 s | Follow-up: diagnostics and MakeMaker | 4.715 | 4.957 |
+| 20 s | New: CPAN metadata and Test tutorial | 4.774 | 5.005 |
+
+Cells average two files × three seeds. One active wins every paired
+seed/file comparison at each ceiling (18 per ceiling), including the two
+new files where its mean advantage is 0.164 BPB at 10 s and 0.231 at 20 s.
+Within 10 s one active finishes 16–17 passes versus 4–5 for four active;
+within 20 s it finishes 33–35 versus 9–10. Actual 20 s selections used
+19.829–19.876 CPU s for one active and 18.038–19.217 s for four.
+Granting four active its first checkpoint **above** each ceiling while
+keeping one active at or below it still favors one active on every pair.
+The first-order reference remains stronger on both new files (4.18035
+and 4.10002 BPB, respectively). Equal time is not equal data exposure:
+the sparse arm could replay the same fit text more times. The outcome
+does not show how these budgets compare on larger or more varied fits,
+locate a crossover, or favor a new default.
+
+### Reproduce the CPU ceiling comparison
+
+Use the same fit inputs and initial checkpoints above, preserving the
+source bytes and initial configuration. Add these new held-out inputs:
+
+```bash
+mkdir cpu-holdout
+cp "$P/CPAN/Meta/History/Meta_1_4.pod" cpu-holdout/cpan-meta.pod
+cp "$P/Test/Tutorial.pod" cpu-holdout/test-tutorial.pod
+"$S" audit-split --train fit --eval cpu-holdout --check-passages
+for f in cpu-holdout/*; do "$B" "$f" fit/*; done
+```
+
+```text
+6b457c1b37931aee93231c7e195b49a30bfe2fd6b209a83b6800a0673ab5a528  cpu-holdout/cpan-meta.pod
+c75ca5da3e428bc9ffd1a520d559cde2762dd275244be7924d2b819d30fe8c89  cpu-holdout/test-tutorial.pod
+```
+
+For each seed, run rounds of `synthera train --model PREVIOUS --data fit
+--epochs 1 --lr 0.04 --out NEXT` for active counts 1 and 4, in that order
+on odd rounds and reversed on even rounds. Pin both to the same CPU.
+Take the difference in child user plus system CPU time immediately
+before and after each synchronous invocation, for example with POSIX
+`getrusage(RUSAGE_CHILDREN)`. Sum separately per seed and arm, and stop
+each arm after its first checkpoint above 20 s. On this host the measured
+cap selected different epochs by seed, so pick by measured time, not
+the reported pass counts. Evaluate each selected checkpoint with
+`synthera eval --model MODEL --data FILE --cache-groups 4`, one file per
+invocation, no adaptation, and compare fresh-session BPB. No training
+or evaluation files were shared across the split; the optional
+passage check also passed on both new files.
