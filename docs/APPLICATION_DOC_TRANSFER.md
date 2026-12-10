@@ -670,3 +670,61 @@ SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
 ```
 
 All four score rows reproduced in two Rust 1.85.0 runs.
+
+## Keep cache state for a continuation, not necessarily a new source
+
+The open 4 KiB cache learns on every available two-byte history.
+Does a warm cache still help when the preceding source changes?
+This is a matched comparison on eight **previously used** 16 KiB
+excerpts: the four GIMP catalogs and the four non-catalog files.
+For each target, score its second 8 KiB after warming the cache on
+the first 8 KiB of each of the eight sources, or after starting from
+an empty cache. All nine arms seed the two-byte history with the
+target's own first two bytes, which are unscored and do not update
+the cache. This isolates carried counts from any change in the
+incoming context. Fits, hash, 28-item histories, smoothing and
+prediction-before-update remain fixed.
+
+| Same-source target | First 256 scored bytes | Remaining 7,934 bytes | All 8,190 bytes |
+| --- | ---: | ---: | ---: |
+| gimp-de | -0.23992 | -0.01364 | -0.02072 |
+| gimp-es | -0.13880 | -0.01520 | -0.01907 |
+| gimp-ja | -2.65338 | -0.03706 | -0.11884 |
+| gimp-ru | -3.69463 | -0.09589 | -0.20838 |
+| plain-libpsl-html | -1.17274 | -0.03134 | -0.06702 |
+| plain-perl-pod | -0.20420 | -0.00730 | -0.01346 |
+| plain-tcl-clock | +0.02914 | -0.00033 | +0.00059 |
+| plain-tz-table | -0.27354 | -0.00439 | -0.01280 |
+
+Values are warm minus cold BPB, so negative is better. Same-source
+carry helped seven of eight whole targets (median 0.020 BPB gain),
+and most of the benefit per byte was near the start. Carrying from a
+different source raised whole-target loss in 45 of 56 ordered pairs,
+lowered it in two and tied to nine decimal places in nine. The median
+penalty was 0.00015 BPB and the largest 0.00831 BPB. For the first
+256 scored bytes, mismatched carry ranged from a gain of 0.0367 BPB
+to a penalty of 0.0709 BPB. In the 32 pairs crossing between the two
+source groups (GIMP catalogs and non-catalog), carry raised loss in
+24 and tied in eight. The pairs reuse targets and prefixes: counts
+describe the test grid, not independent evidence or a population
+effect.
+
+This supports preserving learned counts for a known continuation
+on these samples. When a source boundary is known, resetting avoids
+the measured small carry penalty on most mismatched pairs, but the
+benchmark does not validate an automatic boundary detector, a reset
+default, a reward from full-model training or an optimal memory size.
+A useful next test is an independently held-out recurring-source
+sequence in which resets can also discard still-useful observations.
+No production code changed.
+
+### Reproduce the matched carry probe
+
+Use the same pinned GIMP and non-catalog inputs and both fits
+described above. All 64 ordered warm/cold comparison rows matched
+in two Rust 1.85.0 runs.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_open_carry -- --ignored --nocapture --test-threads=1
+```
