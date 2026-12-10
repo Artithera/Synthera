@@ -4,11 +4,11 @@ use std::{
     collections::{HashMap, VecDeque},
     env,
     fs::File,
-    io::Read,
+    io::{self, Read},
     mem::size_of,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
-use synthera::{LazyModel, Model, Result};
+use synthera::{train::corpus_files, LazyModel, Model, Result};
 
 const BYTES: usize = 256;
 const START: usize = BYTES;
@@ -102,7 +102,15 @@ impl Bigram {
             + self.counts.iter().map(CountRow::heap_bytes).sum::<usize>()
     }
 
+    #[cfg(test)]
     fn evaluate(&self, stream: impl Read) -> Result<(u64, f64, f64)> {
+        self.evaluate_streams([Ok(stream)])
+    }
+
+    fn evaluate_streams(
+        &self,
+        streams: impl IntoIterator<Item = io::Result<impl Read>>,
+    ) -> Result<(u64, f64, f64)> {
         let mut best = [0; BYTES + 1];
         for (previous, winner) in best.iter_mut().enumerate() {
             for byte in 1..BYTES {
@@ -112,12 +120,14 @@ impl Bigram {
             }
         }
         let (mut bytes, mut bits, mut hits) = (0, 0.0, 0);
-        visit(stream, |previous, byte| {
-            bytes += 1;
-            bits -= self.probability(previous, byte).log2();
-            hits += u64::from(best[previous] == byte);
-            Ok(())
-        })?;
+        for stream in streams {
+            visit(stream?, |previous, byte| {
+                bytes += 1;
+                bits -= self.probability(previous, byte).log2();
+                hits += u64::from(best[previous] == byte);
+                Ok(())
+            })?;
+        }
         if bytes == 0 {
             return Err("held-out input is empty".into());
         }
@@ -710,8 +720,28 @@ fn run_online_blends(mut args: impl Iterator<Item = PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn run_frozen(held_out: &Path, inputs: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let test = corpus_files(&held_out.canonicalize()?)?
+        .into_iter()
+        .map(|file| file.canonicalize())
+        .collect::<io::Result<Vec<_>>>()?;
+    let excluded: Vec<_> = test.iter().map(PathBuf::as_path).collect();
+    let mut fit = Vec::new();
+    for input in inputs {
+        fit.extend(corpus_files(&input.canonicalize()?)?);
+    }
+    let model = fit_files(fit.into_iter(), &excluded)?;
+    let (bytes, bpb, accuracy) = model.evaluate_streams(test.iter().map(File::open))?;
+    println!(
+        "first-order held-out: train_bytes={} bytes={bytes} bpb={bpb:.5} next_byte_accuracy={accuracy:.4} table_heap_bytes={}",
+        model.total, model.table_heap_bytes()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let usage = "usage: byte_bigram <held-out-file> <training-file> [more training files]";
+    let usage =
+        "usage: byte_bigram <held-out-file-or-directory> <training-file-or-directory> [...]";
     let mut args = env::args_os().skip(1).map(PathBuf::from);
     let first = args.next().ok_or(usage)?;
     if first.as_os_str() == "--mix" {
@@ -746,14 +776,7 @@ fn main() -> Result<()> {
     if first.as_os_str() == "--recent-order2" {
         return run_recent_pairs(args);
     }
-    let held_out = first.canonicalize()?;
-    let model = fit_files(args, &[&held_out])?;
-    let (bytes, bpb, accuracy) = model.evaluate(File::open(held_out)?)?;
-    println!(
-        "first-order held-out: train_bytes={} bytes={bytes} bpb={bpb:.5} next_byte_accuracy={accuracy:.4} table_heap_bytes={}",
-        model.total, model.table_heap_bytes()
-    );
-    Ok(())
+    run_frozen(&first, args)
 }
 
 #[cfg(test)]
@@ -1006,6 +1029,45 @@ mod tests {
         assert_eq!(model.counts[usize::from(b'a')].count(b'b'), 0);
         assert_eq!(model.counts[usize::from(b'a')].count(b'a'), 8192);
         assert!(model.evaluate(&b""[..]).is_err());
+    }
+
+    #[test]
+    fn multi_file_scores_use_byte_weights_and_fresh_start_contexts() {
+        let mut model = Bigram::new();
+        model.fit(&b"aaaaaaaaaab"[..]).unwrap();
+        model.fit(&b"bc"[..]).unwrap();
+
+        let first = &b"aab"[..];
+        let second = &b"bc"[..];
+        let empty = &b""[..];
+        let (n1, b1, a1) = model.evaluate(first).unwrap();
+        let (n2, b2, a2) = model.evaluate(second).unwrap();
+        let (n, bpb, accuracy) = model
+            .evaluate_streams([Ok(first), Ok(empty), Ok(second)])
+            .unwrap();
+        assert_eq!(n, n1 + n2);
+        assert!((bpb - (n1 as f64 * b1 + n2 as f64 * b2) / n as f64).abs() < 1e-12);
+        assert_eq!(accuracy, (n1 as f64 * a1 + n2 as f64 * a2) / n as f64);
+        assert_ne!(bpb, model.evaluate(&b"aabbc"[..]).unwrap().1);
+        assert!(model.evaluate_streams([Ok(empty), Ok(empty)]).is_err());
+    }
+
+    #[test]
+    fn frozen_directory_mode_rejects_nested_held_out_paths_in_fit() {
+        let dir = env::temp_dir().join(format!("synthera-bigram-dir-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let valid = dir.join("nested");
+        std::fs::create_dir(&valid).unwrap();
+        let fit = dir.join("fit");
+        std::fs::create_dir(&fit).unwrap();
+        std::fs::write(fit.join("doc.txt"), b"fit only").unwrap();
+        std::fs::write(valid.join("heldout.txt"), b"held out").unwrap();
+
+        let score = run_frozen(&valid, [fit].into_iter());
+        let overlap = run_frozen(&valid, [dir.clone()].into_iter());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(score.is_ok());
+        assert!(overlap.unwrap_err().to_string().contains("held-out path"));
     }
 
     #[test]
