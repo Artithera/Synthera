@@ -797,3 +797,68 @@ The 512 prior deterministic external score rows were unchanged.
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_source_partition -- --ignored --nocapture --test-threads=1
 ```
+
+## A tiny source reserve rarely changes a prediction
+
+Does a small reserve recover some useful history without giving up
+half the shared cache? Repeat the alternating 4 KiB-chunk test on
+four newly pinned technical samples. Use both starting orders for
+each pair, four chunks per source, and the first two bytes of each
+chunk only as initial context. The shared and cold reference arms
+still use 128 slots. The reserve arm uses 112 shared slots plus
+eight slots for each of two known sources, 4,096 bytes total,
+exclusive of the externally supplied source identity.
+
+On every byte, both the active reserve and the shared cache update
+after prediction. A reserve prediction is used only when the shared
+cache misses and that reserve holds the exact key. Shared-only
+scores for the same 112 slots are tracked in the same replay,
+isolating the contribution of reserve predictions without a
+separate run. A multiply-high range reduction uses the same
+multiplicative hash for the resized tables and reduces to the
+original high-bit mapping for powers of two. The starts of
+each source are excluded, leaving 72 paired return rows. They
+reuse source chunks and are not independent observations.
+
+| Return-only comparison | First 256 bytes: wins / 72 | Full chunk: wins / 72 |
+| --- | ---: | ---: |
+| Reserve vs. shared 128 | 26 | 36 |
+| Reserve vs. cold 128 | 32 | 36 |
+| Reserve vs. shared 112 (same mapping) | 6 | 6 |
+
+Compared with shared 112, the reserve changed only 27 predictions
+across the 18,432 scored bytes at the starts of returning chunks
+(0.15%), and none after the first 256 bytes. It improved six
+returns, worsened nine and left 57 unchanged. The largest whole
+return gain attributable to the reserve was 0.000614 BPB.
+The 112-slot shared cache by itself won 36 full chunks against
+shared 128, as did the reserve arm. The apparent successes were
+not a reserve effect: for instance, shared 112 alone improved
+the ISO table on all 18 returns. Its smaller table also remaps
+keys to different buckets, so this is not evidence that fewer
+slots generally help. An informative follow-up would hold capacity
+fixed and replay multiple prespecified hash mappings on fresh data.
+No production changes, throughput claim or automatic source
+detection are implied.
+
+### Reproduce the tiny reserve probe
+
+Use the two pinned fits described above, and add the first 16,384
+bytes of each installed input unchanged:
+
+| Input | Installed source |
+| --- | --- |
+| `reserve-bigint` | `/usr/share/perl/5.40.1/Math/BigInt.pm` |
+| `reserve-dis` | `/usr/lib/python3.13/dis.py` |
+| `reserve-iso` | `/usr/share/iso-codes/json/iso_3166-1.json` |
+| `reserve-jquery` | `/usr/share/javascript/jquery/jquery.js` |
+
+These four files share no exact 64-byte windows with each other,
+either fit, or the cached prior external inputs. The probe verifies
+their digests. Two Rust 1.85.0 runs matched all 96 rows, and all
+704 prior deterministic external comparison rows remained unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_source_reserve -- --ignored --nocapture --test-threads=1
+```
