@@ -4260,7 +4260,7 @@ fn heldout_external_online_hash_capacity() {
             for capacity in [112, 128] {
                 let mut slots = [LocalPriorSlot::default(); 128];
                 let (bits, hits, conflicts) =
-                    score_hash_capacity(&models, &data, &mut slots[..capacity], multiplier);
+                    score_hash_ways::<1>(&models, &data, &mut slots[..capacity], multiplier);
                 if map == 0 && capacity == 128 {
                     assert_eq!(bits, reference_bits);
                 }
@@ -4274,7 +4274,7 @@ fn heldout_external_online_hash_capacity() {
     }
 }
 
-fn score_hash_capacity(
+fn score_hash_ways<const WAYS: usize>(
     models: &PriorBudgetModels,
     data: &[u8],
     slots: &mut [LocalPriorSlot],
@@ -4287,13 +4287,60 @@ fn score_hash_capacity(
         let row = models.base.keys.binary_search(&history).ok();
         let base = models.base.probability_for_row(&models.marginal, row, byte);
         let hash = u64::from(u32::from(history).wrapping_mul(multiplier));
-        let index = ((hash * slots.len() as u64) >> 32) as usize;
-        let occupied = slots[index].len != 0;
-        let (p, n) = step_prior_cache::<1, 16>(slots, index, history, byte, base);
+        let index = (((hash * (slots.len() / WAYS) as u64) >> 32) as usize) * WAYS;
+        // Empty slots trail nonempty slots under the LRU rotation.
+        let occupied = slots[index + WAYS - 1].len != 0;
+        let (p, n) = step_prior_cache::<WAYS, 16>(slots, index, history, byte, base);
         hits += usize::from(n != 0);
         conflicts += usize::from(occupied && n == 0);
         bits[usize::from(i >= 256)] -= p.log2();
         history = (history << 8) | u16::from(byte);
     }
     (bits, hits, conflicts)
+}
+
+#[test]
+#[ignore = "held-out open-cache layout sensitivity at two ways and equal payload"]
+fn heldout_external_online_hash_ways() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    const INPUTS: [(&str, &str); 4] = [
+        (
+            "mime",
+            "a4a63d0cb68824bef0c0d61628ca55d2c0d3535a2947f1d06f932956adeeb302",
+        ),
+        (
+            "tzrules",
+            "bd5cd087565497b3ac5a9bfaf4e92edfeb4af7de723ced09e48fbec531e3d533",
+        ),
+        (
+            "argparse",
+            "ea46366b194198840d9e9e5bc0f90bd0df2dd60762e6ab47c3e3bdf61455b6e8",
+        ),
+        (
+            "perltest",
+            "5eb522920e4ee9b2f8d06fbfb213081c042e2f4ac8ea6e6e126fa96d59360f4f",
+        ),
+    ];
+    const MAPS: [u32; 4] = [0x9e37_79b1, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2f];
+    for (label, sha) in INPUTS {
+        let data = checked_input(root, &format!("ways-{label}"), 16_384, sha);
+        for (map, &multiplier) in MAPS.iter().enumerate() {
+            let mut direct = [LocalPriorSlot::default(); 128];
+            let mut paired = [LocalPriorSlot::default(); 128];
+            assert_eq!(std::mem::size_of_val(&direct), ONLINE_BUDGET);
+            assert_eq!(std::mem::size_of_val(&paired), ONLINE_BUDGET);
+            let (d, dh, dc) = score_hash_ways::<1>(&models, &data, &mut direct, multiplier);
+            let (p, ph, pc) = score_hash_ways::<2>(&models, &data, &mut paired, multiplier);
+            let n = (data.len() - 2) as f64;
+            println!(
+                "HASH_WAYS,{label},{map},{:.9},{:.9},{:.9},{:.9},{dh},{ph},{dc},{pc}",
+                d.iter().sum::<f64>() / n,
+                p.iter().sum::<f64>() / n,
+                d[0] / 256.0,
+                p[0] / 256.0,
+            );
+        }
+    }
 }

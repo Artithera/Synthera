@@ -925,3 +925,63 @@ The 800 prior deterministic external rows were unchanged.
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_hash_capacity -- --ignored --nocapture --test-threads=1
 ```
+
+## Two-way buckets at the same 4 KiB budget
+
+Changing the bucket map previously moved loss more than changing
+slot count. Can two-way buckets reduce that sensitivity without
+adding memory? Test the same four prespecified multipliers on four
+newly pinned technical streams. Compare 128 buckets of one slot
+with 64 buckets of two slots, both holding 128 active slots
+(4,096 bytes). The upper six bits of the hash pick the two-way
+bucket, pairing adjacent single-slot buckets from the upper seven
+bits. Exact hits move to the front, so the second slot is the
+least recently used one and is replaced on misses. Both arms use
+the same frozen priors, 28 retained observations, K=16 smoothing,
+two unscored seed bytes and prediction before update.
+
+| Held-out stream | Two-way minus one-way BPB, four maps | One-way map span | Two-way map span |
+| --- | --- | ---: | ---: |
+| Python argparse | −0.1047, −0.0754, −0.0790, −0.0880 | 0.0230 | 0.0259 |
+| MIME XML | −0.4329, −0.4335, −0.4185, −0.7322 | 0.3835 | 0.2339 |
+| Perl Test::More | −0.0737, −0.0821, −0.0587, −0.1028 | 0.0376 | 0.0366 |
+| Time-zone rules | −0.3233, −0.8600, −0.8271, −0.1270 | 0.5325 | 0.3149 |
+
+Two-way buckets reduced full-stream loss on all 16 pairings by
+0.059–0.860 BPB. They narrowed the spread across maps substantially
+on MIME XML and time-zone rules, barely changed it on Perl and
+widened it slightly on Python. They made 500–2,767 fewer replacements
+of keys from full buckets and scored more exact hits in every
+pairing. In the first 256 scored bytes, the loss increased in
+two pairings, so the full-stream benefit does not imply an early
+benefit every time. The four maps reuse each stream and are not
+independent samples.
+
+This is a matched slot-payload result on offline technical
+excerpts, not evidence of faster scoring, better general language
+modeling or a universal reduction in map sensitivity. A useful
+follow-up is CPU scoring time with identical loss outputs, because
+a second key check and recency swap can cost more even at the
+same payload. No production default changed.
+
+### Reproduce the two-way map check
+
+Use the pinned fits above and copy the first 16,384 raw bytes
+from each installed file without normalization:
+
+| Input | Installed source |
+| --- | --- |
+| `ways-argparse` | `/usr/lib/python3.13/argparse.py` |
+| `ways-mime` | `/usr/share/mime/packages/freedesktop.org.xml` |
+| `ways-perltest` | `/usr/share/perl/5.40.1/Test/More.pm` |
+| `ways-tzrules` | `/usr/share/zoneinfo/tzdata.zi` |
+
+The probe verifies the exact digests. No exact 64-byte windows
+were shared among the new inputs or with cached fit or earlier
+evaluation inputs. Two Rust 1.85.0 replays matched all 16 score
+rows. The 832 earlier deterministic external rows were unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_hash_ways -- --ignored --nocapture --test-threads=1
+```
