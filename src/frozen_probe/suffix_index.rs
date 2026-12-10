@@ -4131,3 +4131,98 @@ fn compare_domain_reset_trigger(
         );
     }
 }
+
+#[test]
+#[ignore = "held-out shared cache with a small reserve for known recurring sources"]
+fn heldout_external_online_source_reserve() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    const INPUTS: [(&str, &str); 4] = [
+        (
+            "bigint",
+            "4e3f4a3a7a057a6d960dcb26d3e43e75a353920b2263924db51f8d320ed23c5f",
+        ),
+        (
+            "dis",
+            "bc767d8471151b6f376b562bfc98ff6a06f1c7b1e16e44d8424c6725ec202295",
+        ),
+        (
+            "jquery",
+            "f74d098ffa791a9bb295e139270f80e77faf57970b2dbe4aa1d2f1d2c9da9552",
+        ),
+        (
+            "iso",
+            "f3bfa8f9ff0c3ffd338094925a8b9ce453fe1efd394b3c204f4cbd27a81fb3c0",
+        ),
+    ];
+    let inputs: Vec<_> = INPUTS
+        .into_iter()
+        .map(|(label, sha)| {
+            (
+                label,
+                checked_input(root, &format!("reserve-{label}"), 16_384, sha),
+            )
+        })
+        .collect();
+    let empty = [LocalPriorSlot::default(); 128];
+    for a in 0..inputs.len() {
+        for b in (a + 1)..inputs.len() {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut global = empty;
+                let mut hybrid = empty;
+                assert_eq!(std::mem::size_of_val(&hybrid), ONLINE_BUDGET);
+                for round in 0..4 {
+                    for (source, ix) in [first, second].into_iter().enumerate() {
+                        let (label, data) = &inputs[ix];
+                        let chunk = &data[round * 4096..(round + 1) * 4096];
+                        let full = score_open_carry(&models, chunk, &mut global);
+                        let cold = score_open_carry(&models, chunk, &mut { empty });
+                        let (shared, reserves) = hybrid.split_at_mut(112);
+                        let (reduced, excess, hits) = score_source_reserve(
+                            &models,
+                            chunk,
+                            shared,
+                            &mut reserves[source * 8..(source + 1) * 8],
+                        );
+                        let bpb = |x: [f64; 2]| x.iter().sum::<f64>() / (chunk.len() - 2) as f64;
+                        let hybrid = bpb(reduced) + bpb(excess);
+                        let early = |x: [f64; 2]| x[0] / 256.0;
+                        println!("SOURCE_RESERVE,{},{},{round},{label},{:.9},{:.9},{:.9},{hybrid:.9},{:.9},{:.9},{:.9},{:.9},{},{}",
+                            inputs[first].0, inputs[second].0, bpb(full), bpb(cold), bpb(reduced),
+                            early(full), early(cold), early(reduced), early(reduced) + early(excess), hits[0], hits[1]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn score_source_reserve(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    shared: &mut [LocalPriorSlot],
+    reserve: &mut [LocalPriorSlot],
+) -> ([f64; 2], [f64; 2], [usize; 2]) {
+    let mut history = u16::from_be_bytes([data[0], data[1]]);
+    let mut bits = [0.0; 2];
+    let mut extra_bits = [0.0; 2];
+    let mut hits = [0; 2];
+    for (i, &byte) in data[2..].iter().enumerate() {
+        let row = models.base.keys.binary_search(&history).ok();
+        let base = models.base.probability_for_row(&models.marginal, row, byte);
+        let hash = u64::from(u32::from(history).wrapping_mul(0x9e37_79b1));
+        let j = ((hash * shared.len() as u64) >> 32) as usize;
+        let k = ((hash * reserve.len() as u64) >> 32) as usize;
+        let (p, n) = step_prior_cache::<1, 16>(shared, j, history, byte, base);
+        let (q, m) = step_prior_cache::<1, 16>(reserve, k, history, byte, base);
+        let bin = usize::from(i >= 256);
+        bits[bin] -= p.log2();
+        if n == 0 && m != 0 {
+            extra_bits[bin] += p.log2() - q.log2();
+            hits[bin] += 1;
+        }
+        history = (history << 8) | u16::from(byte);
+    }
+    (bits, extra_bits, hits)
+}
