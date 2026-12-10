@@ -105,6 +105,22 @@ for held_out in source-holdout.txt target-holdout.txt; do
 done
 ```
 
+In plain frozen mode, pass directories to use the same file splits as
+`synthera benchmark`, without combining files or expanding shell globs:
+
+```bash
+"$S" audit-split --train fit --eval heldout --check-passages
+"$B" heldout fit
+```
+
+The reference resets the preceding byte at every file boundary and reports
+byte-weighted loss and accuracy across the entire held-out split. The
+directory scan recurses into subdirectories; keep extra files outside the
+split. The reference rejects matching canonical fit and held-out paths,
+but it does not detect copies with different names. Use the split audit
+above for exact copies and indexed passages. Calibration and online modes
+still take explicit files.
+
 | Bytes used to fit the reference | Shakespeare BPB | Austen BPB |
 | --- | ---: | ---: |
 | Shakespeare train only, 128 KiB | 3.82106 | 4.38188 |
