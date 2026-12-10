@@ -3523,18 +3523,108 @@ fn heldout_external_online_open_carry() {
     }
 }
 
+#[test]
+#[ignore = "held-out known-source cache partition with matched total slot budget"]
+fn heldout_external_online_source_partition() {
+    let root = env::var_os("SYNTHERA_HORIZON_DIR").expect("pinned input directory");
+    let root = Path::new(&root);
+    let models = prior_budget_models(root);
+    const RECURRING: [(&str, &str); 4] = [
+        (
+            "gpl",
+            "2ba05f8ada602691021369411d5131f25bfc386e3e0c58d69ee71cb2c3a392de",
+        ),
+        (
+            "openssl",
+            "c91e136672d5a7cc1041f060b64d57e734b2aab763cc38dae2b8e247e9a0fc03",
+        ),
+        (
+            "tk-text",
+            "248708d6e51fef3010c86b18d620f57db9d28100807974091fb31d1947a0317c",
+        ),
+        (
+            "xkb",
+            "d23781039b0352fcefaa3e29e398a6929cef983eb884e00d0d860793e0cac82e",
+        ),
+    ];
+    for (cohort, excerpts) in [("plain", NONCATALOG_EXCERPTS), ("recurring", RECURRING)] {
+        let inputs: Vec<_> = excerpts
+            .into_iter()
+            .map(|(label, sha)| {
+                (
+                    label,
+                    checked_input(root, &format!("{cohort}-{label}"), 16_384, sha),
+                )
+            })
+            .collect();
+        compare_source_partitions(&models, cohort, &inputs);
+    }
+}
+
+fn compare_source_partitions(models: &PriorBudgetModels, cohort: &str, inputs: &[(&str, Vec<u8>)]) {
+    let empty = [LocalPriorSlot::default(); 128];
+    for a in 0..inputs.len() {
+        for b in (a + 1)..inputs.len() {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut shared = empty;
+                let mut partition = empty;
+                assert_eq!(std::mem::size_of_val(&shared), ONLINE_BUDGET);
+                assert_eq!(std::mem::size_of_val(&partition), ONLINE_BUDGET);
+                for round in 0..4 {
+                    for (source, index) in [first, second].into_iter().enumerate() {
+                        let (label, data) = &inputs[index];
+                        let segment = &data[round * 4096..(round + 1) * 4096];
+                        let h = score_open_slots(models, segment, &mut shared, 25);
+                        let p = score_open_slots(
+                            models,
+                            segment,
+                            &mut partition[source * 64..(source + 1) * 64],
+                            26,
+                        );
+                        let c = score_open_slots(models, segment, &mut { empty }, 25);
+                        let c64 = score_open_slots(models, segment, &mut { empty }[..64], 26);
+                        if round == 0 {
+                            assert_eq!(p, c64);
+                        }
+                        if round == 0 && source == 0 {
+                            assert_eq!(h, c);
+                        }
+                        let bpb = |x: [f64; 2]| x.iter().sum::<f64>() / (segment.len() - 2) as f64;
+                        println!("SOURCE_PARTITION,{cohort},{},{},{round},{label},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}", inputs[first].0, inputs[second].0, bpb(h), bpb(p), bpb(c), bpb(c64), h[0]/256.0, p[0]/256.0, c[0]/256.0, c64[0]/256.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn score_open_carry(
     models: &PriorBudgetModels,
     data: &[u8],
     slots: &mut [LocalPriorSlot; 128],
+) -> [f64; 2] {
+    score_open_slots(models, data, slots, 25)
+}
+
+fn score_open_slots(
+    models: &PriorBudgetModels,
+    data: &[u8],
+    slots: &mut [LocalPriorSlot],
+    shift: u32,
 ) -> [f64; 2] {
     let mut history = u16::from_be_bytes([data[0], data[1]]);
     let mut bits = [0.0; 2];
     for (i, &byte) in data[2..].iter().enumerate() {
         let row = models.base.keys.binary_search(&history).ok();
         let base = models.base.probability_for_row(&models.marginal, row, byte);
-        let p =
-            step_prior_cache::<1, 16>(slots, local_prior_index(history, 25), history, byte, base).0;
+        let p = step_prior_cache::<1, 16>(
+            slots,
+            local_prior_index(history, shift),
+            history,
+            byte,
+            base,
+        )
+        .0;
         bits[usize::from(i >= 256)] -= p.log2();
         history = (history << 8) | u16::from(byte);
     }
