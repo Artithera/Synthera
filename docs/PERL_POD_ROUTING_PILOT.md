@@ -102,3 +102,74 @@ for seed in 73 101 199; do
   done
 done
 ```
+
+## Similar total loss can hide different prediction mechanisms
+
+To test whether the narrow loss gap meant that one and four active groups
+made equally useful use of context, reuse the checkpoints above. Score the
+two original held-out files plus two additional Perl documentation inputs.
+Compare normal frozen scoring, scoring only the checkpoint's global byte
+bias, and scoring after resetting the session before every byte. The reset
+still passes the previous observed byte, but also clears routing and
+surprise state; it is not an isolated ablation of synaptic memory.
+Bias-only scoring is a readout counterfactual, not a new training run.
+
+| Six-pass evaluation | Active groups | Bias-only minus full BPB | Reset-every-byte minus full BPB |
+| --- | ---: | ---: | ---: |
+| Original holdouts | 1 | +0.01646 | +0.02145 |
+| Original holdouts | 2 | +0.03124 | +0.03227 |
+| Original holdouts | 4 | +0.08237 | +0.07543 |
+| New holdouts | 1 | +0.06208 | +0.04807 |
+| New holdouts | 2 | +0.08234 | +0.06743 |
+| New holdouts | 4 | +0.14035 | +0.12108 |
+
+Each cell averages two files × three seeds, with equal weighting.
+Larger positive values mean the omitted path helped more in the
+ordinary forward pass. The four-active model loses more from each
+ablation than the one-active arm in all 12 six-pass seed/file pairs.
+Yet in all 12 pairs, the one-active global bias alone is better:
+by 0.06078 BPB on average on the original files and 0.07958 on
+the new ones. The four-active full model's larger gain over its own bias offsets
+this disadvantage (0.06591 and 0.07826 BPB respectively).
+The full-model gap, one minus four, is therefore only +0.00514 BPB
+on the originals and -0.00132 on the new files. At pass one the
+mean gains over bias are below 0.0015 BPB in each arm on both file
+pairs. Equal total loss did not imply equal reliance on history.
+
+This comparison does not identify why the bias differs after training.
+Active count changes routing, projection scaling and the gradients.
+It also does not imply the one-active model cannot learn context given
+more compute. The first-order reference still beats every full-model
+seed/arm on the two new inputs (reference 4.21414 and 4.25988 BPB versus
+best observed full 4.95709 and 5.08094). The useful next comparison is
+whether the stronger context path overtakes the cheaper path when
+training is matched by CPU, not just passes, on additional sources.
+
+### Reproduce the readout check
+
+Using the same local Perl source tree and fit files, add the following
+inputs without putting them in the fit directory:
+
+```bash
+mkdir fresh
+dd if="$P/pod/perldiag.pod" of=fresh/diagnostics.pod bs=16384 skip=1 count=2
+cp "$P/ExtUtils/MakeMaker/FAQ.pod" fresh/makemaker.pod
+"$S" audit-split --train fit --eval fresh --check-passages
+for f in fresh/*; do "$B" "$f" fit/*; done
+```
+
+```text
+34fe76e70daca0b5f381b77f0cb126729a884b900b50a5401c48db61d3c08bb0  fresh/diagnostics.pod
+3c78551bfd89c6dd9126aad82b59a943ecfe3de8cad1e1f90b1ed235c8fb3dbd  fresh/makemaker.pod
+```
+
+Build `cargo build --locked --release --example context_reset`.
+Run `context_reset MODEL heldout/* fresh/*` for every seed, active
+count and saved pass-one/pass-six checkpoint above. Compare
+`reset_every=0` and `reset_every=1`; the full scores reproduced the
+original CLI results to the precision of the printed fields. For
+bias-only, verify the v3 checkpoint magic `SYNTHR03`, read 256
+little-endian f32 logits starting at byte offset 44 and take their
+softmax. For each input file, average negative log-base-2 probability
+of its bytes. Use stable log-sum-exp and do not fit the bias to the
+test files. The split audit passed for both holdout directories.
