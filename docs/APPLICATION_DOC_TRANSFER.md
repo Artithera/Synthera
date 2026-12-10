@@ -728,3 +728,72 @@ in two Rust 1.85.0 runs.
 SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
   heldout_external_online_open_carry -- --ignored --nocapture --test-threads=1
 ```
+
+## Fixed source partitions trade early recovery for capacity
+
+Does keeping a small cache for each known source help when two
+sources take turns? For each unordered pair in a four-source cohort,
+test both starting orders. Alternate successive 4 KiB chunks,
+using four chronological chunks per source. Score every arm on
+the same 4,094 bytes of each chunk, with the leading two bytes
+used only to seed history, not to update the cache.
+
+* **Shared:** one 128-slot open cache carries across all chunks.
+* **Partitioned:** two 64-slot caches carry only within their known
+  source. Together they occupy the same 4,096 bytes as shared.
+* **Cold 128:** clear 128 slots before each chunk.
+* **Cold 64:** clear 64 slots before each chunk. This smaller
+  diagnostic control separates same-source carry from the cost of
+  reducing capacity. It is not an equal-budget competitor.
+
+All arms use the same frozen predictors, table index hash (top
+seven or six bits according to capacity), smoothing strength and
+prediction-before-update. The four prior non-catalog sources are
+a reuse set; four newly pinned inputs are a held-out check. No
+parameters were chosen from their scores. The first encounter
+with each source is excluded from the return-only summary. Each
+cohort has 72 return rows; pairs, chunk orders and sources are
+reused so the rows are not independent observations.
+
+| Return-only contrast (first minus second) | Reused: median Δ BPB (wins / 72) | New: median Δ BPB (wins / 72) |
+| --- | ---: | ---: |
+| Partitioned vs. shared, entire chunk | +0.40083 (0) | +0.27730 (0) |
+| Partitioned vs. cold 128, entire chunk | +0.39584 (0) | +0.27525 (0) |
+| Partitioned vs. cold 64, entire chunk | −0.01051 (66) | −0.01512 (72) |
+| Partitioned vs. shared, first 256 scored bytes | −0.04941 (49) | −0.09599 (58) |
+| Partitioned vs. cold 128, first 256 scored bytes | −0.05174 (48) | −0.10005 (54) |
+| Shared vs. cold 128, entire chunk | +0.00128 (18) | +0.00155 (23) |
+
+A win is a lower BPB. Same-source carry still helps at 64 slots,
+especially near the switch, but does not offset the capacity
+penalty. Splitting increased full-chunk loss on all 144 returns
+versus either 128-slot arm; against shared the penalty ranged from
+0.097 to 0.984 BPB. Shared and cold 128 were much closer. This
+supports a tradeoff between the first bytes and the whole chunk
+for these technical excerpts, not a general boundary rule.
+The test does not infer source identity, measure throughput, or
+change production. A controlled follow-up could reserve a small
+portion of slots for returning sources rather than splitting the
+budget evenly, with independent inputs to avoid tuning to this grid.
+
+### Reproduce the recurring-source check
+
+Use the pinned fit and non-catalog inputs above. Add the first
+16,384 raw bytes of each installed file, without normalization:
+
+| Input | Installed source |
+| --- | --- |
+| `recurring-gpl` | `/usr/share/common-licenses/GPL-3` |
+| `recurring-openssl` | `/usr/include/openssl/ssl.h` |
+| `recurring-tk-text` | `/usr/share/tcltk/tk8.6/text.tcl` |
+| `recurring-xkb` | `/usr/share/X11/xkb/symbols/us` |
+
+The new inputs share no exact 64-byte windows with one another
+or with either fit. The probe checks the pinned digests. Two
+Rust 1.85.0 runs matched all 192 rows, including first encounters.
+The 512 prior deterministic external score rows were unchanged.
+
+```sh
+SYNTHERA_HORIZON_DIR="$d" cargo test --release --locked --lib \
+  heldout_external_online_source_partition -- --ignored --nocapture --test-threads=1
+```
