@@ -10,13 +10,22 @@ on:
       train_kib:
         description: Training prefix KiB (1 to 1024)
         type: number
-        default: 64
+        default: 1024
       epochs:
-        description: Training epochs
+        description: Additional training epochs
         type: number
-        default: 3
+        default: 8
+      resume_run_id:
+        description: Optional prior run ID (blank uses latest available run)
+        type: string
+        default: ''
+      restart:
+        description: Start from random weights instead of restoring
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: synthera-language-milestone
   cancel-in-progress: false
@@ -35,6 +44,67 @@ jobs:
       - run: cargo build --release --locked --bin synthera --bin synthera-language
       - name: Acquire pinned TinyStories split
         run: ./target/release/synthera.exe corpus --dataset tinystories --data data --max-train-mib 1
+      - name: Restore prior checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          RESTART: ${{ inputs.restart }}
+          CURRENT_RUN: ${{ github.run_id }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $id = $env:RESUME_RUN_ID.Trim()
+          if ($env:RESTART -eq 'true') {
+            if ($id) { throw 'Choose restart or resume_run_id, not both' }
+            Write-Host 'Explicit restart requested'
+            exit 0
+          }
+          if ($id -and $id -notmatch '^[1-9][0-9]{0,18}
+        env:
+          PRESET: ${{ inputs.preset }}
+          TRAIN_KIB: ${{ inputs.train_kib }}
+          EPOCHS: ${{ inputs.epochs }}
+        shell: pwsh
+        run: |
+          if ([int]$env:TRAIN_KIB -lt 1 -or [int]$env:TRAIN_KIB -gt 1024) { throw 'train_kib must be 1 to 1024' }
+          $extra = @()
+          if (Test-Path previous/report.txt) { $extra = @('--resume-dir', 'previous') }
+          ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out language-results --preset $env:PRESET --train-kib $env:TRAIN_KIB --epochs $env:EPOCHS --budget-seconds 600 @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content language-results/report.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Upload model and evaluation only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: synthera-language-results
+          path: |
+            language-results/*.synthera
+            language-results/metrics.csv
+            language-results/report.txt
+            language-results/samples-*.txt
+          if-no-files-found: warn
+          retention-days: 14
+) { throw 'Invalid resume run ID' }
+          if (-not $id) {
+            $raw = gh run list --workflow language.yml --branch main --limit 50 --json databaseId,status
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot list prior runs' }
+            $prior = @($raw | ConvertFrom-Json | Where-Object { $_.status -eq 'completed' -and "$($_.databaseId)" -ne $env:CURRENT_RUN })
+            foreach ($run in $prior) {
+              $raw = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($run.databaseId)/artifacts"
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect prior artifacts' }
+              $available = @((($raw | ConvertFrom-Json).artifacts) | Where-Object { $_.name -eq 'synthera-language-results' -and -not $_.expired })
+              if ($available.Count -gt 0) { $id = "$($run.databaseId)"; break }
+            }
+            if (-not $id) {
+              if ($prior.Count -gt 0) { throw 'No retained checkpoint; specify a prior run ID or explicitly restart' }
+              Write-Host 'No prior run; starting from random weights'
+              exit 0
+            }
+          }
+          gh run download $id --name synthera-language-results --dir previous
+          if ($LASTEXITCODE -ne 0) { throw "Cannot restore run $id" }
+          if (-not (Test-Path previous/report.txt) -or -not (Get-ChildItem previous -Filter '*.synthera')) { throw 'Prior artifact contains no resumable checkpoint' }
+          Write-Host "Restored artifact from run $id"
       - name: Train and evaluate
         env:
           PRESET: ${{ inputs.preset }}

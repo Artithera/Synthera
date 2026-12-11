@@ -51,13 +51,64 @@ fn budget(start: Instant, seconds: u64) -> Result<()> {
     Ok(())
 }
 
+// Reports from the original language workflow are supported. A newer report
+// identifies both the last fully evaluated epoch and the best validation epoch.
+fn fields(line: &str) -> std::collections::BTreeMap<&str, &str> {
+    line.split_whitespace().filter_map(|word| word.split_once('=')).collect()
+}
+
+fn report_value<'a>(report: &'a str, key: &str) -> Result<&'a str> {
+    report.lines().flat_map(|line| fields(line).into_iter())
+        .find_map(|(k, v)| (k == key).then_some(v))
+        .ok_or_else(|| format!("resume report missing {key}").into())
+}
+
+fn epoch_entry(report: &str, key: &str) -> Result<u64> {
+    report.lines().rev().find_map(|line| {
+        let values = fields(line);
+        values.get(key).map(|v| v.parse::<u64>())
+    }).ok_or_else(|| format!("resume report missing {key}"))?.map_err(Into::into)
+}
+
+fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, valid: &Path)
+    -> Result<(Model, u64, Model, u64, f64)> {
+    let report = fs::read_to_string(dir.join("report.txt"))?;
+    for (key, path) in [("train_sha256", train), ("validation_sha256", valid)] {
+        if report_value(&report, key)? != hash::file(path)? {
+            return Err(format!("resume {key} mismatch; select original corpus or restart").into());
+        }
+    }
+    if report_value(&report, "lr")?.parse::<f32>()? != lr {
+        return Err("resume learning rate mismatch".into());
+    }
+    let best_epoch = epoch_entry(&report, "best_epoch")?;
+    let latest_epoch = if report.lines().any(|line| fields(line).contains_key("latest_epoch")) {
+        epoch_entry(&report, "latest_epoch")?
+    } else { best_epoch };
+    if best_epoch == 0 || best_epoch > latest_epoch { return Err("invalid resume epochs".into()); }
+    let bytes = train.metadata()?.len();
+    let load = |epoch: u64| -> Result<Model> {
+        let model = Model::load(&dir.join(format!("epoch-{epoch}.synthera")))?;
+        if &model.config != config || model.routing_interval() != route ||
+            model.trained_bytes != epoch.checked_mul(bytes).ok_or("resume byte count overflow")? {
+            return Err("resume checkpoint configuration or trained byte count mismatch".into());
+        }
+        Ok(model)
+    };
+    let best_line = report.lines().rev().find(|line| fields(line).contains_key("best_epoch"))
+        .ok_or("missing best report entry")?;
+    let loss: f64 = fields(best_line).get("best_bpb").ok_or("missing best loss")?.parse()?;
+    if !loss.is_finite() || loss < 0.0 { return Err("invalid best validation loss".into()); }
+    Ok((load(latest_epoch)?, latest_epoch, load(best_epoch)?, best_epoch, loss))
+}
+
 fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600]");
+        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -95,7 +146,7 @@ fn run(args: &[String]) -> Result<()> {
         return Err("invalid experiment bounds".into());
     }
     let config = Config { groups, active, width, chunk: get("--chunk", "64").parse()?, seed: get("--seed", "73").parse()? };
-    let mut model = Model::new(config)?;
+    let mut model = Model::new(config.clone())?;
     model.set_routing_interval(route)?;
     let start = Instant::now();
     let train = prefix(train_path, train_kib * 1024)?;
@@ -109,19 +160,43 @@ fn run(args: &[String]) -> Result<()> {
     fs::write(&t, &train)?;
     fs::write(&v, &valid)?;
     benchmark_passages::reject_shared_passages(&t, &v)?;
+    let prior = flags.get("--resume-dir").map(|dir| restore(Path::new(dir), &config, route, lr, &t, &v)).transpose()?;
+    let mut start_epoch = 0u64;
+    let mut best_epoch = 0u64;
+    let mut best = f64::INFINITY;
+    if let Some((restored, last, mut best_model, selected, recorded_loss)) = prior {
+        // Re-score the prior best with the current engine instead of trusting a rounded report value.
+        best = train::evaluate_with_progress(&mut best_model, &v, |_, _| budget(start, seconds))?.bits_per_byte();
+        if !best.is_finite() || (best - recorded_loss).abs() > 0.00001 {
+            return Err("resume validation score changed; restart or use matching engine".into());
+        }
+        model = restored;
+        start_epoch = last;
+        best_epoch = selected;
+        best_model.save(&out.join(format!("epoch-{best_epoch}.synthera")))?;
+        if start_epoch != best_epoch {
+            model.save(&out.join(format!("epoch-{start_epoch}.synthera")))?;
+        }
+        println!("Resuming epoch {start_epoch}; prior best epoch {best_epoch} ({best:.6} BPB)");
+    }
     let mut report = File::create(out.join("report.txt"))?;
     let baseline = bigram(&train, &valid);
     writeln!(report, "preset={preset} parameters={} groups={groups} active={active} width={width} chunk={} route_every={route} seed={} lr={lr} epochs={epochs} budget_seconds={seconds}", model.config.parameter_count(), model.config.chunk, model.config.seed)?;
     writeln!(report, "train_bytes={} train_sha256={}\nvalidation_bytes={} validation_sha256={}\nbigram_bpb={baseline:.6}", train.len(), hash::file(&t)?, valid.len(), hash::file(&v)?)?;
     writeln!(report, "Exact overlap audit passed on selected bytes only; near duplicates and shorter unaligned passages are not excluded.")?;
+    if start_epoch > 0 {
+        writeln!(report, "best_epoch={best_epoch} best_bpb={best:.6} checkpoint=epoch-{best_epoch}.synthera")?;
+        writeln!(report, "latest_epoch={start_epoch}")?;
+        report.flush()?;
+    }
     let initial = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
     writeln!(report, "initial_bpb={:.6}", initial.bits_per_byte())?;
     report.flush()?;
     let mut csv = File::create(out.join("metrics.csv"))?;
     writeln!(csv, "epoch,trained_bytes,train_bpb,validation_bpb,validation_accuracy,train_bytes_per_second,validation_bytes_per_second")?;
-    let mut best = f64::INFINITY;
-    let mut best_path = None;
-    for epoch in 1..=epochs {
+    let mut latest_epoch = start_epoch;
+    let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
+    for epoch in start_epoch + 1..=end_epoch {
         let fit = train::train_with_events(&mut model, &t, 1, lr, |event| {
             budget(start, seconds)?;
             if let TrainingEvent::EpochCompleted(s) = event { println!("epoch {epoch}: {}", s.summary()); }
@@ -132,15 +207,28 @@ fn run(args: &[String]) -> Result<()> {
         if !loss.is_finite() { return Err("nonfinite validation loss".into()); }
         writeln!(csv, "{epoch},{},{:.6},{loss:.6},{:.6},{:.2},{:.2}", model.trained_bytes, fit.bits_per_byte(), score.accuracy(), fit.bytes_per_second(), score.bytes_per_second())?;
         csv.flush()?;
-        if loss < best {
-            let path = out.join(format!("epoch-{epoch}.synthera"));
-            model.save(&path)?;
+        let path = out.join(format!("epoch-{epoch}.synthera"));
+        model.save(&path)?;
+        let old_latest = latest_epoch;
+        let old_best = best_epoch;
+        latest_epoch = epoch;
+        let improved = loss < best;
+        if improved {
             best = loss;
-            best_path = Some(path);
-            // Publish the selection before another training epoch can be interrupted.
+            best_epoch = epoch;
             writeln!(report, "best_epoch={epoch} best_bpb={best:.6} checkpoint=epoch-{epoch}.synthera")?;
-            report.flush()?;
-            let mut lazy = LazyModel::load(best_path.as_ref().unwrap(), groups)?;
+        }
+        writeln!(report, "latest_epoch={epoch}")?;
+        report.flush()?;
+        // Preserve only the latest and best checkpoint; never overwrite one.
+        for old in [old_latest, old_best] {
+            if old != 0 && old != latest_epoch && old != best_epoch {
+                let stale = out.join(format!("epoch-{old}.synthera"));
+                if stale.exists() { fs::remove_file(stale)?; }
+            }
+        }
+        if improved {
+            let mut lazy = LazyModel::load(&path, groups)?;
             let mut samples = File::create(out.join(format!("samples-{epoch}.txt")))?;
             for (i, prompt) in PROMPTS.iter().enumerate() {
                 budget(start, seconds)?;
@@ -156,7 +244,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         println!("validation epoch {epoch}: {loss:.6} BPB (bigram {baseline:.6})");
     }
-    writeln!(report, "selected={} beats_bigram={} improvement_over_initial={:.6}\nManual review required: grammaticality, coherence, originality and prompt relevance. BPB alone does not establish intelligence.", best_path.ok_or("no completed checkpoint")?.display(), best < baseline, initial.bits_per_byte() - best)?;
+    writeln!(report, "selected={} beats_bigram={} improvement_over_initial={:.6}\nManual review required: grammaticality, coherence, originality and prompt relevance. BPB alone does not establish intelligence.", out.join(format!("epoch-{best_epoch}.synthera")).display(), best < baseline, initial.bits_per_byte() - best)?;
     println!("Language experiment completed: {}", out.display());
     Ok(())
 }
