@@ -661,6 +661,15 @@ pub(crate) fn sample(probabilities: &[f32; VOCAB], temperature: f32, rng: &mut c
     255
 }
 
+// SplitMix64 finalizer avoids the near-zero first xorshift draw for
+// small user seeds (42..46 previously selected byte zero systematically).
+fn generation_seed(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
 pub fn generate(model: &mut LazyModel, prompt: &[u8], length: usize, temperature: f32, seed: u64)
     -> Result<Vec<u8>>
 {
@@ -683,7 +692,7 @@ pub fn generate_with_plasticity(model: &mut LazyModel, prompt: &[u8], length: us
         session.observe(&next, byte);
         next = model.predict(&mut session, byte as u16)?;
     }
-    let mut rng = crate::model::Rng::new(seed);
+    let mut rng = crate::model::Rng::new(generation_seed(seed));
     let mut output = Vec::with_capacity(length);
     for _ in 0..length {
         let byte = sample(&next, temperature, &mut rng);

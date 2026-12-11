@@ -27,6 +27,20 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+// Index the much smaller generated window set, not the training corpus.
+fn copied_windows(train: &[u8], output: &[u8]) -> usize {
+    let wanted: std::collections::HashSet<&[u8]> = output.windows(32).collect();
+    if wanted.is_empty() { return 0; }
+    let mut found = std::collections::HashSet::new();
+    for window in train.windows(32) {
+        if wanted.contains(window) {
+            found.insert(window);
+            if found.len() == wanted.len() { break; }
+        }
+    }
+    output.windows(32).filter(|window| found.contains(window)).count()
+}
+
 // A frozen, add-one-smoothed first-order model, including start-of-file.
 fn bigram(train: &[u8], valid: &[u8]) -> f64 {
     let mut counts = vec![[1u64; 256]; 257];
@@ -254,7 +268,7 @@ fn run(args: &[String]) -> Result<()> {
                 }
                 let bytes = train::generate(&mut lazy, prompt.as_bytes(), 256, 0.8, 42 + i as u64)?;
                 let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
-                let copied = bytes.windows(32).filter(|w| contains(&train, w)).count();
+                let copied = copied_windows(&train, &bytes);
                 writeln!(samples, "prompt={prompt}\nvalid_utf8={valid_utf8} copied_32byte_windows={copied}/{}\ncontinuation={:?}\n", bytes.len().saturating_sub(31), String::from_utf8_lossy(&bytes))?;
             }
         }
@@ -327,6 +341,45 @@ mod tests {
         fs::write(&train, b"changed training text\n")?;
         let err = execute("mismatch", "1", Some(&root.join("resumed"))).unwrap_err();
         assert!(err.to_string().contains("train_sha256 mismatch"));
+        Ok(())
+    }
+
+    #[test]
+    fn copied_passage_count_matches_naive_reference() {
+        let train = b"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz";
+        let output = b"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyzXYZ";
+        assert_eq!(copied_windows(train, output),
+            output.windows(32).filter(|w| contains(train, w)).count());
+        assert_eq!(copied_windows(train, b"short"), 0);
+    }
+
+    #[test]
+    fn auxiliary_training_changes_weights_and_resumes_exactly() -> Result<()> {
+        let root = env::temp_dir().join(format!("synthera-aux-resume-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let input = root.join("train.txt");
+        fs::write(&input, b"red apple and green pear. the child likes fruit.\n".repeat(10))?;
+        let config = Config { groups: 2, active: 2, width: 4, chunk: 64, seed: 73 };
+        let mut baseline = Model::new(config.clone())?;
+        let mut whole = baseline.clone();
+        let mut split = baseline.clone();
+        train::train_with_learning_options(&mut baseline, &input, 2, 0.04, 128, 0.0, |_| Ok(()))?;
+        train::train_with_learning_options(&mut whole, &input, 2, 0.04, 128, 0.3, |_| Ok(()))?;
+        train::train_with_learning_options(&mut split, &input, 1, 0.04, 128, 0.3, |_| Ok(()))?;
+        split.save(&root.join("split.synthera"))?;
+        let mut split = Model::load(&root.join("split.synthera"))?;
+        train::train_with_learning_options(&mut split, &input, 1, 0.04, 128, 0.3, |_| Ok(()))?;
+        baseline.save(&root.join("baseline.synthera"))?;
+        whole.save(&root.join("whole.synthera"))?;
+        split.save(&root.join("continued.synthera"))?;
+        let expected = fs::read(root.join("whole.synthera"))?;
+        assert_ne!(expected, fs::read(root.join("baseline.synthera"))?);
+        assert_eq!(expected, fs::read(root.join("continued.synthera"))?);
         Ok(())
     }
 

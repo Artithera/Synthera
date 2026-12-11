@@ -9,7 +9,7 @@ const PAIRS: [(&str, &str, &str, &str, &str); 8] = [
     ("A boy was hungry and a girl was thirsty. The boy wanted some ", "A boy was thirsty and a girl was hungry. The boy wanted some ", "food", "water", "cause"),
     ("Nora likes apples. Emma likes pears. Nora was given her favorite fruit. The fruit was ", "Nora likes pears. Emma likes apples. Nora was given her favorite fruit. The fruit was ", "apple", "pear", "preference"),
     ("A cat sat on the chair and a dog sat on the floor. The animal on the chair was the ", "A dog sat on the chair and a cat sat on the floor. The animal on the chair was the ", "cat", "dog", "role"),
-    ("The ball was in the box. The doll was on the bed. Sam found the ball. It was near the ", "The doll was in the box. The ball was on the bed. Sam found the ball. It was near the ", "box", "bed", "location"),
+    ("The sun was shining in the morning. It rained at night. When the sun was shining, it was ", "The sun was shining at night. It rained in the morning. When the sun was shining, it was ", "morning", "night", "time"),
     ("Ruby gave Finn a gift. Finn said thank you. The person who received the gift was ", "Finn gave Ruby a gift. Ruby said thank you. The person who received the gift was ", "Finn", "Ruby", "role"),
     ("The little bird could fly. The little fish could swim. The fish could ", "The little fish could fly. The little bird could swim. The fish could ", "swim", "fly", "counterfactual"),
 ];
