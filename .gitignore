@@ -19,3 +19,7 @@
 *.p12
 *.pfx
 *.part
+
+# Local language experiment snapshots and checkpoints.
+/experiments/
+/language-results/

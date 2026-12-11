@@ -1,0 +1,58 @@
+name: Language Milestone
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: Model size
+        type: choice
+        options: [smoke, 1m, 5m, 10m]
+        default: smoke
+      train_kib:
+        description: Training prefix KiB (1 to 1024)
+        type: number
+        default: 64
+      epochs:
+        description: Training epochs
+        type: number
+        default: 3
+permissions:
+  contents: read
+concurrency:
+  group: synthera-language-milestone
+  cancel-in-progress: false
+jobs:
+  language:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo build --release --locked --bin synthera --bin synthera-language
+      - name: Acquire pinned TinyStories split
+        run: ./target/release/synthera.exe corpus --dataset tinystories --data data --max-train-mib 1
+      - name: Train and evaluate
+        env:
+          PRESET: ${{ inputs.preset }}
+          TRAIN_KIB: ${{ inputs.train_kib }}
+          EPOCHS: ${{ inputs.epochs }}
+        shell: pwsh
+        run: |
+          if ([int]$env:TRAIN_KIB -lt 1 -or [int]$env:TRAIN_KIB -gt 1024) { throw 'train_kib must be 1 to 1024' }
+          ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out language-results --preset $env:PRESET --train-kib $env:TRAIN_KIB --epochs $env:EPOCHS --budget-seconds 600
+      - name: Upload model and evaluation only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: synthera-language-results
+          path: |
+            language-results/*.synthera
+            language-results/metrics.csv
+            language-results/report.txt
+            language-results/samples-*.txt
+          if-no-files-found: warn
+          retention-days: 7

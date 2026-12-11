@@ -31,6 +31,10 @@ cargo run --release --bin synthera -- corpus --dataset all --data data --max-tra
 
 **Windows is required for the native GUI and built-in HTTPS corpus downloader.** The model core and CLI inference, training and evaluation still compile on Linux (the Linux GUI binary reports this constraint). See [data/README.md](data/README.md) for source mirrors and licenses.
 
+## First usable language milestone
+
+The [language milestone](docs/LANGUAGE_MILESTONE.md) provides a bounded TinyStories training harness, heldout validation, a frozen bigram baseline, best checkpoints and unseen prompt samples. Run it locally or manually through the Language Milestone workflow. This is the primary path toward useful generated language, not a claim that coherent generation has been achieved.
+
 ## Train and benchmark
 
 ```bash

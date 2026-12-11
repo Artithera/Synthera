@@ -15,3 +15,5 @@
 - Research runs use strict compute and spending limits, fixed seeds, heldout evaluation and short artifact retention. This is a private repository with limited included Actions minutes.
 - Complete and commit grouped changes before opening PRs, triggering or rerunning checks, or initiating research training.
 - Never claim a research hypothesis (sparse recurrence, byte diversity, biological analogy) is a validated advantage without matched benchmarks.
+
+- Prioritize end to end language generation and measurable intelligence. Use `docs/LANGUAGE_MILESTONE.md` as the advancement criteria. Integrate validated mechanisms into the production engine when supported by controlled comparisons; do not substitute isolated probes for language capability.
