@@ -15,6 +15,15 @@ on:
         description: Additional training epochs
         type: number
         default: 8
+      learning_profile:
+        description: Training objective (semantic adds future word prediction)
+        type: choice
+        options: [semantic, standard]
+        default: semantic
+      credit_window:
+        description: Temporal credit window in bytes (64 or 128 recommended)
+        type: number
+        default: 128
       resume_run_id:
         description: Optional prior run ID (blank uses latest available run)
         type: string
@@ -85,12 +94,16 @@ jobs:
           PRESET: ${{ inputs.preset }}
           TRAIN_KIB: ${{ inputs.train_kib }}
           EPOCHS: ${{ inputs.epochs }}
+          PROFILE: ${{ inputs.learning_profile }}
+          CREDIT: ${{ inputs.credit_window }}
         shell: pwsh
         run: |
           if ([int]$env:TRAIN_KIB -lt 1 -or [int]$env:TRAIN_KIB -gt 1024) { throw 'train_kib must be 1 to 1024' }
+          if ([int]$env:CREDIT -lt 1 -or [int]$env:CREDIT -gt 512) { throw 'credit_window must be 1 to 512' }
+          $weight = if ($env:PROFILE -eq 'semantic') { '0.3' } else { '0' }
           $extra = @()
           if (Test-Path previous/report.txt) { $extra = @('--resume-dir', 'previous') }
-          ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out language-results --preset $env:PRESET --train-kib $env:TRAIN_KIB --epochs $env:EPOCHS --budget-seconds 600 @extra
+          ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out language-results --preset $env:PRESET --train-kib $env:TRAIN_KIB --epochs $env:EPOCHS --budget-seconds 600 --credit-window $env:CREDIT --future-word-weight $weight @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content language-results/report.txt | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Upload model and evaluation only
@@ -101,6 +114,7 @@ jobs:
           path: |
             language-results/*.synthera
             language-results/metrics.csv
+            language-results/semantic.csv
             language-results/report.txt
             language-results/samples-*.txt
           if-no-files-found: warn

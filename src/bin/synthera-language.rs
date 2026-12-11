@@ -4,6 +4,8 @@ use synthera::{hash, model::{Config, Model, LazyModel, START}, train::{self, Tra
 
 #[path = "../benchmark_passages.rs"]
 mod benchmark_passages;
+#[path = "language/semantic.rs"]
+mod semantic;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -104,11 +106,11 @@ fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, val
 
 fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS]");
+        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -146,6 +148,12 @@ fn run(args: &[String]) -> Result<()> {
         return Err("invalid experiment bounds".into());
     }
     let config = Config { groups, active, width, chunk: get("--chunk", "64").parse()?, seed: get("--seed", "73").parse()? };
+    let credit_window: usize = get("--credit-window", &config.chunk.to_string()).parse()?;
+    let future_word_weight: f32 = get("--future-word-weight", "0").parse()?;
+    if !(1..=4096).contains(&credit_window) || !future_word_weight.is_finite()
+        || !(0.0..=1.0).contains(&future_word_weight) {
+        return Err("invalid training objective or credit window".into());
+    }
     let mut model = Model::new(config.clone())?;
     model.set_routing_interval(route)?;
     let start = Instant::now();
@@ -181,7 +189,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     let mut report = File::create(out.join("report.txt"))?;
     let baseline = bigram(&train, &valid);
-    writeln!(report, "preset={preset} parameters={} groups={groups} active={active} width={width} chunk={} route_every={route} seed={} lr={lr} epochs={epochs} budget_seconds={seconds}", model.config.parameter_count(), model.config.chunk, model.config.seed)?;
+    writeln!(report, "preset={preset} parameters={} groups={groups} active={active} width={width} chunk={} route_every={route} seed={} lr={lr} epochs={epochs} budget_seconds={seconds} credit_window={credit_window} future_word_weight={future_word_weight}", model.config.parameter_count(), model.config.chunk, model.config.seed)?;
     writeln!(report, "train_bytes={} train_sha256={}\nvalidation_bytes={} validation_sha256={}\nbigram_bpb={baseline:.6}", train.len(), hash::file(&t)?, valid.len(), hash::file(&v)?)?;
     writeln!(report, "Exact overlap audit passed on selected bytes only; near duplicates and shorter unaligned passages are not excluded.")?;
     if start_epoch > 0 {
@@ -194,10 +202,14 @@ fn run(args: &[String]) -> Result<()> {
     report.flush()?;
     let mut csv = File::create(out.join("metrics.csv"))?;
     writeln!(csv, "epoch,trained_bytes,train_bpb,validation_bpb,validation_accuracy,train_bytes_per_second,validation_bytes_per_second")?;
+    let mut semantics = File::create(out.join("semantic.csv"))?;
+    writeln!(semantics, "epoch,correct,questions,paired_correct,pairs,mean_log_margin")?;
+    writeln!(semantics, "{start_epoch},{}", semantic::report(&model))?;
+    semantics.flush()?;
     let mut latest_epoch = start_epoch;
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
     for epoch in start_epoch + 1..=end_epoch {
-        let fit = train::train_with_events(&mut model, &t, 1, lr, |event| {
+        let fit = train::train_with_learning_options(&mut model, &t, 1, lr, credit_window, future_word_weight, |event| {
             budget(start, seconds)?;
             if let TrainingEvent::EpochCompleted(s) = event { println!("epoch {epoch}: {}", s.summary()); }
             Ok(())
@@ -207,6 +219,10 @@ fn run(args: &[String]) -> Result<()> {
         if !loss.is_finite() { return Err("nonfinite validation loss".into()); }
         writeln!(csv, "{epoch},{},{:.6},{loss:.6},{:.6},{:.2},{:.2}", model.trained_bytes, fit.bits_per_byte(), score.accuracy(), fit.bytes_per_second(), score.bytes_per_second())?;
         csv.flush()?;
+        let semantic_result = semantic::report(&model);
+        writeln!(semantics, "{epoch},{semantic_result}")?;
+        semantics.flush()?;
+        println!("semantic epoch {epoch}: {semantic_result} (correct,questions,paired_correct,pairs,mean_log_margin)");
         let path = out.join(format!("epoch-{epoch}.synthera"));
         model.save(&path)?;
         let old_latest = latest_epoch;

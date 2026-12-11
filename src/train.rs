@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use crate::model::{Config, Group, LazyModel, Model, OnlineUpdate, Session, Trace, VOCAB, START};
 use crate::Result;
 
+#[path = "train/future_word.rs"]
+mod future_word;
+
 #[derive(Clone, Default, Debug)]
 pub struct Metrics {
     pub bytes: u64,
@@ -196,7 +199,16 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
     window: &[Trace],
     learning_rate: f32,
 ) -> Option<f64> {
+    update_objective::<THROUGH_TIME, SPAN>(model, window, learning_rate, None)
+}
+
+fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
+    model: &mut Model, window: &[Trace], learning_rate: f32,
+    mut auxiliary: Option<&mut future_word::Head>,
+) -> Option<f64> {
     if window.is_empty() { return None; }
+    let targets = auxiliary.as_ref().map(|_| future_word::targets(window));
+    let mut auxiliary_grad = auxiliary.as_ref().map(|head| vec![0.0f32; head.weights.len()]);
     let cfg = &model.config;
     let width = cfg.width;
     let units = cfg.groups * width;
@@ -255,6 +267,13 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
             }
             let index = step.input as usize * cfg.groups + g;
             gr[index] += d_gain * cell.gain * (1.0 - cell.gain * 0.5);
+        }
+
+        if let (Some(head), Some(grad), Some(target)) = (
+            auxiliary.as_deref(), auxiliary_grad.as_mut(),
+            targets.as_ref().and_then(|labels| labels[index]),
+        ) {
+            head.accumulate(step, target, scale, grad, &mut dv);
         }
 
         let mut previous_bus_gradient = vec![0.0f32; width];
@@ -322,6 +341,9 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
             norm_sq += a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
         }
     }
+    if let Some(grad) = &auxiliary_grad {
+        norm_sq += grad.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+    }
     let norm = norm_sq.sqrt() / window.len() as f64;
     let clip = if norm > 1.0 { (1.0 / norm) as f32 } else { 1.0 };
     let eta = learning_rate * clip / window.len() as f32;
@@ -337,6 +359,9 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
                 }
             }
         }
+    }
+    if let (Some(head), Some(grad)) = (auxiliary.as_deref_mut(), auxiliary_grad) {
+        for (weight, delta) in head.weights.iter_mut().zip(grad) { *weight -= eta * delta; }
     }
     Some(norm)
 }
@@ -365,8 +390,24 @@ pub fn train_with_progress(
 /// cancellation by returning an error; no checkpoint is written by this API.
 pub fn train_with_events(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    on_event: impl FnMut(TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    let credit_window = model.config.chunk;
+    train_with_learning_options(model, path, epochs, lr, credit_window, 0.0, on_event)
+}
+
+/// Experimental longer credit window and independent future word prediction.
+/// Both are training-only and leave the portable model format unchanged.
+/// A weight of zero and the original window reproduce the standard trainer.
+pub fn train_with_learning_options(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    credit_window: usize, future_word_weight: f32,
     mut on_event: impl FnMut(TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
+    if !(1..=4096).contains(&credit_window) || !future_word_weight.is_finite()
+        || !(0.0..=1.0).contains(&future_word_weight) {
+        return Err("invalid temporal credit window or auxiliary objective weight".into());
+    }
     if epochs == 0 || epochs > 100_000 || !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
         return Err("epochs must be positive and lr must be in (0, 1]".into());
     }
@@ -391,6 +432,8 @@ pub fn train_with_events(
         let mut epoch_metrics = Metrics::default();
         let mut epoch_done = 0u64;
         let mut optimizer = OptimizerTotals::default();
+        let mut auxiliary = (future_word_weight > 0.0).then(|| future_word::Head::new(
+            model.config.groups, model.config.width, model.config.seed, future_word_weight));
 
         let snapshot = |file_index: usize, file: &Path, file_done: u64,
                         file_total: u64, epoch_done: u64, total_metrics: &Metrics,
@@ -417,7 +460,7 @@ pub fn train_with_events(
             let mut reader = BufReader::new(File::open(file)?);
             let mut session = model.session();
             let mut input = START;
-            let mut window = Vec::with_capacity(model.config.chunk);
+            let mut window = Vec::with_capacity(credit_window);
             let mut buffer = [0u8; 65536];
             let mut file_done = 0u64;
             loop {
@@ -429,8 +472,11 @@ pub fn train_with_events(
                     epoch_metrics.record(&trace.probabilities, target);
                     session.observe(&trace.probabilities, target);
                     window.push(trace);
-                    if window.len() == model.config.chunk {
-                        if let Some(norm) = update(model, &window, lr) { optimizer.record(norm); }
+                    if window.len() == credit_window {
+                        if let Some(norm) = match auxiliary.as_mut() {
+                            Some(head) => update_objective::<true, { usize::MAX }>(model, &window, lr, Some(head)),
+                            None => update(model, &window, lr),
+                        } { optimizer.record(norm); }
                         window.clear();
                     }
                     input = target as u16;
@@ -445,7 +491,10 @@ pub fn train_with_events(
                     }
                 }
             }
-            if let Some(norm) = update(model, &window, lr) { optimizer.record(norm); }
+            if let Some(norm) = match auxiliary.as_mut() {
+                            Some(head) => update_objective::<true, { usize::MAX }>(model, &window, lr, Some(head)),
+                            None => update(model, &window, lr),
+                        } { optimizer.record(norm); }
         }
         let index = files.len() - 1;
         let completed = snapshot(
