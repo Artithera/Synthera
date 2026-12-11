@@ -270,4 +270,48 @@ mod tests {
         assert!(!contains(b"one two three", b"four"));
         assert!(!contains(b"one", b""));
     }
+    #[test]
+    fn resume_matches_uninterrupted_and_rejects_changed_corpus() -> Result<()> {
+        let root = env::temp_dir().join(format!("synthera-language-resume-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let train = root.join("train.txt");
+        let valid = root.join("valid.txt");
+        fs::write(&train, b"a cat sat on a mat.\na dog ran in the sun.\n".repeat(5))?;
+        fs::write(&valid, b"the cat ran to the tree.\n")?;
+        let execute = |name: &str, epochs: &str, prior: Option<&Path>| -> Result<()> {
+            let mut args = vec![
+                "--train".into(), train.to_string_lossy().into_owned(),
+                "--valid".into(), valid.to_string_lossy().into_owned(),
+                "--out".into(), root.join(name).to_string_lossy().into_owned(),
+                "--epochs".into(), epochs.into(),
+                "--train-kib".into(), "1".into(),
+                "--valid-kib".into(), "1".into(),
+            ];
+            if let Some(p) = prior {
+                args.extend(["--resume-dir".into(), p.to_string_lossy().into_owned()]);
+            }
+            run(&args)
+        };
+        execute("whole", "3", None)?;
+        execute("first", "2", None)?;
+        execute("resumed", "1", Some(&root.join("first")))?;
+        assert_eq!(
+            fs::read(root.join("whole/epoch-3.synthera"))?,
+            fs::read(root.join("resumed/epoch-3.synthera"))?
+        );
+        let report = fs::read_to_string(root.join("resumed/report.txt"))?;
+        assert_eq!(epoch_entry(&report, "latest_epoch")?, 3);
+        let best = epoch_entry(&report, "best_epoch")?;
+        assert!(root.join(format!("resumed/epoch-{best}.synthera")).is_file());
+        fs::write(&train, b"changed training text\n")?;
+        let err = execute("mismatch", "1", Some(&root.join("resumed"))).unwrap_err();
+        assert!(err.to_string().contains("train_sha256 mismatch"));
+        Ok(())
+    }
+
 }
