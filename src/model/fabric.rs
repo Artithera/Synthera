@@ -16,7 +16,10 @@ const MESH: u32 = 1024;
 const BIND: u32 = 2048;
 const REWIRE: u32 = 4096;
 const BANKED: u32 = 8192;
-const NAMES: [(&str, u32); 13] = [
+const HIERARCHY:u32=16384;
+const HIERARCHY_FIXED:u32=32768;
+const HIERARCHIES:u32=HIERARCHY|HIERARCHY_FIXED;
+const NAMES: [(&str, u32); 15] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -30,6 +33,8 @@ const NAMES: [(&str, u32); 13] = [
     ("bind", BIND),
     ("rewire", REWIRE),
     ("banked", BANKED),
+    ("hierarchy",HIERARCHY),
+    ("hierarchy-fixed",HIERARCHY_FIXED),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -43,6 +48,7 @@ pub(crate) struct Fabric {
     composition_offset: usize,
     mesh_offset: usize,
     source_offset: usize,
+    hierarchy_offset:usize,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -95,11 +101,14 @@ impl Fabric {
     }
 
     pub fn new(cfg: &Config, flags: u32) -> Result<Self> {
-        if flags == 0 || flags & !(255 | TRACE_READOUT | MESH | BIND | REWIRE | BANKED) != 0 {
+        if flags == 0 || flags & !(255 | TRACE_READOUT | MESH | BIND | REWIRE | BANKED | HIERARCHIES) != 0 {
             return Err("invalid SESF pathway flags".into());
         }
-        if flags & BANKED != 0 && (flags & !(BANKED | ELECTRIC) != 0 || cfg.active > cfg.groups/cfg.groups.div_ceil(64)) {
+        if flags & BANKED != 0 && (flags & !(BANKED | ELECTRIC | HIERARCHIES) != 0 || cfg.active > cfg.groups/cfg.groups.div_ceil(64)) {
             return Err("banked supports standard/electric only, with active groups fitting every bank".into());
+        }
+        if flags&HIERARCHIES!=0 && ((flags&HIERARCHIES).count_ones()!=1 || flags&!(ELECTRIC|BANKED|HIERARCHIES)!=0) {
+            return Err("hierarchy supports electric/banked only; choose learned or fixed gates".into());
         }
         let mut weights = Vec::new();
         if flags & SCALES != 0 {
@@ -151,6 +160,8 @@ impl Fabric {
                     ((j + cfg.width / 2) % cfg.width) as f32]);
             }
         }
+        let hierarchy_offset=weights.len();
+        if flags&HIERARCHIES!=0 {weights.extend(super::hierarchy::initialize(cfg.seed));}
         Ok(Self {
             flags,
             weights,
@@ -159,6 +170,7 @@ impl Fabric {
             composition_offset,
             mesh_offset,
             source_offset,
+            hierarchy_offset,
         })
     }
     pub fn spec(&self) -> String {
@@ -185,6 +197,13 @@ impl Fabric {
         self.flags & LINK != 0
     }
     pub fn banked(&self) -> bool { self.flags & BANKED != 0 }
+    pub fn hierarchy(&self)->bool {self.flags&HIERARCHIES!=0}
+    pub fn fixed_hierarchy(&self)->bool {self.flags&HIERARCHY_FIXED!=0}
+    pub fn hierarchy_weights(&self)->&[f32]{&self.weights[self.hierarchy_offset..]}
+    pub fn hierarchy_gradient<'a>(&self,grad:&'a mut[f32])->&'a mut[f32]{&mut grad[self.hierarchy_offset..]}
+    pub fn hierarchy_extension_of(&self,old:&Self)->bool {
+        self.hierarchy() && !old.hierarchy() && self.flags&!HIERARCHIES==old.flags && old.weights.is_empty()
+    }
     pub fn enhanced(&self) -> bool {
         self.flags & (ELECTRIC | CONSOLIDATE | TRACE_READOUT) != 0
     }

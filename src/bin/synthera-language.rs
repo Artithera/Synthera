@@ -153,7 +153,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --curriculum off|mixed");
-        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked");
+        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
@@ -257,8 +257,8 @@ fn run(args: &[String]) -> Result<()> {
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid training objective or credit window".into());
     }
-    if groups>256 && (pathways!=Some("electric,banked") && pathways!=Some("banked")) {
-        return Err("large presets require banked or electric,banked pathways".into());
+    if groups>256 && !matches!(pathways,Some("electric,banked"|"banked"|"electric,banked,hierarchy"|"electric,banked,hierarchy-fixed"|"banked,hierarchy"|"banked,hierarchy-fixed")) {
+        return Err("large presets require banked pathways, optionally electric and hierarchy".into());
     }
     if groups>256 && (optimizer=="momentum" || memory==Some(true) || future_word_weight!=0.0) {
         return Err("large presets require SGD or sparse momentum without retrieval/auxiliary".into());
@@ -349,7 +349,12 @@ fn run(args: &[String]) -> Result<()> {
             let actual=model.pathways();
             let mut active:Vec<_>=actual.split(',').collect();
             requested.sort_unstable();active.sort_unstable();
-            if requested!=active {return Err("init-run requires identical pathways".into());}
+            if requested!=active {
+                // A neutral shared decoder can be appended; other replacements remain prohibited.
+                if !requested.iter().any(|&s|s=="hierarchy"||s=="hierarchy-fixed") {return Err("init-run requires identical pathways or neutral hierarchy extension".into());}
+                model.enable_pathways(spec)?;
+                upgraded=true;
+            }
         }
         if memory.is_some_and(|enabled|enabled!=model.has_memory()) {return Err("init-run memory mode mismatch".into());}
         base_trained_bytes=model.trained_bytes;

@@ -9,6 +9,7 @@ use crate::{format, Result};
 pub(crate) mod memory;
 pub(crate) mod fabric;
 pub(crate) mod consolidation;
+pub(crate) mod hierarchy;
 
 pub const VOCAB: usize = 256;
 pub const INPUTS: usize = VOCAB + 1;
@@ -140,6 +141,7 @@ impl Plasticity {
 #[derive(Clone, Debug)]
 pub struct Session {
     fabric: fabric::State,
+    hierarchy: hierarchy::State,
     pool: Vec<Vec<CellTrace>>,
     v: Vec<f32>,
     pub(crate) c: Vec<f32>,
@@ -159,7 +161,7 @@ impl Session {
     pub fn new(config: &Config) -> Self {
         let units = config.groups * config.width;
         Self {
-            fabric: fabric::State::default(), pool: Vec::new(),
+            fabric: fabric::State::default(), hierarchy: hierarchy::State::default(), pool: Vec::new(),
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
             bus: vec![0.0; config.width],
             previous_bus: vec![0.0; config.width],
@@ -181,6 +183,9 @@ impl Session {
     pub fn retrieval_count(&self) -> u64 { self.fabric.lookups }
     pub fn routing_count(&self) -> u64 { self.fabric.decisions }
     pub fn group_updates(&self) -> u64 { self.fabric.updates }
+    pub fn hierarchy_statistics(&self)->(u64,[f64;2],[u64;2]) {
+        (self.hierarchy.steps,self.hierarchy.writes,self.hierarchy.boundaries)
+    }
 
     pub(crate) fn recycle(&mut self, trace: Trace) { self.pool.push(trace.cells); }
 
@@ -236,6 +241,7 @@ impl CellTrace {
 }
 
 pub(crate) struct Trace {
+    pub hierarchy: Option<Box<hierarchy::Trace>>,
     pub slow: Vec<f32>,
     pub memory: Option<Box<memory::Gradient>>,
     pub input: u16,
@@ -336,7 +342,9 @@ impl Model {
     pub fn enable_pathways(&mut self, spec: &str) -> Result<()> {
         let f = fabric::Fabric::parse(&self.config, spec)?;
         if self.fabric.flags == f.flags { return Ok(()); }
-        if self.fabric.flags != 0 { return Err("cannot replace learned SESF pathways".into()); }
+        if self.fabric.flags != 0 {
+            if !f.hierarchy_extension_of(&self.fabric) {return Err("cannot replace learned SESF pathways".into());}
+        }
         if f.selective() { self.enable_memory(); }
         self.fabric = f;
         Ok(())
@@ -409,7 +417,7 @@ impl Model {
             || session.bus.len() != self.config.width {
             return Err("invalid online input or session dimensions".into());
         }
-        if (self.fabric.trace_readout() || self.fabric.mesh()) && update == OnlineUpdate::All {
+        if (self.fabric.trace_readout() || self.fabric.mesh() || self.fabric.hierarchy()) && update == OnlineUpdate::All {
             return Err("trace and mesh pathways require backpropagation for full adaptation; use readout-only or bias-only".into());
         }
         let count = self.trained_bytes.checked_add(1).ok_or("training byte count overflow")?;
@@ -1063,6 +1071,9 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
             }
         }
     }
+    let hierarchy_trace=if fabric.hierarchy(){
+        hierarchy::forward(fabric.hierarchy_weights(),&mut session.hierarchy,input,&session.bus,&mut logits,fabric.fixed_hierarchy(),RECORD)
+    }else{None};
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut total = 0.0f32;
     for v in &mut logits {
@@ -1091,6 +1102,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     }
     session.ticks += 1;
     Trace {
+        hierarchy: hierarchy_trace,
         slow,
         memory: None,
         input,

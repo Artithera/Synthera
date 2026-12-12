@@ -277,6 +277,11 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let mut memory = model.memory.map(|_| crate::model::memory::Backward::new(window.len(), width));
     let mut pathways = (!model.fabric.weights.is_empty()).then(|| crate::model::fabric::Backward::new(&model.fabric));
 
+    let mut hierarchy= model.fabric.hierarchy().then(crate::model::hierarchy::Backward::default);
+    let mut means=[0.;2];
+    if hierarchy.is_some(){for step in window {if let Some(t)=&step.hierarchy {
+        for k in 0..2 {means[k]+=t.gates[k]/window.len() as f32;}
+    }}}
     for (index, step) in window.iter().enumerate().rev() {
         let active=step.cells.len();
         let scale=((active*width) as f32).sqrt().recip();
@@ -310,6 +315,10 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             crate::model::fabric::compress(&step.old_bus)
         } else { [0.;4] };
 
+        if let (Some(h),Some(trace),Some(path))=(&mut hierarchy,&step.hierarchy,&mut pathways) {
+            h.reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),trace,
+                step.input,&dlogits,&mut dbus,detach,model.fabric.fixed_hierarchy(),means);
+        }
         // Cross entropy -> output heads, differentiable routing gains and state.
         for (slot, cell) in step.cells.iter().enumerate() {
             let g = cell.index;
@@ -1036,6 +1045,9 @@ fn train_observed_impl(
     }
     if model.config.groups>256 && (!model.fabric.banked() || model.has_memory() || future_word_weight!=0.0 || (momentum && !sparse_momentum)) {
         return Err("large training requires banked, no retrieval/auxiliary, and SGD or sparse momentum".into());
+    }
+    if model.fabric.hierarchy() && (model.has_memory() || future_word_weight!=0.0) {
+        return Err("hierarchy requires retrieval and auxiliary objective off".into());
     }
     let supported = !model.has_memory() && credit_window * sequences <= 512
         && model.config.width <= 512 && model.config.active <= 4;
