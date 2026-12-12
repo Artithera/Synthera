@@ -439,9 +439,17 @@ impl Kernel {
 impl Drop for Kernel {
     fn drop(&mut self) {
         self.sample_local();
-        eprintln!("GPU local process memory (sampled maximum, bytes): {:?}", self.peak_local);
-        eprintln!("GPU adjoint traffic: upload_bytes={} readback_bytes={} dispatches={}",self.upload_bytes,self.readback_bytes,self.dispatches);
-        if self.resident.is_some(){eprintln!("GPU resident heads: hits={} misses={} replay_steps={}",self.cache_hits,self.cache_misses,self.resident_steps); }
+        if let Some(bytes)=self.peak_local {
+            eprintln!("  [GPU] Sampled VRAM: {:.2} MiB ({} bytes)",bytes as f64/1048576.,bytes);
+        }else{eprintln!("  [GPU] Sampled VRAM: unavailable");}
+        eprintln!("  [GPU] Transfers: {:.2} MiB up / {:.2} MiB down | {} dispatches",
+            self.upload_bytes as f64/1048576.,self.readback_bytes as f64/1048576.,self.dispatches);
+        eprintln!("        upload_bytes={} readback_bytes={}",self.upload_bytes,self.readback_bytes);
+        if self.resident.is_some(){
+            let hit_rate=100.*self.cache_hits as f64/(self.cache_hits+self.cache_misses).max(1) as f64;
+            eprintln!("  [GPU] Cache: {:.1}% hits ({} hit / {} miss) | {} replay updates",
+                hit_rate,self.cache_hits,self.cache_misses,self.resident_steps);
+        }
     }
 }
 

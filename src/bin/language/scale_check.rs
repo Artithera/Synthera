@@ -27,19 +27,26 @@ pub(super) fn run(args:&[String])->Result<()> {
     let cfg=Config{groups,active:1,width:128,chunk:32,seed:73};
     cfg.validate()?;
     let parameters=cfg.parameter_count();
-    println!("Allocating {parameters} FP32 parameters ({} bytes). No checkpoint will be written.",parameters*4);
+    console::heading("SYNTHERA  |  SCALE CHECK");
+    console::field("Preset",preset);
+    console::field("Parameters",console::count(parameters as u64));
+    console::field("FP32 weights",console::size(parameters as u64*4));
+    console::stage("Allocating model (no checkpoint will be written)...");
     let start=Instant::now();
     let mut model=Model::new(cfg)?;
     model.enable_pathways("electric,banked")?;
     model.set_routing_interval(1)?;
     let init=start.elapsed().as_secs_f64();
+    console::stage("Evaluating initial model...");
     let initial=train::evaluate_with_progress(&mut model,&v,|_,_|budget(start,120))?;
+    console::stage("Training...");
+    let mut progress=console::Progress::new();
     let clock=Instant::now();
     let mut updates=0;
     let fit=train::train_observed_batch_options(&mut model,&t,1,0.04,
         train::Learning{credit:32,auxiliary:0.0,momentum:true},true,device,
         train::BatchOptions{resident_heads:backend!="cpu",..train::BatchOptions::default()},
-        |_,e|{budget(start,120)?;if let TrainingEvent::EpochCompleted(s)=e {updates=s.optimizer_steps;println!("{}",s.summary());}Ok(())})?;
+        |_,e|{budget(start,120)?;if let TrainingEvent::Progress(ref s)=e {progress.update(s);}if let TrainingEvent::EpochCompleted(s)=e {updates=s.optimizer_steps;console::training(&s);}Ok(())})?;
     let training_seconds=clock.elapsed().as_secs_f64();
     let fitted=train::evaluate_with_progress(&mut model,&v,|_,_|budget(start,120))?;
     let peak=train::estimated_peak_rss_bytes().map(|v|v.to_string()).unwrap_or_default();
@@ -53,6 +60,8 @@ pub(super) fn run(args:&[String])->Result<()> {
     writeln!(report,"initialization_seconds={init:.6} training_seconds={training_seconds:.6} bytes_per_second={:.3} peak_process_bytes={peak} total_wall_seconds={:.6}",
         fit.bytes as f64/training_seconds.max(1e-9),start.elapsed().as_secs_f64())?;
     writeln!(report,"Allocation and short training smoke only; no checkpoint, no maturity claim. Full FP32 weights remain in host RAM.")?;
-    println!("Scale check completed: {}",out.display());
+    console::validation(&fitted,initial.bits_per_byte(),bigram(&raw,&valid),false);
+    console::heading("SCALE CHECK COMPLETE");
+    console::field("Results",out.display());
     Ok(())
 }

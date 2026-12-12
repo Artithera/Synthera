@@ -803,7 +803,7 @@ impl RateController {
         let next=(self.multiplier*0.5).max(self.schedule.floor);
         if next<self.multiplier {
             self.multiplier=next; self.reductions+=1;
-            eprintln!("adaptive learning rate: {reason}; multiplier={next:.6} observed_bytes={}",self.bytes);
+            eprintln!("  [Schedule] {reason}; LR multiplier {next:.6} after {} bytes",self.bytes);
         }
         self.bad=0;self.clipped=0;self.cooldown=8;
     }
@@ -825,13 +825,13 @@ impl HeadBackend {
         let kernel = if mode == TrainingBackend::Cpu { None }
         else if !supported {
             if mode == TrainingBackend::Gpu { return Err("GPU head training requires no retrieval, total credit <= 512, width <= 512 and active <= 4".into()); }
-            eprintln!("backend auto: unsupported GPU shape; using CPU");
+            eprintln!("  [Backend] CPU selected (GPU shape unsupported)");
             selected = Some(false); None
         } else {
             match gpu_head::Kernel::new() {
                 Ok(kernel) => Some(kernel),
                 Err(error) if mode == TrainingBackend::Auto => {
-                    eprintln!("backend auto: GPU unavailable ({error}); using CPU");
+                    eprintln!("  [Backend] GPU unavailable: {error}; using CPU");
                     selected = Some(false); None
                 }
                 Err(error) => return Err(error),
@@ -868,7 +868,7 @@ impl HeadBackend {
                 Ok(batch) => work.gpu_adjoints = Some(batch),
                 Err(error) if self.mode == TrainingBackend::Auto => {
                     // The batch has not mutated model weights or optimizer state.
-                    eprintln!("backend auto: GPU batch failed ({error}); using CPU");
+                    eprintln!("  [Backend] GPU batch failed: {error}; using CPU");
                     self.selected = Some(false);
                     self.kernel = None;
                     gpu = false;
@@ -901,8 +901,8 @@ impl HeadBackend {
                 // Require a margin to offset noise and device overhead.
                 let choose_gpu = gpu < cpu * 0.9;
                 self.selected = Some(choose_gpu);
-                eprintln!("backend auto: CPU {:.3} ms, GPU {:.3} ms per update; selected {}",
-                    cpu*1000.0, gpu*1000.0, if choose_gpu {"GPU"} else {"CPU"});
+                eprintln!("  [Backend] {} selected | CPU {:.3} ms/update | GPU {:.3} ms/update",
+                    if choose_gpu {"GPU"} else {"CPU"},cpu*1000.0,gpu*1000.0);
                 if !choose_gpu { self.kernel = None; }
             }
         }
@@ -914,10 +914,10 @@ impl HeadBackend {
 impl Drop for HeadBackend {
     fn drop(&mut self) {
         if self.mode != TrainingBackend::Cpu {
-            eprintln!("training backend updates: cpu={} gpu={}", self.used[0], self.used[1]);
+            eprintln!("  [Backend] Updates: CPU {} | GPU {}", self.used[0], self.used[1]);
         }
         if self.rate.schedule.adaptive || self.rate.schedule.warmup_bytes>0 || self.rate.schedule.decay_bytes>0 {
-            eprintln!("learning schedule: final_lr={:.8} adaptive_reductions={} observed_bytes={}",self.rate.last,self.rate.reductions,self.rate.bytes);
+            eprintln!("  [Schedule] Final LR {:.8} | reductions {} | exposure {} bytes",self.rate.last,self.rate.reductions,self.rate.bytes);
         }
     }
 }
@@ -1047,7 +1047,7 @@ fn train_observed_impl(
         if let Some(kernel)=&mut head_backend.kernel {
             if let Err(error)=kernel.enable_resident(model.config.groups,model.config.width) {
                 if backend==TrainingBackend::Gpu {return Err(error);}
-                eprintln!("resident GPU cache unavailable ({error}); using ordinary backend selection");
+                eprintln!("  [Backend] Resident cache unavailable: {error}; using ordinary selection");
             }
         }
     }

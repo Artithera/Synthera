@@ -94,7 +94,8 @@ pub(super) fn run(args:&[String], optimizer_study: bool)->Result<()> {
     let exe=env::current_exe()?;
     let mut rows=Vec::new();
     let start=Instant::now();
-    for &arm in arms {
+    for (index,&arm) in arms.iter().enumerate() {
+        console::heading(&format!("STUDY RUN {} / {}  |  {}",index+1,arms.len(),arm.name));
         // Parent limit is cooperative between children; every child also
         // has a short independent language-experiment budget.
         budget(start,300)?;
@@ -185,6 +186,7 @@ pub(super) fn grid(args:&[String])->Result<()> {
             // Rotate order to mitigate systematic hardware warmup effects.
             if start.elapsed()>=Duration::from_secs(300){break 'seeds;}
             let arm=GRID[(i+4*index)%GRID.len()];
+            console::heading(&format!("OPTIMIZER GRID {} / {}  |  {}  |  SEED {seed}",index*GRID.len()+i+1,3*GRID.len(),arm.name));
             let dir=out.join(format!("{}-{seed}",arm.name));
             let clock=Instant::now();
             let status=Command::new(&exe).arg("--train").arg(&train).arg("--valid").arg(&valid).arg("--out").arg(&dir)

@@ -22,6 +22,8 @@ mod batch_study;
 mod scale_check;
 #[path = "language/diverse_corpus.rs"]
 mod diverse_corpus;
+#[path = "language/console.rs"]
+mod console;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -261,6 +263,16 @@ fn run(args: &[String]) -> Result<()> {
     if groups>256 && (optimizer=="momentum" || memory==Some(true) || future_word_weight!=0.0) {
         return Err("large presets require SGD or sparse momentum without retrieval/auxiliary".into());
     }
+    console::heading("SYNTHERA  |  LANGUAGE TRAINING");
+    console::field("Preset",&preset);
+    console::field("Parameters",console::count(config.parameter_count() as u64));
+    console::field("Populations",format!("{} total / {} active",console::count(groups as u64),active));
+    console::field("Backend",&backend);
+    console::field("Optimizer",&optimizer);
+    console::field("Batch",format!("{} streams / {} bytes per update",sequences,effective_credit*sequences));
+    console::field("Learning rate",format!("{effective_lr:.6} / momentum {effective_beta:.3}"));
+    console::field("Output",out.display());
+    console::stage("Preparing corpus and checking split integrity...");
     let mut model:Model;
     let start = Instant::now();
     let raw = prefix(train_path, train_kib * 1024)?;
@@ -275,6 +287,10 @@ fn run(args: &[String]) -> Result<()> {
     fs::write(&t, &train)?;
     fs::write(&v, &valid)?;
     benchmark_passages::reject_shared_passages(&t, &v)?;
+    console::field("Training data",console::size(train.len() as u64));
+    console::field("Validation data",console::size(valid.len() as u64));
+    console::field("Stage exposure",console::size(train.len() as u64*u64::from(epochs)));
+    console::stage("Initializing model...");
     let prior = flags.get("--resume-dir").map(|dir| restore(Path::new(dir),lr,&t,&v)).transpose()?;
     let mut start_epoch=0u64;
     let mut best_epoch=0u64;
@@ -309,7 +325,7 @@ fn run(args: &[String]) -> Result<()> {
             publish_prior(&model,&latest_path,&out.join(format!("epoch-{start_epoch}.synthera")),upgraded)?;
         }
         if schedule.adaptive {schedule.initial_multiplier=multiplier.max(schedule.floor);options.schedule=schedule;}
-        println!("Resuming epoch {start_epoch}; prior best epoch {best_epoch} ({best:.6} BPB)");
+        console::stage(&format!("Resuming epoch {start_epoch}; prior best epoch {best_epoch} ({best:.6} BPB)"));
     }else if let Some(dir)=flags.get("--init-run") {
         let dir=Path::new(dir);
         let prior_report=fs::read_to_string(dir.join("report.txt"))?;
@@ -338,7 +354,7 @@ fn run(args: &[String]) -> Result<()> {
         if memory.is_some_and(|enabled|enabled!=model.has_memory()) {return Err("init-run memory mode mismatch".into());}
         base_trained_bytes=model.trained_bytes;
         init_source=Some((checkpoint,epoch,hash::file(&previous_train)?));
-        println!("Initializing new data stage from epoch {epoch}; prior exposure {base_trained_bytes} bytes");
+        console::stage(&format!("Initializing from epoch {epoch}; prior exposure {}",console::size(base_trained_bytes)));
     }else{
         model=Model::new(config.clone())?;
         if let Some(spec)=pathways {model.enable_pathways(spec)?;}
@@ -363,7 +379,10 @@ fn run(args: &[String]) -> Result<()> {
         writeln!(report, "latest_epoch={start_epoch} adaptive_multiplier={}",schedule.initial_multiplier)?;
         report.flush()?;
     }
+    console::stage("Evaluating initial model...");
     let initial = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
+    console::field("Initial validation BPB",format!("{:.6}",initial.bits_per_byte()));
+    console::field("Bigram reference",format!("{baseline:.6}"));
     writeln!(report, "initial_bpb={:.6}", initial.bits_per_byte())?;
     report.flush()?;
     let mut csv = File::create(out.join("metrics.csv"))?;
@@ -383,8 +402,12 @@ fn run(args: &[String]) -> Result<()> {
     writeln!(contexts, "{}", context::HEADER)?;
     context::report(&model, &valid, start_epoch, &mut contexts, || budget(start, seconds))?;
     let mut latest_epoch = start_epoch;
+    let mut previous_loss=initial.bits_per_byte();
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
     for epoch in start_epoch + 1..=end_epoch {
+        console::heading(&format!("EPOCH {epoch} / {end_epoch}"));
+        console::stage("Training...");
+        let mut progress=console::Progress::new();
         let before = train::process_cpu_time();
         let learning=train::Learning{credit:credit_window, auxiliary:future_word_weight, momentum:optimizer!="sgd"};
         let train_clock=Instant::now();
@@ -394,12 +417,13 @@ fn run(args: &[String]) -> Result<()> {
         let mut reductions=0;
         let observe = |_: &Model, event: TrainingEvent| -> Result<()> {
             budget(start, seconds)?;
+            if let TrainingEvent::Progress(ref s)=event {progress.update(s);}
             if let TrainingEvent::EpochCompleted(s) = event {
                 updates=s.optimizer_steps;
                 final_lr=s.effective_learning_rate;
                 multiplier=s.adaptive_multiplier;
                 reductions=s.adaptive_reductions;
-                println!("epoch {epoch}: {}", s.summary());
+                console::training(&s);
             }
             Ok(())
         };
@@ -411,6 +435,7 @@ fn run(args: &[String]) -> Result<()> {
         cumulative_train+=train_wall;
         cumulative_updates+=updates;
         let fitted = train::process_cpu_time();
+        console::stage("Evaluating held out text...");
         let score = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
         let evaluated = train::process_cpu_time();
         let peak = train::estimated_peak_rss_bytes().map(|n| n.to_string()).unwrap_or_default();
@@ -431,10 +456,15 @@ fn run(args: &[String]) -> Result<()> {
         let semantic_result = semantic::report(&model);
         writeln!(semantics, "{epoch},{semantic_result}")?;
         semantics.flush()?;
-        println!("semantic epoch {epoch}: {semantic_result} (correct,questions,paired_correct,pairs,mean_log_margin)");
+        console::validation(&score,previous_loss,baseline,loss<best);
+        previous_loss=loss;
+        console::semantic(&semantic_result);
+        console::field("Peak process RAM",if peak.is_empty() {"unavailable".into()}else{peak.parse::<u64>().map(console::size).unwrap_or_else(|_|"unavailable".into())});
+        console::stage("Testing context dependence...");
         context::report(&model, &valid, epoch, &mut contexts, || budget(start, seconds))?;
         budget(start, seconds)?;
         let path = out.join(format!("epoch-{epoch}.synthera"));
+        console::stage(&format!("Saving checkpoint: {}",path.display()));
         model.save(&path)?;
         let old_latest = latest_epoch;
         let old_best = best_epoch;
@@ -455,6 +485,7 @@ fn run(args: &[String]) -> Result<()> {
             }
         }
         if improved && samples_enabled {
+            console::stage("Generating language samples...");
             let mut lazy = LazyModel::load(&path, groups.min(64))?;
             let mut samples = File::create(out.join(format!("samples-{epoch}.txt")))?;
             for (i, prompt) in PROMPTS.iter().enumerate() {
@@ -469,10 +500,18 @@ fn run(args: &[String]) -> Result<()> {
                 writeln!(samples, "prompt={prompt}\nvalid_utf8={valid_utf8} copied_32byte_windows={copied}/{}\ncontinuation={:?}\n", bytes.len().saturating_sub(31), String::from_utf8_lossy(&bytes))?;
             }
         }
-        println!("validation epoch {epoch}: {loss:.6} BPB (bigram {baseline:.6})");
+        console::field("Checkpoint",if improved {"saved (new best)"}else{"saved (latest)"});
+        console::field("Run elapsed",console::duration(start.elapsed()));
     }
     writeln!(report, "selected={} beats_bigram={} improvement_over_initial={:.6}\nManual review required: grammaticality, coherence, originality and prompt relevance. BPB alone does not establish intelligence.", out.join(format!("epoch-{best_epoch}.synthera")).display(), best < baseline, initial.bits_per_byte() - best)?;
-    println!("Language experiment completed: {}", out.display());
+    console::heading("TRAINING COMPLETE");
+    console::field("Best epoch",best_epoch);
+    console::field("Best validation BPB",format!("{best:.6}"));
+    console::field("Improvement vs bigram",format!("{:+.2}%",100.*(baseline-best)/baseline.max(1e-9)));
+    console::field("Total training time",console::duration(Duration::from_secs_f64(cumulative_train)));
+    console::field("Total elapsed",console::duration(start.elapsed()));
+    console::field("Selected checkpoint",out.join(format!("epoch-{best_epoch}.synthera")).display());
+    console::field("Results",out.display());
     Ok(())
 }
 
