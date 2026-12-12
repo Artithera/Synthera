@@ -1,14 +1,59 @@
 # Synthera
 
-**Synthera is a general purpose recurrent learning project. Its goal is to learn reusable behavior with less training time, computation and memory.**
+**A general purpose adaptive neural substrate designed to learn faster and use less computation, RAM and VRAM than Transformers.**
 
-The **Sparse Electrochemical State Fabric (SESF)** uses sparse populations and persistent neural state. The experimental [continuous substrate](docs/SUBSTRATE.md) accepts numerical observations and discrete symbols through shared interfaces. Each population receives continuous activity and prior context. No neuron is assigned a subject or modality. The original byte engine remains the language baseline and powers Synthera Studio.
+Synthera develops the **Sparse Electrochemical State Fabric (SESF)**, a recurrent architecture with sparse neural populations, persistent internal state and adaptive learning. The long term goal is general intelligence per unit of computation, not simply a different language model. Neurons should acquire reusable computational functions through learning, independently of whether observations represent language, numerical relationships, spatial activity or other modalities.
 
-**Current evidence.** Sparse gradient storage and revised projection loops reduced mean training wall time by **20% to 26%** across four short tasks. All 12 default checkpoints matched the previous build byte for byte. In a [comparison with small Transformers](docs/HORIZONS.md), the substrate performed better on motion and worse on modular arithmetic. Language results depended on the budget. All models struggled with unfamiliar symbolic rules. Greedy text still repeats phrases.
+Synthera is experimental. Its current results support continued research, not a claim of general intelligence or universal superiority over Transformers.
 
-The substrate can now predict encoded observations one, two and four steps ahead using the same learned map. Longer supervision improved future motion forecasts but increased training cost and hurt immediate motion accuracy. It remains optional.
+[Research roadmap](https://github.com/Artithera/Synthera/issues/9) · [Continuous substrate](docs/SUBSTRATE.md) · [Transformer comparisons](docs/HORIZONS.md) · [Development and GPU results](docs/DEVELOPMENT.md) · [Run Synthera](#run-synthera) · [Research library](#research-library)
 
-[Continuous substrate](docs/SUBSTRATE.md) · [Development and GPU results](docs/DEVELOPMENT.md) · [Language results](#research-results) · [Run Synthera](#run-synthera) · [Research library](#research-library)
+## Architecture
+
+| | Original byte SESF | Continuous SESF |
+| --- | --- | --- |
+| Role | Current default and language control | Experimental general adaptive substrate |
+| Observations | Raw bytes | Continuous frames and symbols through shared interfaces |
+| Computation | Sparse recurrent groups and multiscale traces | Sparse recurrent populations, shared state and prediction residuals |
+| Learning | Bounded temporal credit, sparse optimizers, optional memory | Learned retention, adaptive plasticity, latent forecasting and experimental recruitment |
+| Output | Byte prediction | Shared symbol and continuous output adapters |
+| Acceleration | CPU and restricted Direct3D 11 training | CPU training and resident Direct3D 11 batch inference |
+| Checkpoints | Versions 3 through 7 | Version 8 |
+
+The continuous substrate currently uses a 16 dimensional internal representation, one selected population per observation and 18,960 parameters in its default experimental shape. Its router and populations receive no domain labels. Shared interfaces let the same recurrent substrate process different types of observations, but sharing weights does not yet establish shared concepts or cross domain knowledge transfer.
+
+The original byte engine powers Synthera Studio and remains available as a tested control. Both implementations preserve bounded recurrent state rather than requiring an expanding attention cache. The continuous implementation is the focus of the proposed **SESF 3.0: General Adaptive Computation** research phase.
+
+## Current research results
+
+The latest [controlled comparison](docs/HORIZONS.md) evaluates continuous SESF against one and two block Rust Transformers using the same input interfaces, held out observations, three seeds and a reported 125 ms CPU training budget.
+
+| Metric (lower is better) | Adaptive SESF | Transformer 1 | Transformer 2 |
+| --- | ---: | ---: | ---: |
+| Motion RMSE | **0.294** | 0.418 | 0.382 |
+| Mathematics RMSE | 0.679 | **0.569** | 0.591 |
+| Symbol loss (bits/symbol) | **8.132** | 11.471 | 11.444 |
+| Prose BPB | 4.201 | 4.233 | **4.176** |
+
+- **20% to 26% less training wall time** than the previous continuous substrate trainer across four tasks. All twelve default checkpoint hashes matched.
+- **99.90% less local gradient storage** in the illustrative case of one visited population out of 1,024 (624 instead of 638,976 FP32 values). This is not a total memory reduction.
+- Approximately **6 to 9 times faster GPU batch inference** than a single CPU thread on the GTX 1070 in the earlier substrate study. Initialization is excluded; this does not measure serial generation or training.
+- Optional latent prediction at one, two and four steps improves future motion forecasting at additional compute cost. One step prediction with full credit remains the default.
+
+The comparison consists of 84 small controlled runs, not a comparison with large production Transformers. The substrate remains weaker on modular arithmetic, and all models perform poorly on unfamiliar symbolic rules. Fixed population configurations often outperform recruitment; knowledge transfer is inconsistent and greedy generation repeats phrases. Total RAM and general inference advantages are unproven. Latest GPU and Linux verification is outstanding.
+
+## Research direction
+
+The next milestone is demonstrating that SESF's advantages grow with capacity and context length while improving generalization.
+
+1. Diagnose symbolic and mathematical learning failures using fair controls and independent evaluation.
+2. Scale internal representation width, stored population capacity and active computation independently.
+3. Improve temporal credit assignment, selective plasticity, stable memory and developmental recruitment.
+4. Develop resident GPU substrate training with sparse updates and minimal synchronization or transfers.
+5. Measure long context learning, abstraction, retention and cross domain transfer against tuned Transformer and recurrent controls.
+6. Promote mechanisms only when replicated measurements establish better capability per unit of computation.
+
+The [active research roadmap](https://github.com/Artithera/Synthera/issues/9) tracks completed work, open questions, concrete experiments and advancement gates. [AGENTS.md](AGENTS.md) defines the engineering and resource constraints.
 
 ## Work with a shared neural state
 
@@ -37,7 +82,9 @@ The [stream specification and study commands](docs/SUBSTRATE.md) cover training,
 
 For an optimization that preserves predictions, verify the outputs and measure the savings. When a change affects predictions, report both the quality gain and its cost. Faster training is useful when it reaches the same quality sooner. A slower method can earn its cost if it reaches a higher level of capability within the same budget.
 
-## Research results
+## Earlier byte SESF research results
+
+The following experiments document the original byte engine and its development. They use different corpora, budgets and architectures from the continuous substrate comparison above; they are historical controls rather than a ranking across all studies.
 
 Bits per byte (BPB) measures how much probability the model assigns to the actual next byte. Lower is better. Accuracy counts how often the most likely byte is correct. Neither score establishes that a continuation makes sense.
 
@@ -120,7 +167,7 @@ A model can activate two groups per byte yet benefit from keeping more than two 
 
 Six slots were the smallest tested cache that consistently beat the control on both inputs. Loss and accuracy stayed the same across cache sizes. The weight figures exclude the router, session, allocator and other process memory. They cannot establish peak RAM usage. Training currently loads all weights. GPU results are specific to the [training configuration](docs/DEVELOPMENT.md) and [inference workload](docs/SUBSTRATE.md).
 
-## How SESF works
+## How the original byte SESF works
 
 1. **Route.** A learned router selects a subset of groups using the input byte and recent activity. The ordinary default uses two of eight groups, width 32, with routing every 32 bytes. The language harness routes every byte by default.
 2. **Update state.** Active neurons update fast voltage and slower chemical and protein traces. These names describe numerical state at different time scales. A shared relay passes information between groups. Inactive groups retain their state.
@@ -176,6 +223,15 @@ Use `--pathways consolidate,recruit --optimizer momentum --memory off` to train 
 
 ## Compare models
 
+Reproduce the current continuous substrate comparison with the diverse corpus split and a fresh output directory:
+
+```bash
+cargo build --release --locked --bin synthera-substrate
+./target/release/synthera-substrate.exe compare data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/horizons-v1
+```
+
+See [HORIZONS.md](docs/HORIZONS.md) for the matched budget protocol, calibration, resource measurements and limitations.
+
 Optional [Windows GPU training](docs/GPU_TRAINING.md) uses batched vocabulary head gradients and state adjoints. Select `--backend gpu` explicitly or `--backend auto` to calibrate at runtime; CPU remains the default. The experimental `--sequences` option batches independent blocks with parallel CPU forward processing. The `sparse4m` and `sparse17m` presets pair larger stored capacity with one active group.
 
 The [capacity study](docs/SESF_CAPACITY.md) tests larger stored models at a short training time target rather than restricting total parameter count. It also compares ordinary momentum with event based sparse group momentum.
@@ -216,6 +272,9 @@ cargo test --locked --release --lib delayed_distractor_report -- --ignored --noc
 
 | Question | Evidence and reproduction steps |
 | --- | --- |
+| What is the current general adaptive architecture? | [Continuous substrate](docs/SUBSTRATE.md) · [Forecast horizons and Transformer comparisons](docs/HORIZONS.md) |
+| How do populations develop and how is GPU acceleration tested? | [Development and GPU results](docs/DEVELOPMENT.md) · [Hierarchy](docs/HIERARCHY.md) · [Scaling](docs/SCALING.md) |
+| What is next? | [Active research roadmap](https://github.com/Artithera/Synthera/issues/9) |
 | How does the model work and what failed? | [Architecture and experiment notebook](docs/ARCHITECTURE.md) |
 | Can it generate coherent language? | [Language milestone](docs/LANGUAGE_MILESTONE.md) · [Language workflow](.github/workflows/language.yml) |
 | Where do CPU time and RAM go? | [CPU inference](docs/CPU_INFERENCE.md) · [Routing on documentation](docs/PERL_POD_ROUTING_PILOT.md) |
