@@ -18,6 +18,7 @@ pub(crate) struct State {
     pub steps:u64,
     pub writes:[f64;2],
     pub boundaries:[u64;2],
+    phase:[f32;2],
 }
 #[derive(Clone,Debug)]
 pub(crate) struct Trace {
@@ -25,6 +26,7 @@ pub(crate) struct Trace {
     x:V,m:V,s:V,
     mc:V,sc:V,
     pub gates:[f32;2],
+    writes:[f32;2],
 }
 pub(crate) fn initialize(seed:u64)->Vec<f32>{
     let mut w=vec![0.;PARAMS];
@@ -44,22 +46,38 @@ fn gate(w:&[f32],k:usize,x:&V,old:&V,fixed:bool)->f32 {
     sigmoid(w[at]+(0..D).map(|j|w[at+1+j]*(x[j]-old[j])).sum::<f32>()*SCALE)
 }
 pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
-    logits:&mut [f32;VOCAB],fixed:bool,record:bool)->Option<Box<Trace>> {
+    logits:&mut [f32;VOCAB],fixed:bool,hard:bool,record:bool)->Option<Box<Trace>> {
     let old=st.clone();
     let mut x=[0.;D];let mut mc=[0.;D];let mut m=[0.;D];
     let mut sc=[0.;D];let mut s=[0.;D];
     for j in 0..D {
         let n=(j+D-1)%D;
         x[j]=(w[input as usize*D+j]+0.45*old.x[j]+0.25*old.x[n]+4.*bus[j%bus.len()]).tanh();
-        mc[j]=(x[j]+0.5*old.m[j]+0.3*old.m[n]).tanh();
+        // Coarse candidate is evaluated below only when needed.
     }
     let p=gate(w,0,&x,&old.x,fixed);
-    for j in 0..D {
-        m[j]=old.m[j]+p*(mc[j]-old.m[j]);
-        sc[j]=(m[j]+0.5*old.s[j]+0.3*old.s[(j+D-1)%D]).tanh();
+    // A causal learned phase accumulator emits variable length events.
+    // It avoids the all-off collapse of a threshold initialized below 0.5.
+    // Gradients through the discrete phase and event decision are surrogate,
+    // not exact; the soft control retains exact differentiability.
+    let mp=if hard {
+        st.phase[0]+=p;
+        if st.phase[0]>=1. {st.phase[0]-=1.;1.}else{0.}
+    }else{p};
+    if mp>0. || record {
+        for j in 0..D {mc[j]=(x[j]+0.5*old.m[j]+0.3*old.m[(j+D-1)%D]).tanh();}
     }
+    for j in 0..D {m[j]=old.m[j]+mp*(mc[j]-old.m[j]);}
     let q=gate(w,1,&m,&old.m,fixed);
-    for j in 0..D {s[j]=old.s[j]+q*(sc[j]-old.s[j]);}
+    let sp=if hard {
+        st.phase[1]=(st.phase[1]+q).min(2.);
+        // A higher level event can only consume a completed lower level event.
+        if mp==1. && st.phase[1]>=1. {st.phase[1]-=1.;1.}else{0.}
+    }else{q};
+    if sp>0. || record {
+        for j in 0..D {sc[j]=(m[j]+0.5*old.s[j]+0.3*old.s[(j+D-1)%D]).tanh();}
+    }
+    for j in 0..D {s[j]=old.s[j]+sp*(sc[j]-old.s[j]);}
     for (row,logit) in w[HEAD..].chunks_exact(2*D).zip(logits.iter_mut()){
         let mut sum=0.;
         for j in 0..D {sum+=row[j]*m[j]+row[D+j]*s[j];}
@@ -67,9 +85,9 @@ pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
     }
     st.x=x;st.m=m;st.s=s;st.steps+=1;
     for (k,v) in [p,q].into_iter().enumerate(){
-        st.writes[k]+=f64::from(v);st.boundaries[k]+=u64::from(v>=0.5);
+        st.writes[k]+=f64::from(v);st.boundaries[k]+=u64::from(if hard {[mp,sp][k]==1.}else{v>=0.5});
     }
-    record.then(||Box::new(Trace{old,x,m,s,mc,sc,gates:[p,q]}))
+    record.then(||Box::new(Trace{old,x,m,s,mc,sc,gates:[p,q],writes:[mp,sp]}))
 }
 
 #[derive(Default)]
@@ -99,19 +117,20 @@ impl Backward {
             }
         }
         let [p,q]=tr.gates;
+        let [mp,sp]=tr.writes;
         let mut ox=[0.;D];let mut om=[0.;D];let mut os=[0.;D];
         let mut dq=2.*RATIO*(means[1]-TARGET[1]);
         for j in 0..D {
             dq+=ds[j]*(tr.sc[j]-tr.old.s[j]);
-            let d=ds[j]*q*(1.-tr.sc[j]*tr.sc[j]);
-            dm[j]+=d;os[j]+=ds[j]*(1.-q)+0.5*d;os[(j+D-1)%D]+=0.3*d;
+            let d=ds[j]*sp*(1.-tr.sc[j]*tr.sc[j]);
+            dm[j]+=d;os[j]+=ds[j]*(1.-sp)+0.5*d;os[(j+D-1)%D]+=0.3*d;
         }
         reverse_gate(w,grad,1,q,dq,&tr.m,&tr.old.m,&mut dm,&mut om,fixed);
         let mut dp=2.*RATIO*(means[0]-TARGET[0]);
         for j in 0..D {
             dp+=dm[j]*(tr.mc[j]-tr.old.m[j]);
-            let d=dm[j]*p*(1.-tr.mc[j]*tr.mc[j]);
-            dx[j]+=d;om[j]+=dm[j]*(1.-p)+0.5*d;om[(j+D-1)%D]+=0.3*d;
+            let d=dm[j]*mp*(1.-tr.mc[j]*tr.mc[j]);
+            dx[j]+=d;om[j]+=dm[j]*(1.-mp)+0.5*d;om[(j+D-1)%D]+=0.3*d;
         }
         reverse_gate(w,grad,0,p,dp,&tr.x,&tr.old.x,&mut dx,&mut ox,fixed);
         for j in 0..D {
@@ -135,7 +154,7 @@ mod tests {
             let mut st=State::default();let mut loss=0.;
             for input in inputs {
                 let mut logits=[0.;VOCAB];
-                forward(w,&mut st,input,&[0.01;8],&mut logits,false,false);
+                forward(w,&mut st,input,&[0.01;8],&mut logits,false,false,false);
                 loss+=logits[3];
             }
             loss+inputs.len() as f32*RATIO*(0..2).map(|k|
@@ -143,7 +162,7 @@ mod tests {
         };
         let mut st=State::default();let mut traces=Vec::new();
         for input in inputs {
-            traces.push(forward(&w,&mut st,input,&[0.01;8],&mut [0.;VOCAB],false,true).unwrap());
+            traces.push(forward(&w,&mut st,input,&[0.01;8],&mut [0.;VOCAB],false,false,true).unwrap());
         }
         let means=st.writes.map(|s|(s/inputs.len() as f64) as f32);
         let mut backward=Backward::default();let mut grad=vec![0.;PARAMS];
@@ -156,4 +175,23 @@ mod tests {
             assert!(((a-b)/0.004-grad[i]).abs()<2e-5,"parameter {i}: numerical {} analytic {}",(a-b)/0.004,grad[i]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hard_events_skip_and_nest_without_changing_traced_predictions(){
+    let w=initialize(73);
+    let mut a=State::default();let mut b=State::default();
+    for i in 0..256 {
+        let mut x=[0.;VOCAB];let mut y=[0.;VOCAB];
+        let tr=forward(&w,&mut a,(i%8) as u16,&[0.1;8],&mut x,false,true,true).unwrap();
+        forward(&w,&mut b,(i%8) as u16,&[0.1;8],&mut y,false,true,false);
+        assert_eq!(x,y);
+        assert_eq!(a.m,b.m);assert_eq!(a.s,b.s);
+        if tr.writes[0]==0. {assert_eq!(tr.old.m,tr.m);}
+        if tr.writes[1]==0. {assert_eq!(tr.old.s,tr.s);}
+        assert!(tr.writes[1]<=tr.writes[0]);
+    }
+    assert!((55..=75).contains(&a.boundaries[0]));
+    assert!((12..=20).contains(&a.boundaries[1]));
 }

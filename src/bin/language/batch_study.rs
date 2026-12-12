@@ -251,6 +251,7 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
         ("base128","electric,banked","4","128"),
         ("fixed128","electric,banked,hierarchy-fixed","4","128"),
         ("learned128","electric,banked,hierarchy","4","128"),
+        ("hard128","electric,banked,hierarchy-hard","4","128"),
         ("base512","electric,banked","1","512"),
         ("learned512","electric,banked,hierarchy","1","512"),
     ];
@@ -262,7 +263,7 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
         for i in 0..arms.len(){
             if start.elapsed()>=Duration::from_secs(300){break 'seeds;}
             let (name,pathways,seq,credit)=arms[(i+index)%arms.len()];
-            console::heading(&format!("HIERARCHY STUDY {} / 15 | {name} | SEED {seed}",index*arms.len()+i+1));
+            console::heading(&format!("HIERARCHY STUDY {} / 18 | {name} | SEED {seed}",index*arms.len()+i+1));
             let dir=out.join(format!("{name}-{seed}"));
             let clock=Instant::now();
             let status=Command::new(&exe).arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
@@ -292,7 +293,7 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
             csv.flush()?;
         }
     }
-    console::field("Completed",format!("{completed} / 15"));
+    console::field("Completed",format!("{completed} / 18"));
     console::field("Results",out.display());
     Ok(())
 }

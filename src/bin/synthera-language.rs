@@ -154,7 +154,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
-        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed");
+        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed hierarchy-hard");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
@@ -261,7 +261,7 @@ fn run(args: &[String]) -> Result<()> {
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid training objective or credit window".into());
     }
-    if groups>256 && !matches!(pathways,Some("electric,banked"|"banked"|"electric,banked,hierarchy"|"electric,banked,hierarchy-fixed"|"banked,hierarchy"|"banked,hierarchy-fixed")) {
+    if groups>256 && !matches!(pathways,Some("electric,banked"|"banked"|"electric,banked,hierarchy"|"electric,banked,hierarchy-fixed"|"banked,hierarchy"|"banked,hierarchy-fixed"|"electric,banked,hierarchy-hard"|"banked,hierarchy-hard")) {
         return Err("large presets require banked pathways, optionally electric and hierarchy".into());
     }
     if groups>256 && (optimizer=="momentum" || memory==Some(true) || future_word_weight!=0.0) {
@@ -355,7 +355,7 @@ fn run(args: &[String]) -> Result<()> {
             requested.sort_unstable();active.sort_unstable();
             if requested!=active {
                 // A neutral shared decoder can be appended; other replacements remain prohibited.
-                if !requested.iter().any(|&s|s=="hierarchy"||s=="hierarchy-fixed") {return Err("init-run requires identical pathways or neutral hierarchy extension".into());}
+                if !requested.iter().any(|&s|s=="hierarchy"||s=="hierarchy-fixed"||s=="hierarchy-hard") {return Err("init-run requires identical pathways or neutral hierarchy extension".into());}
                 model.enable_pathways(spec)?;
                 upgraded=true;
             }
@@ -418,7 +418,7 @@ fn run(args: &[String]) -> Result<()> {
     let mut contexts = File::create(out.join("context.csv"))?;
     writeln!(contexts, "{}", context::HEADER)?;
     context::report(&model, &valid, start_epoch, &mut contexts, || budget(start, seconds))?;
-    let hierarchical=model.pathways().split(',').any(|s|s=="hierarchy"||s=="hierarchy-fixed");
+    let hierarchical=model.pathways().split(',').any(|s|matches!(s,"hierarchy"|"hierarchy-fixed"|"hierarchy-hard"));
     if hierarchical {hierarchy_report(&model,&valid,start_epoch,&out,||budget(start,seconds))?;}
     let mut latest_epoch = start_epoch;
     let mut previous_loss=initial.bits_per_byte();
@@ -555,9 +555,12 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
     let file=out.join("hierarchy.csv");
     let new=!file.exists();
     let mut csv=fs::OpenOptions::new().create(true).append(true).open(file)?;
-    if new {writeln!(csv,"epoch,bytes,mean_medium_gate,mean_slow_gate,medium_above_half,slow_above_half")?;}
+    if new {writeln!(csv,"epoch,bytes,mean_medium_gate,mean_slow_gate,medium_events_or_thresholds,slow_events_or_thresholds")?;}
     writeln!(csv,"{epoch},{steps},{:.8},{:.8},{},{}",means[0],means[1],hard[0],hard[1])?;
     console::field("Hierarchy gates",format!("medium {:.4} / slow {:.4}",means[0],means[1]));
+    if model.pathways().split(',').any(|s|s=="hierarchy-hard") {
+        console::field("Discrete state updates",format!("medium {:.2}% / slow {:.2}%",100.*hard[0] as f64/steps as f64,100.*hard[1] as f64/steps as f64));
+    }
     Ok(())
 }
 

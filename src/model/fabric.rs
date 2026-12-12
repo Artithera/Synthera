@@ -18,8 +18,9 @@ const REWIRE: u32 = 4096;
 const BANKED: u32 = 8192;
 const HIERARCHY:u32=16384;
 const HIERARCHY_FIXED:u32=32768;
-const HIERARCHIES:u32=HIERARCHY|HIERARCHY_FIXED;
-const NAMES: [(&str, u32); 15] = [
+const HIERARCHY_HARD:u32=65536;
+const HIERARCHIES:u32=HIERARCHY|HIERARCHY_FIXED|HIERARCHY_HARD;
+const NAMES: [(&str, u32); 16] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -35,6 +36,7 @@ const NAMES: [(&str, u32); 15] = [
     ("banked", BANKED),
     ("hierarchy",HIERARCHY),
     ("hierarchy-fixed",HIERARCHY_FIXED),
+    ("hierarchy-hard",HIERARCHY_HARD),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -199,6 +201,7 @@ impl Fabric {
     pub fn banked(&self) -> bool { self.flags & BANKED != 0 }
     pub fn hierarchy(&self)->bool {self.flags&HIERARCHIES!=0}
     pub fn fixed_hierarchy(&self)->bool {self.flags&HIERARCHY_FIXED!=0}
+    pub fn hard_hierarchy(&self)->bool {self.flags&HIERARCHY_HARD!=0}
     pub fn hierarchy_weights(&self)->&[f32]{&self.weights[self.hierarchy_offset..]}
     pub fn hierarchy_gradient<'a>(&self,grad:&'a mut[f32])->&'a mut[f32]{&mut grad[self.hierarchy_offset..]}
     pub fn hierarchy_extension_of(&self,old:&Self)->bool {

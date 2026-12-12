@@ -1072,7 +1072,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
         }
     }
     let hierarchy_trace=if fabric.hierarchy(){
-        hierarchy::forward(fabric.hierarchy_weights(),&mut session.hierarchy,input,&session.bus,&mut logits,fabric.fixed_hierarchy(),RECORD)
+        hierarchy::forward(fabric.hierarchy_weights(),&mut session.hierarchy,input,&session.bus,&mut logits,fabric.fixed_hierarchy(),fabric.hard_hierarchy(),RECORD)
     }else{None};
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut total = 0.0f32;
@@ -1644,5 +1644,43 @@ mod banked_tests {
         }
         assert!(seen.len()>3);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_integration_tests {
+    use super::*;
+    #[test]
+    fn banked_hierarchy_upgrade_is_neutral_and_lazy_matches()->Result<()> {
+        let mut original=Model::new(Config{groups:129,active:1,width:8,chunk:1,seed:73})?;
+        original.enable_pathways("electric,banked")?;
+        let mut expanded=original.clone();
+        expanded.enable_pathways("electric,banked,hierarchy")?;
+        assert_eq!(expanded.parameter_count()-original.parameter_count(),hierarchy::PARAMS);
+        let (mut a,mut b)=(original.session(),expanded.session());
+        let mut input=START;
+        let data=b"the tree beside the road";
+        for &byte in data {
+            let p=original.predict(&mut a,input);let q=expanded.predict(&mut b,input);
+            assert_eq!(p,q);
+            a.observe(&p,byte);b.observe(&q,byte);input=u16::from(byte);
+        }
+        assert_eq!(b.hierarchy_statistics().0,data.len() as u64);
+        assert!(expanded.enable_pathways("electric,banked,hierarchy-fixed").is_err());
+        *expanded.fabric.weights.last_mut().unwrap()=0.2;
+        let dir=std::env::temp_dir().join(format!("synthera-hierarchy-{}",std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result=(||->Result<()>{
+            let path=dir.join("model.synthera");expanded.save(&path)?;
+            let loaded=Model::load(&path)?;let mut lazy=LazyModel::load(&path,2)?;
+            let(mut a,mut b)=(loaded.session(),lazy.session());
+            let mut input=START;
+            for &byte in b"the branch of a tree" {
+                let p=loaded.predict(&mut a,input);let q=lazy.predict(&mut b,input)?;
+                assert_eq!(p,q);a.observe(&p,byte);b.observe(&q,byte);input=u16::from(byte);
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;result
     }
 }

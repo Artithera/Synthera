@@ -298,6 +298,7 @@ mod tests {
                 loss -= f64::from(probability).ln();
                 let grad = memory.gradient(params, target, probability);
                 steps.push(Trace {
+                    hierarchy: None,
                     slow: Vec::new(),
                     memory: Some(Box::new(grad)),
                     input,
