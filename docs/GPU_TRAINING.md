@@ -92,3 +92,7 @@ Ten short arms: serial and four-stream frequent controls, plus rates 0.16, 0.20,
 ## Sparse GPU dispatch and compact routing adjoints
 
 GPU batches now sort touched groups by observation count and dispatch up to four record-count buckets (1–8, 9–32, 33–128, 129–512). The smallest head reductions use a barrier-free shader; larger ones retain tiled reductions. State adjoints use the exact bucket maximum instead of the largest group count for the entire batch. This trades additional dispatches for less padded work; measure whether the trade helps. Routing gain products and eight-lane partial reductions now execute on the GPU. For width 128, the readback per observation drops from 256 floats to 144 (43.75% less for the state/gain portion, not for the whole batch). The CPU sums the partials and runs the recurrent reverse pass. Accumulation order differs slightly; hardware parity test remains required. GPU telemetry reports logical uploaded/readback bytes and dispatch count, not driver bus traffic. Resident model weights, full GPU recurrence and GPU optimizer remain unimplemented; the CPU needs current weights for the sequential forward pass, so naive optimizer offload would add another synchronization and transfer. No speedup claimed until tested.
+
+## Learning rate controller, optimizer grid and resident heads
+
+See [Scaling research](SCALING.md) for the opt-in 1B parameter path, bounded scale check, learning schedules, matched three-seed grid, GPU head cache and hardware verification commands.

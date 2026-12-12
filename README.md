@@ -214,3 +214,5 @@ Run `cargo test --locked --all-targets` for routine verification. Keep downloade
 For resource limited training, `synthera-language` supports persistent parallel stream contexts (`--sequence-context carry`), explicit bytes per optimizer update (`--update-bytes`), and opt-in learning rate scaling. See [GPU training and learning efficiency](docs/GPU_TRAINING.md).
 
 Use `synthera-language batch-study TRAIN VALID NEW_DIRECTORY` for a short local quality-constrained batch configuration pilot.
+
+See [Scaling research](docs/SCALING.md) for the experimental `banked1b` preset, `scale-check`, `optimizer-grid`, learning schedules and optional GPU resident head cache. The billion parameter shape keeps FP32 weights in host RAM and is not a validated quality or throughput claim.

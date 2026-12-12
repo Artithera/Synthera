@@ -18,6 +18,8 @@ mod compare;
 mod ngram;
 #[path = "language/batch_study.rs"]
 mod batch_study;
+#[path = "language/scale_check.rs"]
+mod scale_check;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -141,17 +143,19 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="batch-study") {return batch_study::run(&args[1..],false);}
     if args.first().is_some_and(|s|s=="optimizer-study") {return batch_study::run(&args[1..],true);}
     if args.first().is_some_and(|s|s=="optimizer-grid") {return batch_study::grid(&args[1..]);}
+    if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
-        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --curriculum off|mixed");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language scale-check TRAIN_FILE VALID_FILE NEW_DIRECTORY [banked67m|banked1b cpu|gpu|auto train_KiB]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -233,6 +237,7 @@ fn run(args: &[String]) -> Result<()> {
         return Err("invalid optimizer or curriculum".into());
     }
     let pathways=flags.get("--pathways").copied().or(if groups>256 {Some("electric,banked")}else{None});
+    let samples_enabled=match get("--samples",if groups>256{"off"}else{"on"}).as_str(){"on"=>true,"off"=>false,_=>return Err("invalid samples mode".into())};
     let memory = match flags.get("--memory").copied() {
         None => None,
         Some("on") => Some(true),
@@ -408,7 +413,7 @@ fn run(args: &[String]) -> Result<()> {
                 if stale.exists() { fs::remove_file(stale)?; }
             }
         }
-        if improved {
+        if improved && samples_enabled {
             let mut lazy = LazyModel::load(&path, groups.min(64))?;
             let mut samples = File::create(out.join(format!("samples-{epoch}.txt")))?;
             for (i, prompt) in PROMPTS.iter().enumerate() {

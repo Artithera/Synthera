@@ -26,6 +26,7 @@ pub struct Config {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         if self.groups == 0 || self.groups > 16384
+            || (usize::BITS<64 && self.groups>256)
             || self.active == 0 || self.active > self.groups
             || self.width == 0 || self.width > 4096
             || self.chunk == 0 || self.chunk > 4096

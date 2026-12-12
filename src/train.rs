@@ -1816,3 +1816,78 @@ mod rate_schedule_tests {
         assert_eq!(controller.multiplier,0.1);
     }
 }
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    #[test]
+    fn compact_banked_sgd_matches_dense_gradient() -> Result<()> {
+        let mut a=Model::new(Config{groups:129,active:1,width:8,chunk:8,seed:73})?;
+        a.enable_pathways("electric,banked")?;
+        let mut b=a.clone();
+        let traces=independent_window(&a,b"the cat sat on the mat",128)?;
+        let mut compact=Workspace::default();compact.sparse_router=true;
+        let dense=update(&mut a,&traces,0.04).unwrap();
+        let sparse=update_objective::<true,{usize::MAX}>(&mut b,&traces,0.04,None,&mut compact).unwrap();
+        assert!((dense-sparse).abs()<1e-10);
+        assert_eq!(a.router,b.router);
+        assert_eq!(a.bias,b.bias);
+        for (x,y) in a.groups.iter().zip(&b.groups) {assert_eq!(x.arrays(),y.arrays());}
+        Ok(())
+    }
+    #[test]
+    fn banked_checkpoint_trains_and_loads_lazily() -> Result<()> {
+        let dir=std::env::temp_dir().join(format!("synthera-banked-scale-{}",std::process::id()));
+        fs::create_dir(&dir)?;
+        let result=(||->Result<()>{
+            let input=dir.join("train.txt");fs::write(&input,b"the cat sat on the mat")?;
+            let mut model=Model::new(Config{groups:300,active:1,width:8,chunk:4,seed:73})?;
+            model.enable_pathways("electric,banked")?;
+            model.set_routing_interval(1)?;
+            train_observed_sparse_momentum(&mut model,&input,1,0.04,
+                Learning{credit:8,auxiliary:0.0,momentum:true},|_,_|Ok(()))?;
+            let checkpoint=dir.join("model.synthera");model.save(&checkpoint)?;
+            let mut lazy=LazyModel::load(&checkpoint,4)?;
+            let(mut a,mut b)=(model.session(),lazy.session());
+            let mut byte=START;
+            for &next in b"the mat" {
+                assert_eq!(model.predict(&mut a,byte),lazy.predict(&mut b,byte)?);
+                assert!(lazy.resident_groups()<=4);
+                byte=u16::from(next);
+            }
+            assert_eq!(lazy.trained_bytes,22);
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;result
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires a physical Direct3D 11 GPU"]
+    fn resident_gpu_heads_match_uncached_updates() -> Result<()> {
+        let mut a=Model::new(Config{groups:4,active:1,width:13,chunk:8,seed:73})?;
+        a.enable_pathways("electric")?;a.set_routing_interval(1)?;
+        let mut b=a.clone();
+        let mut normal=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
+        let mut cached=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
+        cached.kernel.as_mut().unwrap().enable_resident(4,13)?;
+        let make_work=|m:&Model| {
+            let mut w=Workspace::default();w.sparse_momentum=true;
+            w.group_velocity.resize_with(m.config.groups,||None);
+            w.velocity.resize(m.parameter_count()-m.config.groups*Group::floats(m.config.width),0.0);w
+        };
+        let (mut wa,mut wb)=(make_work(&a),make_work(&b));
+        for _ in 0..35 {
+            let ta=independent_window(&a,b"the cat and the dog",128)?;
+            let tb=independent_window(&b,b"the cat and the dog",128)?;
+            normal.update(&mut a,&ta,0.04,None,&mut wa)?;
+            cached.update(&mut b,&tb,0.04,None,&mut wb)?;
+            for (x,y) in a.groups.iter().zip(&b.groups) {
+                for (u,v) in x.arrays().into_iter().zip(y.arrays()) {
+                    assert!(u.iter().zip(v).all(|(x,y)|(x-y).abs()<5e-5));
+                }
+            }
+            assert!(a.router.iter().zip(&b.router).all(|(x,y)|(x-y).abs()<5e-5));
+        }
+        Ok(())
+    }
+}
