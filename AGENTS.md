@@ -1,10 +1,10 @@
 # Synthera engineering contract
 
-**Zero third-party crates.** Both the model and the Windows-native Studio must use only Rust's standard library and Windows operating-system APIs (via handwritten FFI).
+**Dependency policy.** Keep the portable CPU engine and Windows-native Studio dependency free. A Rust dependency may be introduced for optional GPU acceleration when justified by performance and compatibility; the project owner explicitly approved that exception. The current Direct3D 11 backend uses Windows operating system APIs instead.
 
 - Synthera is a general purpose trainable recurrent research substrate, not a symbolic assistant or narrow cognitive application.
 - The model core remains portable Rust without dependencies on GUI code.
-- The native desktop GUI uses handwritten Win32 + GDI and no UI framework. Limit unsafe code to the audited Windows/HTTP FFI modules.
+- The native desktop GUI uses handwritten Win32 + GDI and no UI framework. Limit unsafe code to the audited Windows/HTTP and GPU FFI modules.
 - HTTPS corpus retrieval uses the operating system's WinHTTP, not Python, wget, cargo HTTP crates or external executables. Check data provenance and stored SHA256 on repeat downloads.
 - Train/validation/test directories must remain separate. Never train on the entire data directory.
 - Use worker threads for train, eval, benchmark, sampling and downloads. Keep rendering responsive and cancellation cooperative.

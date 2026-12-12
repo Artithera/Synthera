@@ -11,6 +11,8 @@ use crate::Result;
 
 #[path = "train/future_word.rs"]
 mod future_word;
+#[path = "train/gpu_head.rs"]
+mod gpu_head;
 
 #[derive(Clone, Default, Debug)]
 pub struct Metrics {
@@ -212,6 +214,7 @@ struct Workspace {
     velocity: Vec<f32>,
     sparse_momentum: bool,
     group_velocity: Vec<Option<Group>>,
+    gpu_adjoints: Option<gpu_head::Batch>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -227,6 +230,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     work: &mut Workspace,
 ) -> Option<f64> {
     if window.is_empty() { return None; }
+    let mut gpu = work.gpu_adjoints.take();
     let targets = auxiliary.as_ref().map(|_| future_word::targets(window));
     let mut auxiliary_grad = auxiliary.as_ref().map(|head| vec![0.0f32; head.weights.len()]);
     let cfg = &model.config;
@@ -278,7 +282,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         } else { [0.;4] };
 
         // Cross entropy -> output heads, differentiable routing gains and state.
-        for cell in &step.cells {
+        for (slot, cell) in step.cells.iter().enumerate() {
             let g = cell.index;
             let params = &model.groups[g];
             let grad = gg[g].get_or_insert_with(|| work.groups.pop().unwrap_or_else(|| Group::zero(width)));
@@ -292,6 +296,15 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 d
             }else{&mut dv[g * width..(g + 1) * width]};
             let values=cell.readout();
+            if let Some(batch) = &mut gpu {
+                // Head gradients have already been accumulated in reverse temporal order.
+                if let Some(head) = batch.take_head(g) { grad.head.copy_from_slice(head); }
+                let (scaled, plain) = batch.state(index, slot);
+                for ((d, &s), (&u, &v)) in state_gradient.iter_mut().zip(scaled).zip(plain.iter().zip(values)) {
+                    *d += s;
+                    d_gain += u * v * scale;
+                }
+            } else {
             for ((weights, head_gradient), &delta) in params
                 .head
                 .chunks_exact(width)
@@ -312,6 +325,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                     *state_delta += delta_scale * weight;
                 }
                 d_gain += delta * projection;
+            }
             }
             let index = step.input as usize * cfg.groups + g;
             let delta = d_gain * cell.gain * (1.0 - cell.gain * 0.5);
@@ -549,7 +563,7 @@ pub fn train_observed(
     learning: Learning,
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
-    train_observed_impl(model, path, epochs, lr, learning, false, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, false, false, on_event)
 }
 
 /// Experimental event based group momentum. Shared parameters retain ordinary
@@ -561,12 +575,24 @@ pub fn train_observed_sparse_momentum(
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if !learning.momentum { return Err("sparse momentum requires momentum".into()); }
-    train_observed_impl(model, path, epochs, lr, learning, true, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, true, false, on_event)
+}
+
+/// Optional Windows hardware GPU training. Batches vocabulary head gradients
+/// and output-state adjoints, retaining routing and recurrent BPTT on the CPU.
+/// No silent CPU fallback: device or dispatch errors cancel the training run.
+pub fn train_observed_gpu(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning, sparse_momentum: bool,
+    on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    if sparse_momentum && !learning.momentum { return Err("sparse momentum requires momentum".into()); }
+    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, true, on_event)
 }
 
 fn train_observed_impl(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
-    learning: Learning, sparse_momentum: bool,
+    learning: Learning, sparse_momentum: bool, use_gpu: bool,
     mut on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     let Learning{credit:credit_window,auxiliary:future_word_weight,momentum}=learning;
@@ -577,6 +603,13 @@ fn train_observed_impl(
     if epochs == 0 || epochs > 100_000 || !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
         return Err("epochs must be positive and lr must be in (0, 1]".into());
     }
+    let mut gpu_kernel = if use_gpu {
+        if model.has_memory() { return Err("GPU head training does not yet support associative retrieval".into()); }
+        if credit_window > 512 || model.config.width > 512 || model.config.active > 4 {
+            return Err("GPU head training requires credit <= 512, width <= 512 and active <= 4".into());
+        }
+        Some(gpu_head::Kernel::new()?)
+    } else { None };
     let files = corpus_files(path)?;
     let sizes = files.iter().map(|f| f.metadata().map(|m| m.len()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -650,6 +683,9 @@ fn train_observed_impl(
                     session.observe(&trace.probabilities, target);
                     window.push(trace);
                     if window.len() == credit_window {
+                        if let Some(kernel) = &mut gpu_kernel {
+                            work.gpu_adjoints = Some(gpu_head::Batch::compute(kernel, model, &window)?);
+                        }
                         if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
                             optimizer.record(norm);
                         }
@@ -668,8 +704,13 @@ fn train_observed_impl(
                     }
                 }
             }
-            if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
-                optimizer.record(norm);
+            if !window.is_empty() {
+                if let Some(kernel) = &mut gpu_kernel {
+                    work.gpu_adjoints = Some(gpu_head::Batch::compute(kernel, model, &window)?);
+                }
+                if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
+                    optimizer.record(norm);
+                }
             }
         }
         let index = files.len() - 1;
@@ -1104,5 +1145,47 @@ mod sparse_momentum_tests {
             assert_eq!(dense.router, sparse.router);
             assert_eq!(dense.groups[0].arrays(), sparse.groups[0].arrays());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod gpu_training_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a physical Direct3D 11 GPU"]
+    fn gpu_and_cpu_updates_agree() -> Result<()> {
+        let cfg = Config { groups: 4, active: 2, width: 32, chunk: 8, seed: 73 };
+        let mut cpu = Model::new(cfg)?;
+        cpu.enable_pathways("electric,mesh,bind")?;
+        cpu.set_routing_interval(1)?;
+        let mut gpu = cpu.clone();
+        let mut kernel = gpu_head::Kernel::new()?;
+        let (mut a, mut b) = (Workspace::default(), Workspace::default());
+        for _ in 0..3 {
+            let trace = |m: &Model| {
+                let mut state = m.session();
+                let mut input = START;
+                b"the cat and the dog".iter().map(|&byte| {
+                    let t = m.trace(&mut state, input, byte);
+                    state.observe(&t.probabilities, byte);
+                    input = u16::from(byte);
+                    t
+                }).collect::<Vec<_>>()
+            };
+            let da = trace(&cpu);
+            let db = trace(&gpu);
+            b.gpu_adjoints = Some(gpu_head::Batch::compute(&mut kernel, &gpu, &db)?);
+            update_objective::<true, {usize::MAX}>(&mut cpu, &da, 0.04, None, &mut a);
+            update_objective::<true, {usize::MAX}>(&mut gpu, &db, 0.04, None, &mut b);
+            for (x, y) in cpu.groups.iter().zip(&gpu.groups) {
+                for (u, v) in x.arrays().into_iter().zip(y.arrays()) {
+                    assert!(u.iter().zip(v).all(|(x, y)| (x-y).abs() < 2e-5));
+                }
+            }
+            assert!(cpu.router.iter().zip(&gpu.router).all(|(x,y)| (x-y).abs() < 2e-5));
+            assert!(cpu.fabric.weights.iter().zip(&gpu.fabric.weights).all(|(x,y)| (x-y).abs() < 2e-5));
+        }
+        Ok(())
     }
 }

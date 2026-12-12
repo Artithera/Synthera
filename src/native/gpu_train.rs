@@ -1,0 +1,162 @@
+//! Direct3D 11 compute for batched byte head gradients and state adjoints.
+//! The hardware device, shader and buffers remain resident across windows.
+//! COM slots and C layouts are from d3d11.h and d3dcompiler.h.
+use crate::Result;
+use std::{ffi::c_void, ptr::{null, null_mut}};
+
+type Raw = *mut c_void;
+type Status = i32;
+#[repr(C)]
+struct Buffer { bytes: u32, usage: u32, bind: u32, cpu: u32, misc: u32, stride: u32 }
+#[repr(C)]
+struct Data { data: Raw, row: u32, depth: u32 }
+#[repr(C)]
+struct Region { left: u32, top: u32, front: u32, right: u32, bottom: u32, back: u32 }
+
+#[link(name = "d3d11")]
+extern "system" {
+    fn D3D11CreateDevice(adapter: Raw, driver: u32, software: Raw, flags: u32,
+        levels: *const u32, count: u32, sdk: u32, device: *mut Raw,
+        level: *mut u32, context: *mut Raw) -> Status;
+}
+#[link(name = "d3dcompiler")]
+extern "system" {
+    fn D3DCompile(source: *const u8, size: usize, name: *const u8, defines: Raw,
+        include: Raw, entry: *const u8, target: *const u8, flags: u32, flags2: u32,
+        code: *mut Raw, errors: *mut Raw) -> Status;
+}
+
+#[derive(Default)]
+struct Com(Raw);
+macro_rules! method {
+    ($obj:expr, $slot:literal, ($($arg:ty),*) -> $ret:ty) => {{
+        let table = *($obj.0 as *const *const Raw);
+        std::mem::transmute::<Raw, unsafe extern "system" fn(Raw,$($arg),*) -> $ret>(*table.add($slot))
+    }};
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { method!(self,2,()->u32)(self.0); } }
+    }
+}
+fn check(code: Status, op: &str) -> Result<()> {
+    if code < 0 { Err(format!("{op} failed ({code:#x})").into()) } else { Ok(()) }
+}
+
+// Every thread owns one output (or a pair of state outputs). Inputs are
+// immutable within the dispatch. No shared reductions or atomics.
+const HLSL: &[u8] = br"
+RWStructuredBuffer<float> v : register(u0);
+[numthreads(64,1,1)]
+void main(uint3 id:SV_DispatchThreadID) {
+    uint w=(uint)v[0], h=1+5*id.y, n=(uint)v[h];
+    uint weights=(uint)v[h+1], records=(uint)v[h+2], outhead=(uint)v[h+3], outstate=(uint)v[h+4];
+    uint heads=256*w, stride=2+w+256, i=id.x;
+    if(i<heads) {
+        uint y=i/w, j=i%w;
+        precise float sum=0;
+        for(uint t=0;t<n;t++) {
+            uint r=records+t*stride;
+            precise float d=v[r+2+w+y]*v[r]*v[r+1];
+            sum+=d*v[r+2+j];
+        }
+        v[outhead+i]=sum;
+    } else {
+        i-=heads;
+        if(i>=n*w) return;
+        uint t=i/w, j=i%w, r=records+t*stride;
+        precise float scaled=0, plain=0;
+        for(uint y=0;y<256;y++) {
+            float d=v[r+2+w+y], weight=v[weights+y*w+j];
+            scaled+=(d*v[r]*v[r+1])*weight;
+            plain+=d*weight;
+        }
+        v[outstate+t*2*w+j]=scaled;
+        v[outstate+t*2*w+w+j]=plain;
+    }
+}";
+
+pub(crate) struct Kernel {
+    device: Com,
+    context: Com,
+    shader: Com,
+    storage: Com,
+    staging: Com,
+    view: Com,
+    capacity: usize,
+}
+impl Kernel {
+    pub fn new() -> Result<Self> {
+        let (mut device, mut context, mut blob, mut shader) =
+            (Com::default(), Com::default(), Com::default(), Com::default());
+        // Hardware driver only. WARP software execution is not selected.
+        unsafe {
+            check(D3D11CreateDevice(null_mut(), 1, null_mut(), 0, &0xb000, 1, 7,
+                &mut device.0, null_mut(), &mut context.0), "D3D11 hardware device")?;
+            let mut errors = Com::default();
+            let status = D3DCompile(HLSL.as_ptr(), HLSL.len(), null(), null_mut(), null_mut(),
+                c"main".as_ptr().cast(), c"cs_5_0".as_ptr().cast(), 0, 0, &mut blob.0, &mut errors.0);
+            if status < 0 && !errors.0.is_null() {
+                let bytes = std::slice::from_raw_parts(method!(errors,3,()->Raw)(errors.0).cast::<u8>(),
+                    method!(errors,4,()->usize)(errors.0));
+                return Err(format!("GPU training shader compile: {}", String::from_utf8_lossy(bytes)).into());
+            }
+            check(status, "GPU training shader compile")?;
+            let addr = method!(blob,3,()->Raw)(blob.0);
+            let len = method!(blob,4,()->usize)(blob.0);
+            check(method!(device,18,(Raw,usize,Raw,*mut Raw)->Status)(
+                device.0, addr, len, null_mut(), &mut shader.0), "GPU training compute shader")?;
+        }
+        Ok(Self { device, context, shader, storage: Com::default(), staging: Com::default(),
+            view: Com::default(), capacity: 0 })
+    }
+
+    fn reserve(&mut self, items: usize) -> Result<()> {
+        if items <= self.capacity { return Ok(()); }
+        let capacity = items.next_power_of_two();
+        if capacity > 8*1024*1024 { return Err("GPU training staging limit exceeded".into()); }
+        let bytes = (capacity * 4) as u32;
+        let storage = Buffer { bytes, usage: 0, bind: 128, cpu: 0, misc: 64, stride: 4 };
+        let staging = Buffer { bytes, usage: 3, bind: 0, cpu: 0x20000, misc: 0, stride: 0 };
+        let (mut a, mut b, mut view) = (Com::default(), Com::default(), Com::default());
+        unsafe {
+            let create = method!(self.device,3,(*const Buffer,*const Data,*mut Raw)->Status);
+            check(create(self.device.0, &storage, null(), &mut a.0), "GPU training buffer")?;
+            check(create(self.device.0, &staging, null(), &mut b.0), "GPU training readback buffer")?;
+            check(method!(self.device,8,(Raw,Raw,*mut Raw)->Status)(
+                self.device.0, a.0, null_mut(), &mut view.0), "GPU training view")?;
+        }
+        self.view = view; self.storage = a; self.staging = b; self.capacity = capacity;
+        Ok(())
+    }
+
+    pub fn run(&mut self, data: &mut [f32], groups: usize, jobs: usize) -> Result<()> {
+        if data.is_empty() || groups == 0 || groups > 256 || jobs == 0 || jobs.div_ceil(64) > 65535 {
+            return Err("invalid GPU training dispatch".into());
+        }
+        self.reserve(data.len())?;
+        // SAFETY: buffer region is in bytes and within capacity; the dispatch
+        // bounds are checked above. Mapped contents are copied before Unmap.
+        unsafe {
+            let region = Region { left: 0, top: 0, front: 0, right: (data.len()*4) as u32, bottom: 1, back: 1 };
+            method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
+                self.context.0, self.storage.0, 0, &region, data.as_ptr().cast(), 0, 0);
+            method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
+                self.context.0, 0, 1, &self.view.0, null());
+            method!(self.context,69,(Raw,Raw,u32)->())(
+                self.context.0, self.shader.0, null_mut(), 0);
+            method!(self.context,41,(u32,u32,u32)->())(
+                self.context.0, jobs.div_ceil(64) as u32, groups as u32, 1);
+            let empty: Raw = null_mut();
+            method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
+                self.context.0, 0, 1, &empty, null());
+            method!(self.context,47,(Raw,Raw)->())(self.context.0, self.staging.0, self.storage.0);
+            let mut mapped = Data { data: null_mut(), row: 0, depth: 0 };
+            check(method!(self.context,14,(Raw,u32,u32,u32,*mut Data)->Status)(
+                self.context.0, self.staging.0, 0, 1, 0, &mut mapped), "GPU training map")?;
+            data.copy_from_slice(std::slice::from_raw_parts(mapped.data.cast::<f32>(), data.len()));
+            method!(self.context,15,(Raw,u32)->())(self.context.0, self.staging.0, 0);
+        }
+        Ok(())
+    }
+}

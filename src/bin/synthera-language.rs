@@ -136,14 +136,14 @@ fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, val
 fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="compare") {return compare::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
-        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum --curriculum off|mixed");
+        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -167,6 +167,7 @@ fn run(args: &[String]) -> Result<()> {
     let (groups, active, width) = match preset.as_str() {
         "smoke" => (8, 2, 32), "1m" => (16, 4, 128),
         "5m" => (32, 4, 320), "10m" => (64, 4, 320),
+        "sparse4m" => (256, 1, 32), "sparse17m" => (256, 1, 128),
         _ => return Err("invalid preset".into()),
     };
     let train_kib: usize = get("--train-kib", "64").parse()?;
@@ -184,8 +185,10 @@ fn run(args: &[String]) -> Result<()> {
     let credit_window: usize = get("--credit-window", &config.chunk.to_string()).parse()?;
     let future_word_weight: f32 = get("--future-word-weight", "0").parse()?;
     let optimizer=get("--optimizer","sgd");
+    let backend=get("--backend","cpu");
+    if !matches!(backend.as_str(),"cpu"|"gpu") { return Err("invalid training backend".into()); }
     let curriculum=get("--curriculum","off");
-    if !matches!(optimizer.as_str(),"sgd"|"momentum") || !matches!(curriculum.as_str(),"off"|"mixed"){
+    if !matches!(optimizer.as_str(),"sgd"|"momentum"|"sparse-momentum") || !matches!(curriculum.as_str(),"off"|"mixed"){
         return Err("invalid optimizer or curriculum".into());
     }
     let pathways=flags.get("--pathways").copied();
@@ -258,7 +261,7 @@ fn run(args: &[String]) -> Result<()> {
         model.enable_memory();
     }
     let mut report = File::create(out.join("report.txt"))?;
-    writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum}",model.pathways())?;
+    writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend}",model.pathways())?;
     let baseline = bigram(&train, &valid);
     if model.has_memory() {
         writeln!(report, "memory_objective=mixture_plus_vocabulary")?;
@@ -287,12 +290,20 @@ fn run(args: &[String]) -> Result<()> {
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
     for epoch in start_epoch + 1..=end_epoch {
         let before = train::process_cpu_time();
-        let learning=train::Learning{credit:credit_window, auxiliary:future_word_weight, momentum:optimizer=="momentum"};
-        let fit = train::train_configured(&mut model, &t, 1, lr, learning, |event| {
+        let learning=train::Learning{credit:credit_window, auxiliary:future_word_weight, momentum:optimizer!="sgd"};
+        let observe = |_: &Model, event: TrainingEvent| -> Result<()> {
             budget(start, seconds)?;
             if let TrainingEvent::EpochCompleted(s) = event { println!("epoch {epoch}: {}", s.summary()); }
             Ok(())
-        })?;
+        };
+        let sparse = optimizer == "sparse-momentum";
+        let fit = if backend == "gpu" {
+            train::train_observed_gpu(&mut model, &t, 1, lr, learning, sparse, observe)?
+        } else if sparse {
+            train::train_observed_sparse_momentum(&mut model, &t, 1, lr, learning, observe)?
+        } else {
+            train::train_observed(&mut model, &t, 1, lr, learning, observe)?
+        };
         let fitted = train::process_cpu_time();
         let score = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
         let evaluated = train::process_cpu_time();
