@@ -1579,7 +1579,7 @@ mod persistent_stream_tests {
             let mut starts = Vec::new();
             let first = carried_window(&model,&mut lanes,2,&mut starts)?;
             assert_eq!(starts,vec![0,2]);
-            assert_eq!(first.iter().map(|t|t.target).collect::<Vec<_>>(),b"abwx");
+            assert_eq!(first.iter().map(|t|t.target).collect::<Vec<_>>().as_slice(),b"abwx");
             let mut work = Workspace::default();
             work.independent_sequences = true;
             work.sequence_starts = starts.clone();
@@ -1587,7 +1587,7 @@ mod persistent_stream_tests {
             recycle_carried(&mut lanes,first);
             let second = carried_window(&model,&mut lanes,2,&mut starts)?;
             assert_eq!(starts,vec![0,2]);
-            assert_eq!(second.iter().map(|t|t.target).collect::<Vec<_>>(),b"cdyz");
+            assert_eq!(second.iter().map(|t|t.target).collect::<Vec<_>>().as_slice(),b"cdyz");
             assert_eq!(second[0].input,b'b' as u16);
             assert_eq!(second[2].input,b'x' as u16);
             let mut separate = (model.clone(),model.clone());
