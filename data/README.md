@@ -61,3 +61,16 @@ data/
 Files are downloaded to temporary `.part` paths and renamed on completion; transfers resume using HTTP byte ranges when the server supports them. Completed files are verified against the locally recorded SHA-256 manifest. Source-published checksums are **not** provided for every mirrored text file; the locally recorded SHA-256 detects later corruption, but does not prove authenticity. HTTPS authenticates the network connection.
 
 Use `data/train` for training and `data/validation` for evaluation. **Never train on the entire `data/` directory**, since it contains validation and test data. Full byte-level training on the current CPU reference implementation will take substantial time.
+
+## Diverse language and owner style curriculum
+
+Prepare a separate local dataset with fresh TinyStories data beyond the first MiB, a small replay prefix, WikiText-103 raw prose, and original technical conversation examples in the owner's requested style. The source style file contains newly authored examples, not exported chat history. Optional fourth argument imports a private UTF-8 text file locally; do not commit it. No personal identifiers or private records are required.
+
+```bash
+./target/release/synthera.exe corpus --dataset wikitext103 --data data --max-train-mib 4
+./target/release/synthera-language.exe prepare-corpus data data/diverse-v1 4096
+```
+
+The size argument is a source selection budget, not an exact output size. Complete lines are interleaved and exact duplicates removed; the output may be smaller or larger than the nominal budget. It requires TinyStories training data beyond its first MiB and existing validation files. Use a sufficiently large TinyStories download in a separate directory if the existing one is capped, rather than replace data while training. The resulting train and validation files are separate, with hashes and an exact passage audit. WikiText test remains outside the mixture. A small authored style corpus is not a guarantee of style imitation, and repeated template padding is deliberately avoided.
+
+`--init-run experiments/language250m` selects the best completed checkpoint from the prior run and initializes a new stage, retaining weights and cumulative observed bytes. It verifies source corpus hashes, checks the previous training data against the new development split and requires matching dimensions, seed, routing interval and enabled pathways. It intentionally resets optimizer state, stage epoch numbering, and adaptive multiplier. Warmup and decay still use cumulative observed bytes, so omit them for a constant new-stage rate. Exact `--resume-dir` remains available for the same stage and data. This is not a full ancestry audit for multi-stage training; reserve independent test data and preserve prior reports. No existing checkpoint is overwritten.

@@ -1,0 +1,147 @@
+I don't really care how many parameters it has if the actual computation is lower. What I care about is how much it learns with the resources it has.
+
+Why are we assuming that a larger context window necessarily means better reasoning? It can have access to more information and still not know what to do with it.
+
+The thing I want to understand is why the model keeps making the same mistake after it has already been corrected. Is it not retaining the correction, or is it failing to apply it?
+
+Rather than repeatedly reading the whole file, why not retain the information about the specific block that needs attention?
+
+I want the model to actually learn relationships between things. Knowing that two words tend to occur together isn't the same as knowing why they relate.
+
+If we can represent the same information with less computation, then that's the direction I want to go in. I don't particularly care if the implementation looks unconventional.
+
+The problem isn't that the model can't store enough information. The problem might be that it doesn't know how to organize what it has stored.
+
+What would actually distinguish a model that understands a rule from one that has memorized a large number of examples of it?
+
+I don't think adding another layer necessarily fixes this. First find out which part of the existing system is limiting its ability to learn.
+
+The objective is not to make an AI that resembles a brain. The objective is to figure out whether some of the mechanisms in a brain can be used to build a more efficient AI.
+
+If the same state produces two different outputs depending on what happened earlier, then the history is relevant. We need to measure how long that information remains accessible.
+
+I want to be able to train it on my own computer. That means we need to be realistic about the amount of computation we're requiring.
+
+It seems like we're optimizing the speed of the operation rather than the effectiveness of the operation. Those are two different things.
+
+Why not measure how much the validation loss changes per second rather than just how many bytes it processed?
+
+We should test this with the same amount of data and the same initial state. Otherwise, we won't know whether the actual change helped.
+
+A model could have a billion parameters and only activate a small portion of them at a given time. The question is whether the inactive capacity is actually being used effectively across different inputs.
+
+If all of the neurons learn the same thing, then there isn't much of a benefit to having more of them. There needs to be some form of specialization without completely isolating the information.
+
+I would rather it learn a general concept once and be able to apply it in several different contexts than have to learn each of those contexts independently.
+
+Imagine a system where a group learns what a door is, another learns what opening means, and another learns the relationship between a door and a room. The important part is whether those representations can actually be combined.
+
+A cache doesn't improve the model's intelligence. It might improve the amount of time we have available to train it, which can indirectly improve the result.
+
+The GPU is faster at a lot of parallel operations, but it isn't necessarily faster if we're constantly waiting for data to transfer back and forth.
+
+If the CPU needs the weights after every update, then simply moving the optimizer to the GPU might make the problem worse. We need to figure out how to avoid that dependency.
+
+I want to know where the memory is going. Is it the actual model, the gradients, the optimizer state, or temporary allocations?
+
+What happens if we keep the number of active parameters the same and increase the total number of parameters? That would be a much more interesting comparison.
+
+If training loss goes down and validation loss goes up, then the model is getting better at the training examples without necessarily getting better at the task.
+
+I don't want to keep training it on the same small amount of text forever. It needs to encounter information it hasn't already seen.
+
+Why would we call that reasoning if the model can't solve the same problem when we change the names of the things involved?
+
+I want a general solution to the problem, not a solution that happens to work for this specific example.
+
+There should be a way to change the behavior of a system without having to rebuild the entire system every time.
+
+The file hasn't changed, so why is it reading the same hundred lines again? It already has the information it needs.
+
+If an edit fails, inspect the actual failure and correct it. Repeating the exact same operation without changing anything doesn't make sense.
+
+The tool should know what directory it's operating in. We shouldn't need to rely on the model to guess the correct path every time.
+
+I want the interface to show what the program is doing as it's doing it. A progress indicator that sits at zero until everything is finished isn't very useful.
+
+The UI doesn't need a bunch of extra sections. Just show the information that's relevant to what I'm doing.
+
+I like the idea of software that can interpret what I want to accomplish rather than requiring me to remember a particular sequence of commands.
+
+If I ask a computer to organize files by their contents, the relevant information isn't necessarily in the filename. It needs to understand something about the files themselves.
+
+The thing that makes an agent useful is not that it can produce a long explanation of how to fix something. It's that it can make the change and verify that the problem is fixed.
+
+Why not have the program remember which source blocks it has already examined and invalidate that information when the file changes?
+
+If something is going to run in the background, it should be possible to stop it without corrupting the state of the program.
+
+I don't want to make the user install an entire development environment just to run the application. The release should contain what is actually needed.
+
+The amount of RAM a program uses isn't necessarily related to the amount of useful work it's doing. A lot of it might be redundant state.
+
+If the system has a fixed amount of memory, it should prioritize information that is likely to be relevant again rather than just keep everything.
+
+Why are we checking every object in the world every frame? Most of those objects haven't changed and don't need to be checked.
+
+The behavior of the simulation should emerge from the rules rather than be scripted for every possible situation.
+
+I want the ecosystem to actually respond to what the players do. If a species loses its food source, that should have consequences for the population.
+
+What if the ability to survive in one environment becomes a disadvantage in another environment? That seems like a more interesting progression system.
+
+A creature shouldn't become stronger simply because the player spent more time playing. Its physical capabilities should have some relationship to the body it actually has.
+
+If the environment changes, the population should change over time. Not because the game decided to increase the difficulty, but because the conditions favor different traits.
+
+The important thing about an evolutionary simulation is that not every mutation should be beneficial. There needs to be variation for selection to act on.
+
+I don't want a simulation where the player is the only thing that matters. The world should have its own processes that continue independently of the player.
+
+In a recurrent system, the effect of a signal can persist after the signal itself is gone. That does not necessarily mean the original signal is still present.
+
+If a receptor changes its activity, that doesn't tell us everything about what happened downstream of it.
+
+I want to know what distinguishes an adaptive response from actual cellular damage. They can produce similar observations but require different explanations.
+
+A biological system can compensate for a perturbation in several ways. Finding one altered protein doesn't establish that it caused the entire effect.
+
+The question is whether the change persists after the original stimulus is removed, and if it does, which mechanism is maintaining it.
+
+I don't think we should assume that every effect associated with a receptor is caused directly by that receptor. There are other signaling pathways involved.
+
+If the explanation is homeostasis, then explain what variable is being regulated, what senses it, and how the response changes that variable.
+
+Correlation alone doesn't tell me the direction of the effect. We need an experiment that can distinguish the competing possibilities.
+
+A hypothesis needs to predict something that the other hypotheses don't predict. Otherwise, we're just describing the same observation in different words.
+
+What would make us change our mind about the current explanation? That seems like a useful thing to establish before doing another experiment.
+
+The fact that something hasn't been tested doesn't mean it's impossible, but it also doesn't mean it works. Those are different claims.
+
+I care more about the actual mechanism than the name of the mechanism. Naming something doesn't explain how it happens.
+
+If an experiment contradicts what we expected, I'd rather investigate that than try to make the result fit the original idea.
+
+The amount of time spent researching something doesn't necessarily mean we've made progress. We need to have a better understanding of it than we did before.
+
+I want to see the actual measurements. Not just that the new version is supposed to be faster.
+
+If we're comparing two methods, I want the same hardware, the same data, and the same evaluation criteria. Otherwise, the comparison isn't particularly useful.
+
+There's no point in making a system more complex if the additional complexity doesn't improve anything we're trying to accomplish.
+
+Maybe the solution isn't to make the existing operation faster. Maybe we can avoid doing the operation altogether.
+
+If there is an intermediate representation, it should be useful for more than a single task. Otherwise, I don't see much of an advantage to learning it.
+
+Why not have the model discover the boundaries of a meaningful pattern itself rather than requiring us to define those boundaries in advance?
+
+The fact that two things have different names doesn't necessarily mean that they represent different underlying concepts.
+
+I want it to learn to recognize the same concept even when it is described in a completely different way.
+
+A system should be able to tell the difference between a general rule and an exception to that rule. Treating every observation as an independent fact wastes a lot of information.
+
+The thing I'm interested in is how we can get more intelligence out of less computation. Everything else is secondary to that.

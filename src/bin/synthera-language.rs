@@ -20,6 +20,8 @@ mod ngram;
 mod batch_study;
 #[path = "language/scale_check.rs"]
 mod scale_check;
+#[path = "language/diverse_corpus.rs"]
+mod diverse_corpus;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -105,7 +107,7 @@ fn epoch_entry(report: &str, key: &str) -> Result<u64> {
     }).ok_or_else(|| format!("resume report missing {key}"))?.map_err(Into::into)
 }
 
-fn restore(dir:&Path,lr:f32,train:&Path,valid:&Path)->Result<(PathBuf,u64,PathBuf,u64,f64,f32)> {
+fn restore(dir:&Path,lr:f32,train:&Path,valid:&Path)->Result<(PathBuf,u64,PathBuf,u64,f64,f32,u64)> {
     let report=fs::read_to_string(dir.join("report.txt"))?;
     for (key,path) in [("train_sha256",train),("validation_sha256",valid)] {
         if report_value(&report,key)?!=hash::file(path)? {return Err(format!("resume {key} mismatch; select original corpus or restart").into());}
@@ -122,13 +124,14 @@ fn restore(dir:&Path,lr:f32,train:&Path,valid:&Path)->Result<(PathBuf,u64,PathBu
         Some(value)=>value.parse::<f32>()?,None=>1.0
     };
     if !multiplier.is_finite() || !(0.01..=1.0).contains(&multiplier){return Err("invalid resume adaptive multiplier".into());}
+    let base_bytes=report.lines().find_map(|line|fields(line).get("base_trained_bytes").copied()).map(str::parse::<u64>).transpose()?.unwrap_or(0);
     Ok((dir.join(format!("epoch-{latest_epoch}.synthera")),latest_epoch,
-        dir.join(format!("epoch-{best_epoch}.synthera")),best_epoch,loss,multiplier))
+        dir.join(format!("epoch-{best_epoch}.synthera")),best_epoch,loss,multiplier,base_bytes))
 }
-fn load_resume(path:&Path,config:&Config,route:usize,epoch:u64,bytes:u64)->Result<Model>{
+fn load_resume(path:&Path,config:&Config,route:usize,epoch:u64,bytes:u64,base_bytes:u64)->Result<Model>{
     let model=Model::load(path)?;
     if &model.config!=config || model.routing_interval()!=route ||
-        model.trained_bytes!=epoch.checked_mul(bytes).ok_or("resume byte count overflow")? {
+        model.trained_bytes!=epoch.checked_mul(bytes).and_then(|n|n.checked_add(base_bytes)).ok_or("resume byte count overflow")? {
         return Err("resume checkpoint configuration or trained byte count mismatch".into());
     }
     Ok(model)
@@ -144,6 +147,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="optimizer-study") {return batch_study::run(&args[1..],true);}
     if args.first().is_some_and(|s|s=="optimizer-grid") {return batch_study::grid(&args[1..]);}
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
+    if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --curriculum off|mixed");
@@ -151,11 +155,13 @@ fn run(args: &[String]) -> Result<()> {
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
+        println!("--init-run PRIOR_RESULTS initializes from its best completed checkpoint on new data; distinct from exact --resume-dir");
         println!("synthera-language scale-check TRAIN_FILE VALID_FILE NEW_DIRECTORY [banked67m|banked250m|banked1b cpu|gpu|auto train_KiB]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples","--init-run"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -175,6 +181,7 @@ fn run(args: &[String]) -> Result<()> {
         return Err("training and validation paths must be distinct".into());
     }
     let out = PathBuf::from(required("--out")?);
+    if flags.contains_key("--init-run") && flags.contains_key("--resume-dir") {return Err("choose init-run or resume-dir, not both".into());}
     let preset = get("--preset", "smoke");
     let (groups, active, width) = match preset.as_str() {
         "smoke" => (8, 2, 32), "1m" => (16, 4, 128),
@@ -273,8 +280,11 @@ fn run(args: &[String]) -> Result<()> {
     let mut best_epoch=0u64;
     let mut best=f64::INFINITY;
     let mut upgraded=false;
-    if let Some((latest_path,last,best_path,selected,recorded_loss,multiplier))=prior {
-        let mut best_model=load_resume(&best_path,&config,route,selected,train.len() as u64)?;
+    let mut base_trained_bytes=0u64;
+    let mut init_source=None;
+    if let Some((latest_path,last,best_path,selected,recorded_loss,multiplier,base_bytes))=prior {
+        base_trained_bytes=base_bytes;
+        let mut best_model=load_resume(&best_path,&config,route,selected,train.len() as u64,base_bytes)?;
         best=train::evaluate_with_progress(&mut best_model,&v,|_,_|budget(start,seconds))?.bits_per_byte();
         if !best.is_finite() || (best-recorded_loss).abs()>0.00001 {return Err("resume validation score changed; restart or use matching engine".into());}
         let old_pathways=best_model.pathways();
@@ -292,7 +302,7 @@ fn run(args: &[String]) -> Result<()> {
         if last==selected {model=best_model;}
         else {
             drop(best_model);
-            model=load_resume(&latest_path,&config,route,last,train.len() as u64)?;
+            model=load_resume(&latest_path,&config,route,last,train.len() as u64,base_bytes)?;
             if model.pathways()!=old_pathways || model.has_memory()!=old_memory {return Err("resume memory configuration mismatch".into());}
             if let Some(spec)=pathways {model.enable_pathways(spec)?;}
             if memory==Some(true){model.enable_memory();}
@@ -300,6 +310,34 @@ fn run(args: &[String]) -> Result<()> {
         }
         if schedule.adaptive {schedule.initial_multiplier=multiplier.max(schedule.floor);options.schedule=schedule;}
         println!("Resuming epoch {start_epoch}; prior best epoch {best_epoch} ({best:.6} BPB)");
+    }else if let Some(dir)=flags.get("--init-run") {
+        let dir=Path::new(dir);
+        let prior_report=fs::read_to_string(dir.join("report.txt"))?;
+        let epoch=epoch_entry(&prior_report,"best_epoch")?;
+        if epoch==0 {return Err("initialization requires a completed checkpoint".into());}
+        // Verify the actual prior corpus before claiming any split audit.
+        let previous_train=dir.join("train.txt");
+        let previous_valid=dir.join("validation.txt");
+        for (key,path) in [("train_sha256",&previous_train),("validation_sha256",&previous_valid)] {
+            if report_value(&prior_report,key)?!=hash::file(path)? {
+                return Err("initialization source corpus hash mismatch".into());
+            }
+        }
+        benchmark_passages::reject_shared_passages(&previous_train,&v)?;
+        let checkpoint=dir.join(format!("epoch-{epoch}.synthera"));
+        let old_base=prior_report.lines().find_map(|line|fields(line).get("base_trained_bytes").copied()).map(str::parse::<u64>).transpose()?.unwrap_or(0);
+        model=load_resume(&checkpoint,&config,route,epoch,previous_train.metadata()?.len(),old_base)?;
+        if let Some(spec)=pathways {
+            let mut requested:Vec<_>=spec.split(',').collect();
+            let actual=model.pathways();
+            let mut active:Vec<_>=actual.split(',').collect();
+            requested.sort_unstable();active.sort_unstable();
+            if requested!=active {return Err("init-run requires identical pathways".into());}
+        }
+        if memory.is_some_and(|enabled|enabled!=model.has_memory()) {return Err("init-run memory mode mismatch".into());}
+        base_trained_bytes=model.trained_bytes;
+        init_source=Some((checkpoint,epoch,hash::file(&previous_train)?));
+        println!("Initializing new data stage from epoch {epoch}; prior exposure {base_trained_bytes} bytes");
     }else{
         model=Model::new(config.clone())?;
         if let Some(spec)=pathways {model.enable_pathways(spec)?;}
@@ -308,6 +346,8 @@ fn run(args: &[String]) -> Result<()> {
         model.set_routing_interval(route)?;
     }
     let mut report = File::create(out.join("report.txt"))?;
+    writeln!(report,"base_trained_bytes={base_trained_bytes}")?;
+    if let Some((path,epoch,checksum))=init_source {writeln!(report,"init_source={:?} init_epoch={epoch} prior_train_sha256={checksum}",path)?;}
     writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences} sequence_context={sequence_context} lr_scale={lr_scale} lr_reference_bytes={} effective_credit={effective_credit} update_bytes={} effective_lr={effective_lr} momentum_beta={momentum_beta} momentum_scale={momentum_scale} effective_momentum_beta={effective_beta}",model.pathways(),options.reference_bytes,effective_credit*sequences)?;
     writeln!(report,"warmup_bytes={} decay_bytes={} lr_floor={} adaptive_lr={} gpu_resident_heads={resident_heads}",schedule.warmup_bytes,schedule.decay_bytes,schedule.floor,schedule.adaptive)?;
     let baseline = bigram(&train, &valid);
