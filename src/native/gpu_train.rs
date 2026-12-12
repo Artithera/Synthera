@@ -50,18 +50,20 @@ const HLSL: &[u8] = br"
 RWStructuredBuffer<float> v : register(u0);
 cbuffer DispatchBounds : register(b0) {
     uint max_records;
-    uint3 padding;
+    uint group_offset;
+    uint2 padding;
 };
 groupshared float lhs[8][8];
 groupshared float rhs[8][8];
 groupshared float scaled_lhs[8][8];
+groupshared float gain_terms[8][8];
 
 // The loop bound is dispatch-uniform constant-buffer data, not UAV data.
 // Per-group record counts guard only loads, arithmetic and stores, never
 // barriers. Padded lanes participate in every synchronization.
 [numthreads(8,8,1)]
 void head_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 group:SV_GroupID) {
-    uint w=(uint)v[0], h=1+5*group.z, n=(uint)v[h];
+    uint w=(uint)v[0], h=1+5*(group.z+group_offset), n=(uint)v[h];
     uint records=(uint)v[h+2], outhead=(uint)v[h+3];
     uint stride=2+w+256, j=id.x, row=id.y, x=local.x, y=local.y;
     precise float sum=0;
@@ -81,9 +83,25 @@ void head_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 g
     if(row<256 && j<w) v[outhead+row*w+j]=sum;
 }
 
+// Groups with very few records benefit from a direct dot product;
+// avoid tiled synchronization entirely for these short reductions.
+[numthreads(8,8,1)]
+void small_head_main(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
+    uint w=(uint)v[0], h=1+5*(group.z+group_offset), n=(uint)v[h];
+    uint records=(uint)v[h+2], outhead=(uint)v[h+3];
+    uint stride=2+w+256, j=id.x, row=id.y;
+    if(row>=256 || j>=w) return;
+    precise float sum=0;
+    [loop] for(uint t=0;t<n;t++) {
+        uint r=records+t*stride;
+        sum+=(v[r+2+w+row]*v[r]*v[r+1])*v[r+2+j];
+    }
+    v[outhead+row*w+j]=sum;
+}
+
 [numthreads(8,8,1)]
 void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 group:SV_GroupID) {
-    uint w=(uint)v[0], h=1+5*group.z, n=(uint)v[h];
+    uint w=(uint)v[0], h=1+5*(group.z+group_offset), n=(uint)v[h];
     uint weights=(uint)v[h+1], records=(uint)v[h+2], outstate=(uint)v[h+4];
     uint stride=2+w+256, j=id.x, row=id.y, x=local.x, y=local.y;
     uint r=records+row*stride;
@@ -105,9 +123,20 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
         }
         GroupMemoryBarrierWithGroupSync();
     }
+    uint tiles=(w+7)/8, output=outstate+row*(w+tiles);
+    // Reduce the gain derivative on-device, retaining one partial per
+    // eight lanes. Padded threads reach the barrier too.
+    float term=0;
     if(row<n && j<w) {
-        v[outstate+row*2*w+j]=scaled;
-        v[outstate+row*2*w+w+j]=sum;
+        v[output+j]=scaled;
+        term=sum*v[r+2+j]*v[r+1];
+    }
+    gain_terms[y][x]=term;
+    GroupMemoryBarrierWithGroupSync();
+    if(row<n && x==0) {
+        precise float gain=0;
+        [unroll] for(uint k=0;k<8;k++) gain+=gain_terms[y][k];
+        v[output+w+group.x]=gain;
     }
 }";
 
@@ -143,6 +172,7 @@ fn create_shader(device: &Com, entry: &std::ffi::CStr) -> Result<Com> {
 #[test]
 fn tiled_shaders_compile_without_gpu() -> Result<()> {
     compile(c"head_main")?;
+    compile(c"small_head_main")?;
     compile(c"state_main")?;
     Ok(())
 }
@@ -151,6 +181,7 @@ pub(crate) struct Kernel {
     device: Com,
     context: Com,
     head_shader: Com,
+    small_head_shader: Com,
     state_shader: Com,
     bounds: Com,
     storage: Com,
@@ -159,6 +190,9 @@ pub(crate) struct Kernel {
     capacity: usize,
     pending: usize,
     peak_local: Option<u64>,
+    upload_bytes: u64,
+    readback_bytes: u64,
+    dispatches: u64,
 }
 impl Kernel {
     pub fn new() -> Result<Self> {
@@ -173,9 +207,11 @@ impl Kernel {
                 device.0, &desc, null(), &mut bounds.0), "GPU training dispatch constants")?;
         }
         let head_shader = create_shader(&device, c"head_main")?;
+        let small_head_shader = create_shader(&device, c"small_head_main")?;
         let state_shader = create_shader(&device, c"state_main")?;
-        Ok(Self { device, context, head_shader, state_shader, bounds, storage: Com::default(), staging: Com::default(),
-            view: Com::default(), capacity: 0, pending: 0, peak_local: None })
+        Ok(Self { device, context, head_shader, small_head_shader, state_shader, bounds, storage: Com::default(), staging: Com::default(),
+            view: Com::default(), capacity: 0, pending: 0, peak_local: None,
+            upload_bytes: 0, readback_bytes: 0, dispatches: 0 })
     }
 
     fn reserve(&mut self, items: usize) -> Result<()> {
@@ -203,6 +239,14 @@ impl Kernel {
             records == 0 || records > 512 || width == 0 || width > 512 {
             return Err("invalid GPU training dispatch".into());
         }
+        // Packing orders metadata by record count. Bucket short groups
+        // separately so a single long group does not pad every reduction.
+        let counts: Vec<usize> = (0..groups).map(|g| data[1+5*g] as usize).collect();
+        let buckets = dispatch_buckets(&counts);
+        if counts.last().copied()!=Some(records) || counts.windows(2).any(|w|w[0]>w[1])
+            || counts.iter().any(|&n|n==0 || n>512) {
+            return Err("invalid GPU group record order".into());
+        }
         self.reserve(data.len())?;
         // SAFETY: buffer region is in bytes and within capacity; the dispatch
         // bounds are checked above. Mapped contents are copied before Unmap.
@@ -212,17 +256,20 @@ impl Kernel {
                 self.context.0, self.storage.0, 0, &region, data.as_ptr().cast(), 0, 0);
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
                 self.context.0, 0, 1, &self.view.0, null());
-            let constants = [records as u32, 0, 0, 0];
-            method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
-                self.context.0, self.bounds.0, 0, null(), constants.as_ptr().cast(), 0, 0);
             method!(self.context,71,(u32,u32,*const Raw)->())(
                 self.context.0, 0, 1, &self.bounds.0);
             let set_shader = method!(self.context,69,(Raw,Raw,u32)->());
             let dispatch = method!(self.context,41,(u32,u32,u32)->());
-            set_shader(self.context.0, self.head_shader.0, null_mut(), 0);
-            dispatch(self.context.0, width.div_ceil(8) as u32, 32, groups as u32);
-            set_shader(self.context.0, self.state_shader.0, null_mut(), 0);
-            dispatch(self.context.0, width.div_ceil(8) as u32, records.div_ceil(8) as u32, groups as u32);
+            for &(first,count,max_records) in &buckets {
+                let constants = [max_records as u32, first as u32, 0, 0];
+                method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
+                    self.context.0, self.bounds.0, 0, null(), constants.as_ptr().cast(), 0, 0);
+                let shader = if max_records<=8 {&self.small_head_shader} else {&self.head_shader};
+                set_shader(self.context.0, shader.0, null_mut(), 0);
+                dispatch(self.context.0, width.div_ceil(8) as u32, 32, count as u32);
+                set_shader(self.context.0, self.state_shader.0, null_mut(), 0);
+                dispatch(self.context.0, width.div_ceil(8) as u32, max_records.div_ceil(8) as u32, count as u32);
+            }
             let empty: Raw = null_mut();
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
                 self.context.0, 0, 1, &empty, null());
@@ -233,6 +280,9 @@ impl Kernel {
                 self.context.0, self.staging.0, 0, 0, 0, 0, self.storage.0, 0, &output);
         }
         self.pending = data.len()-inputs;
+        self.upload_bytes += (inputs*4 + buckets.len()*16) as u64;
+        self.readback_bytes += (self.pending*4) as u64;
+        self.dispatches += (2*buckets.len()) as u64;
         Ok(())
     }
 
@@ -260,6 +310,7 @@ impl Drop for Kernel {
     fn drop(&mut self) {
         self.sample_local();
         eprintln!("GPU local process memory (sampled maximum, bytes): {:?}", self.peak_local);
+        eprintln!("GPU adjoint traffic: upload_bytes={} readback_bytes={} dispatches={}",self.upload_bytes,self.readback_bytes,self.dispatches);
     }
 }
 
@@ -276,4 +327,23 @@ unsafe fn local_bytes(device: &Com) -> Option<u64> {
     let mut info = [0u64; 4];
     let status = method!(a3,14,(u32,u32,*mut u64)->Status)(a3.0, 0, 0, info.as_mut_ptr());
     (status >= 0).then_some(info[1])
+}
+
+fn dispatch_buckets(counts:&[usize])->Vec<(usize,usize,usize)> {
+    let mut start=0;
+    let mut out=Vec::with_capacity(4);
+    for upper in [8,32,128,512] {
+        let end=start+counts[start..].partition_point(|&n|n<=upper);
+        if end>start {out.push((start,end-start,counts[end-1]));}
+        start=end;
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn record_buckets_cover_sorted_groups() {
+    assert_eq!(dispatch_buckets(&[1,3,8,9,31,128,512]),
+        vec![(0,3,8),(3,2,31),(5,1,128),(6,1,512)]);
+    assert_eq!(dispatch_buckets(&[20,21]),vec![(0,2,21)]);
 }

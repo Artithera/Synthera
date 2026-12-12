@@ -308,11 +308,9 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             if let Some(batch) = &mut gpu {
                 // Head gradients have already been accumulated in reverse temporal order.
                 if let Some(head) = batch.take_head(g) { grad.head.copy_from_slice(head); }
-                let (scaled, plain) = batch.state(index, slot);
-                for ((d, &s), (&u, &v)) in state_gradient.iter_mut().zip(scaled).zip(plain.iter().zip(values)) {
-                    *d += s;
-                    d_gain += u * v * scale;
-                }
+                let (scaled, gain) = batch.state(index, slot);
+                for (d, &s) in state_gradient.iter_mut().zip(scaled) { *d += s; }
+                d_gain = gain;
             } else {
             for ((weights, head_gradient), &delta) in params
                 .head

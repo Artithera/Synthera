@@ -39,17 +39,21 @@ impl Batch {
         for (t, step) in window.iter().enumerate().rev() {
             for (slot, cell) in step.cells.iter().enumerate() { records[cell.index].push((t,slot)); }
         }
-        let groups = records.iter().filter(|r| !r.is_empty()).count();
+        let mut order: Vec<_> = (0..records.len()).filter(|&g| !records[g].is_empty()).collect();
+        order.sort_unstable_by_key(|&g| (records[g].len(), g));
+        let groups = order.len();
+        let gain_tiles = width.div_ceil(8);
+        let state_stride = width + gain_tiles;
         let mut data = vec![0.0; 1 + HEADER * groups];
         data[0] = width as f32;
         let mut heads = vec![None; model.config.groups];
         let mut max_records = 0;
         let mut output_floats = 0;
         let mut group_slot = 0;
-        for (g, entries) in records.iter().enumerate() {
-            if entries.is_empty() { continue; }
+        for g in order {
+            let entries = &records[g];
             let n = entries.len();
-            let needed = 2 * head_size + n * (2 + 3 * width + VOCAB);
+            let needed = 2 * head_size + n * (2 + width + VOCAB + state_stride);
             if needed > MAX_FLOATS - data.len() - output_floats {
                 return Err("GPU adjoint batch exceeds 32 MiB staging limit; reduce credit, width or active groups".into());
             }
@@ -67,12 +71,12 @@ impl Batch {
                 data.extend_from_slice(&delta);
             }
             let output = output_floats;
-            output_floats += head_size + n * 2 * width;
+            output_floats += head_size + n * state_stride;
             let at = 1 + HEADER * group_slot;
             data[at..at+HEADER].copy_from_slice(&[n as f32, head as f32, input as f32, output as f32, (output+head_size) as f32]);
             heads[g] = Some(output);
             for (i, &(t, slot)) in entries.iter().enumerate() {
-                states[t][slot] = output + head_size + i * 2 * width;
+                states[t][slot] = output + head_size + i * state_stride;
             }
             max_records = max_records.max(n);
             group_slot += 1;
@@ -115,9 +119,10 @@ impl Batch {
         Some(&self.data[offset..offset + VOCAB * self.width])
     }
 
-    pub(super) fn state(&self, step: usize, slot: usize) -> (&[f32], &[f32]) {
+    pub(super) fn state(&self, step: usize, slot: usize) -> (&[f32], f32) {
         let offset = self.states[step][slot];
-        (&self.data[offset..offset+self.width], &self.data[offset+self.width..offset+2*self.width])
+        let end = offset + self.width;
+        (&self.data[offset..end], self.data[end..end+self.width.div_ceil(8)].iter().copied().sum())
     }
 }
 
@@ -134,12 +139,12 @@ mod tests {
         assert_eq!(groups, 1);
         assert_eq!(records, 2);
         assert_eq!(inputs, 1 + HEADER + VOCAB*4 + 2*(2+4+VOCAB));
-        assert_eq!(batch.data.len()-inputs, VOCAB*4+16);
+        assert_eq!(batch.data.len()-inputs, VOCAB*4+10);
         assert!(batch.heads[0].unwrap() >= inputs);
         assert!(batch.states[0][0] > batch.states[1][0]);
         assert_eq!(batch.take_head(0).unwrap().len(), VOCAB * 4);
         assert!(batch.take_head(0).is_none());
-        assert_eq!(batch.state(0, 0).0, &[0.0; 4]);
+        assert_eq!(batch.state(0, 0), (&[0.0; 4][..], 0.0));
         Ok(())
     }
 }
