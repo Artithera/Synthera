@@ -43,36 +43,60 @@ fn check(code: Status, op: &str) -> Result<()> {
     if code < 0 { Err(format!("{op} failed ({code:#x})").into()) } else { Ok(()) }
 }
 
-// Every thread owns one output (or a pair of state outputs). Inputs are
-// immutable within the dispatch. No shared reductions or atomics.
+// Tiled head gradient D^T*X and state gradient D*W. Each 8x8
+// thread group loads one tile from each input. Each thread owns one output
+// and accumulates in the same reverse temporal / ascending byte order.
 const HLSL: &[u8] = br"
 RWStructuredBuffer<float> v : register(u0);
-[numthreads(64,1,1)]
-void main(uint3 id:SV_DispatchThreadID) {
-    uint w=(uint)v[0], h=1+5*id.y, n=(uint)v[h];
+groupshared float lhs[8][8];
+groupshared float rhs[8][8];
+groupshared float scaled_lhs[8][8];
+[numthreads(8,8,1)]
+void main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 group:SV_GroupID) {
+    uint w=(uint)v[0], h=1+5*(group.z/2), n=(uint)v[h];
     uint weights=(uint)v[h+1], records=(uint)v[h+2], outhead=(uint)v[h+3], outstate=(uint)v[h+4];
-    uint heads=256*w, stride=2+w+256, i=id.x;
-    if(i<heads) {
-        uint y=i/w, j=i%w;
-        precise float sum=0;
-        for(uint t=0;t<n;t++) {
-            uint r=records+t*stride;
-            precise float d=v[r+2+w+y]*v[r]*v[r+1];
-            sum+=d*v[r+2+j];
+    uint stride=2+w+256, j=id.x, row=id.y, x=local.x, y=local.y;
+    precise float sum=0, scaled=0;
+    if((group.z&1)==0) {
+        if(group.y*8>=256) return;
+        for(uint base=0;base<n;base+=8) {
+            uint t=base+x, r=records+t*stride;
+            float d=0;
+            if(t<n && row<256) d=v[r+2+w+row]*v[r]*v[r+1];
+            lhs[y][x]=d;
+            rhs[y][x]=0;
+            if(base+y<n && j<w) rhs[y][x]=v[records+(base+y)*stride+2+j];
+            GroupMemoryBarrierWithGroupSync();
+            [unroll] for(uint k=0;k<8;k++) {
+                if(base+k<n) sum+=lhs[y][k]*rhs[k][x];
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
-        v[outhead+i]=sum;
+        if(row<256 && j<w) v[outhead+row*w+j]=sum;
     } else {
-        i-=heads;
-        if(i>=n*w) return;
-        uint t=i/w, j=i%w, r=records+t*stride;
-        precise float scaled=0, plain=0;
-        for(uint y=0;y<256;y++) {
-            float d=v[r+2+w+y], weight=v[weights+y*w+j];
-            scaled+=(d*v[r]*v[r+1])*weight;
-            plain+=d*weight;
+        if(group.y*8>=n) return;
+        uint r=records+row*stride;
+        for(uint base=0;base<256;base+=8) {
+            float d=0, ds=0;
+            if(row<n) {
+                d=v[r+2+w+base+x];
+                ds=d*v[r]*v[r+1];
+            }
+            lhs[y][x]=d;
+            scaled_lhs[y][x]=ds;
+            rhs[y][x]=0;
+            if(j<w) rhs[y][x]=v[weights+(base+y)*w+j];
+            GroupMemoryBarrierWithGroupSync();
+            [unroll] for(uint k=0;k<8;k++) {
+                sum+=lhs[y][k]*rhs[k][x];
+                scaled+=scaled_lhs[y][k]*rhs[k][x];
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
-        v[outstate+t*2*w+j]=scaled;
-        v[outstate+t*2*w+w+j]=plain;
+        if(row<n && j<w) {
+            v[outstate+row*2*w+j]=scaled;
+            v[outstate+row*2*w+w+j]=sum;
+        }
     }
 }";
 
@@ -130,15 +154,16 @@ impl Kernel {
         Ok(())
     }
 
-    pub fn run(&mut self, data: &mut [f32], groups: usize, jobs: usize) -> Result<()> {
-        if data.is_empty() || groups == 0 || groups > 256 || jobs == 0 || jobs.div_ceil(64) > 65535 {
+    pub fn run(&mut self, data: &mut [f32], groups: usize, records: usize, width: usize, inputs: usize) -> Result<()> {
+        if inputs == 0 || inputs >= data.len() || groups == 0 || groups > 256 ||
+            records == 0 || records > 512 || width == 0 || width > 512 {
             return Err("invalid GPU training dispatch".into());
         }
         self.reserve(data.len())?;
         // SAFETY: buffer region is in bytes and within capacity; the dispatch
         // bounds are checked above. Mapped contents are copied before Unmap.
         unsafe {
-            let region = Region { left: 0, top: 0, front: 0, right: (data.len()*4) as u32, bottom: 1, back: 1 };
+            let region = Region { left: 0, top: 0, front: 0, right: (inputs*4) as u32, bottom: 1, back: 1 };
             method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
                 self.context.0, self.storage.0, 0, &region, data.as_ptr().cast(), 0, 0);
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
@@ -146,15 +171,20 @@ impl Kernel {
             method!(self.context,69,(Raw,Raw,u32)->())(
                 self.context.0, self.shader.0, null_mut(), 0);
             method!(self.context,41,(u32,u32,u32)->())(
-                self.context.0, jobs.div_ceil(64) as u32, groups as u32, 1);
+                self.context.0, width.div_ceil(8) as u32, records.max(256).div_ceil(8) as u32, (2*groups) as u32);
             let empty: Raw = null_mut();
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
                 self.context.0, 0, 1, &empty, null());
-            method!(self.context,47,(Raw,Raw)->())(self.context.0, self.staging.0, self.storage.0);
+            let output = Region { left: (inputs*4) as u32, top: 0, front: 0,
+                right: (data.len()*4) as u32, bottom: 1, back: 1 };
+            // Copy only the output range to staging offset zero.
+            method!(self.context,46,(Raw,u32,u32,u32,u32,Raw,u32,*const Region)->())(
+                self.context.0, self.staging.0, 0, 0, 0, 0, self.storage.0, 0, &output);
             let mut mapped = Data { data: null_mut(), row: 0, depth: 0 };
             check(method!(self.context,14,(Raw,u32,u32,u32,*mut Data)->Status)(
                 self.context.0, self.staging.0, 0, 1, 0, &mut mapped), "GPU training map")?;
-            data.copy_from_slice(std::slice::from_raw_parts(mapped.data.cast::<f32>(), data.len()));
+            let output_len = data.len()-inputs;
+            data[inputs..].copy_from_slice(std::slice::from_raw_parts(mapped.data.cast::<f32>(), output_len));
             method!(self.context,15,(Raw,u32)->())(self.context.0, self.staging.0, 0);
         }
         Ok(())
