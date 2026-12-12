@@ -118,7 +118,7 @@ impl Engine {
                         } else {
                             score.symbol(target, &m.symbols(&s));
                         }
-                        score.visits[s.selected().unwrap()] += 1;
+                        score.visit(s.selected().unwrap());
                     }
                 }
             }
@@ -132,10 +132,20 @@ struct Score {
     squared: f64,
     vectors: usize,
     correct: usize,
-    visits: [u64; 16],
+    visits: Vec<u64>,
+    symbols: usize,
+    alphabet_mass: f64,
+    alphabet_bits: f64,
+    alphabet_correct: usize,
+    alphabet_count: usize,
+    late_bits: f64,
+    late_squared: f64,
+    late_correct: usize,
+    late_count: usize,
 }
 impl Score {
     fn symbol(&mut self, target: u8, p: &[f32; 256]) {
+        self.symbols += 1;
         self.bits -= f64::from(p[target as usize].max(1e-30)).log2();
         let best = p
             .iter()
@@ -146,7 +156,30 @@ impl Score {
         self.correct += usize::from(best == target as usize);
     }
     fn accuracy(&self) -> f64 {
-        self.correct as f64 / VALID as f64
+        self.correct as f64 / (self.vectors+self.symbols).max(1) as f64
+    }
+    fn visit(&mut self, group:usize) {
+        if group>=self.visits.len(){self.visits.resize(group+1,0);}
+        self.visits[group]+=1;
+    }
+    fn symbol_at(&mut self,task:&str,t:usize,target:u8,p:&[f32;256]){
+        let correct=self.correct;
+        let bits=self.bits;
+        self.symbol(target,p);
+        if t>=2 {
+            self.late_count+=1;
+            self.late_correct+=self.correct-correct;
+            self.late_bits+=self.bits-bits;
+        }
+        if task=="symbols" && (b'a'..=b'p').contains(&target) {
+            let row=&p[b'a' as usize..=b'p' as usize];
+            let mass=row.iter().map(|&x|f64::from(x)).sum::<f64>();
+            self.alphabet_count+=1;
+            self.alphabet_mass+=mass;
+            self.alphabet_bits-=(f64::from(p[target as usize]).max(1e-30)/mass.max(1e-30)).clamp(1e-30,1.).log2();
+            let best=row.iter().enumerate().max_by(|a,b|a.1.total_cmp(b.1)).unwrap().0;
+            self.alphabet_correct+=usize::from(best+b'a' as usize==target as usize);
+        }
     }
 }
 
@@ -502,6 +535,8 @@ fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("compare") => compare::study(&args[1..]),
+        Some("rule-study") => compare::study_variant(&args[1..],"rules"),
+        Some("capacity-study") => compare::study_variant(&args[1..],"capacity"),
         Some("compare-worker") => compare::worker(&args[1..]),
         Some("study") => study(&args[1..],false),
         Some("budget") => study(&args[1..],true),
@@ -533,7 +568,7 @@ fn run() -> Result<()> {
             println!("{:?}", String::from_utf8_lossy(&result));
             Ok(())
         }
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study TRAIN VALID NEW_DIRECTORY, generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

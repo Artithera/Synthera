@@ -13,6 +13,8 @@ const ARMS: [&str; 7] = [
     "tf1",
     "tf2",
 ];
+const RULE_ARMS: [&str; 7] = ["adaptive","fixed","reset","forecast","combined","tf1","tf2"];
+const CAPACITY_ARMS: [&str; 7] = ["fixed","fixed16","stored1024","all64","all256","all1024","tf2"];
 const EXPOSURE: usize = 16 * 1024;
 const POOL: usize = 128 * 1024;
 const BUDGET: Duration = Duration::from_millis(125);
@@ -33,7 +35,8 @@ enum Candidate {
 impl Candidate {
     fn new(arm: &str, seed: u64) -> Result<Self> {
         let (credit, horizon) = match arm {
-            "adaptive" | "fixed" => (Credit::Full, 1),
+            "adaptive" | "fixed" | "reset" | "forecast" | "combined"
+            | "fixed16" | "stored1024" | "all64" | "all256" | "all1024" => (Credit::Full, 1),
             "horizon" => (Credit::Full, 4),
             "local" => (Credit::Local, 1),
             "selective" => (Credit::Selective, 1),
@@ -49,12 +52,22 @@ impl Candidate {
             seed,
             ..Config::default()
         };
-        if arm == "fixed" {
-            config.growth_window = 0;
+        match arm {
+            "fixed" => config.growth_window=0,
+            "fixed16" => {config.initial=16;config.growth_window=0;},
+            "stored1024" => {config.populations=1024;config.growth_window=0;},
+            "all64"|"all256"|"all1024" => {
+                config.populations=match arm {"all64"=>64,"all256"=>256,_=>1024};
+                config.initial=config.populations;config.growth_window=0;
+            }
+            _=>{}
         }
         let n = Network::new(config)?;
         let s = n.state();
-        Ok(Self::Fabric(n, Learner::with_policy(credit, horizon)?, s))
+        let learner=Learner::with_policy(credit, horizon)?
+            .with_shared_reset(if matches!(arm,"reset"|"combined"){8}else{0})?
+            .with_forecast_decode(if matches!(arm,"forecast"|"combined"){0.25}else{0.})?;
+        Ok(Self::Fabric(n, learner, s))
     }
     fn train(&mut self, pairs: &Episode, rate: f32) -> Result<usize> {
         match self {
@@ -80,17 +93,17 @@ impl Candidate {
                 match self {
                     Self::Fabric(n, _, s) => {
                         n.observe(s, x)?;
-                        score.visits[s.selected().unwrap()] += 1;
+                        score.visit(s.selected().unwrap());
                         match y {
-                            Signal::Channels(f) => vector(&mut score, n.channels(s), f, b),
-                            _ => score.symbol(b, &n.symbols(s)),
+                            Signal::Channels(f) => vector(&mut score, n.channels(s), f, b,t),
+                            _ => score.symbol_at(task,t,b, &n.symbols(s)),
                         }
                     }
                     Self::Control(m) => {
                         m.forward(t, x);
                         match y {
-                            Signal::Channels(f) => vector(&mut score, m.channels(t), f, b),
-                            _ => score.symbol(b, &m.symbols(t)),
+                            Signal::Channels(f) => vector(&mut score, m.channels(t), f, b,t),
+                            _ => score.symbol_at(task,t,b, &m.symbols(t)),
                         }
                     }
                 }
@@ -148,11 +161,14 @@ impl Candidate {
         }
     }
 }
-fn vector(score: &mut Score, p: Frame, y: Frame, b: u8) {
+fn vector(score: &mut Score, p: Frame, y: Frame, b: u8,t:usize) {
     let bin = |x: f32| ((x + 1.) * 3.5).round().clamp(0., 7.) as u8;
-    score.correct += usize::from(bin(p[0]) + 8 * bin(p[1]) == b);
-    score.squared += 0.5 * f64::from((p[0] - y[0]).powi(2) + (p[1] - y[1]).powi(2));
-    score.vectors += 1;
+    let correct=usize::from(bin(p[0]) + 8 * bin(p[1]) == b);
+    let squared=0.5 * f64::from((p[0] - y[0]).powi(2) + (p[1] - y[1]).powi(2));
+    score.correct+=correct;
+    score.squared+=squared;
+    score.vectors+=1;
+    if t>=2 {score.late_count+=1;score.late_correct+=correct;score.late_squared+=squared;}
 }
 fn metric(score: &Score, n: usize) -> f64 {
     if score.vectors == 0 {
@@ -174,18 +190,24 @@ fn cpu() -> Result<Duration> {
     train::process_cpu_time().ok_or_else(|| "comparison requires a process CPU clock".into())
 }
 
-pub(super) fn study(args: &[String]) -> Result<()> {
-    if args.len() != 3 {
-        return Err("compare TRAIN VALID NEW_DIRECTORY".into());
-    }
+pub(super) fn study(args: &[String]) -> Result<()> {study_variant(args,"original")}
+pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
+    if args.len()!=3{return Err("compare, rule-study or capacity-study: TRAIN VALID NEW_DIRECTORY".into());}
+    let (arms,tasks):(&[&str],&[&str])=match kind {
+        "original"=>(&ARMS,&TASKS),
+        "rules"=>(&RULE_ARMS,&["symbols","math","language"]),
+        "capacity"=>(&CAPACITY_ARMS,&TASKS),
+        _=>return Err("invalid study kind".into()),
+    };
     cpu()?;
-    let out = prepare(args, POOL)?;
+    let out=prepare(args,POOL)?;
+    if kind!="original"{reference_report(out,tasks)?;}
     let mut csv = File::create(out.join("comparison.csv"))?;
-    writeln!(csv,"seed,task,arm,rate,endpoint,examples,metric,goal,met,accuracy,wall_ms,cpu_ms,eval_ms,peak_bytes,stored,active,eligible,credit_fraction,rmse2,rmse4")?;
+    writeln!(csv,"seed,task,arm,rate,endpoint,examples,metric,goal,met,accuracy,wall_ms,cpu_ms,eval_ms,peak_bytes,stored,active,eligible,credit_fraction,rmse2,rmse4,alphabet_mass,conditional_symbol_bits,conditional_symbol_accuracy,after_two_metric,after_two_accuracy,visited,effective_populations")?;
     let mut tuning = File::create(out.join("calibration.csv"))?;
     writeln!(tuning, "task,arm,rate,metric,wall_ms,cpu_ms")?;
     let start = Instant::now();
-    for task in TASKS {
+    for &task in tasks {
         let train = fs::read(out.join(format!("{task}.train")))?;
         let mut rates = [0.; 3];
         // One calibration per family. All fabric ablations inherit the same
@@ -199,12 +221,14 @@ pub(super) fn study(args: &[String]) -> Result<()> {
                 for e in train[..4096].chunks_exact(LEN) {
                     m.train(&inputs(task, e), rate)?;
                 }
+                let wall=ms(now.elapsed());
+                let cpu_ms=ms(cpu()? - c);
                 let loss = metric(&m.evaluate(task, &train[4096..5120])?, 1024);
                 writeln!(
                     tuning,
                     "{task},{arm},{rate},{loss},{},{}",
-                    ms(now.elapsed()),
-                    ms(cpu()? - c)
+                    wall,
+                    cpu_ms
                 )?;
                 if loss < best {
                     best = loss;
@@ -213,11 +237,11 @@ pub(super) fn study(args: &[String]) -> Result<()> {
             }
         }
         for (k, seed) in SEEDS.into_iter().enumerate() {
-            for i in 0..ARMS.len() {
+            for i in 0..arms.len() {
                 if start.elapsed().as_secs() >= 180 {
                     return Err("comparison time limit".into());
                 }
-                let arm = ARMS[(i + 3 * k) % ARMS.len()];
+                let arm = arms[(i + 3 * k) % arms.len()];
                 let rate = rates[match arm {
                     "tf1" => 1,
                     "tf2" => 2,
@@ -258,7 +282,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
     let seed = args[3].parse()?;
     let rate = args[4].parse()?;
     if !TASKS.contains(&task)
-        || !ARMS.contains(&arm)
+        || !(ARMS.contains(&arm)||RULE_ARMS.contains(&arm)||CAPACITY_ARMS.contains(&arm))
         || !SEEDS.contains(&seed)
         || !GRID.contains(&rate)
     {
@@ -303,6 +327,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
             return Err("nonfinite validation score".into());
         }
         let (stored, active, eligible) = m.counts(task);
+        let diagnostic=diagnostic_fields(&s);
         let peak = train::estimated_peak_rss_bytes()
             .map(|p| p.to_string())
             .unwrap_or_default();
@@ -310,7 +335,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
             if !record {
                 continue;
             }
-            println!("{seed},{task},{arm},{rate},{label},{n},{loss:.7},{},{},{:.7},{:.4},{:.4},{eval:.4},{peak},{stored},{active},{eligible},{:.5},{two},{four}",
+            println!("{seed},{task},{arm},{rate},{label},{n},{loss:.7},{},{},{:.7},{:.4},{:.4},{eval:.4},{peak},{stored},{active},{eligible},{:.5},{two},{four},{diagnostic}",
                 goal(task),loss<=goal(task),s.accuracy(),ms(elapsed),ms(spent),updates as f64/n as f64);
         }
         timed |= budget;
@@ -321,4 +346,114 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
         c = cpu()?;
     }
     Err("pool exhausted before CPU endpoint".into())
+}
+
+fn diagnostic_fields(s:&Score)->String{
+    let optional=|v:f64,n:usize|if n==0{String::new()}else{format!("{:.7}",v/n as f64)};
+    let late=if s.late_count==0{String::new()}else if s.vectors>0{
+        format!("{:.7}",(s.late_squared/s.late_count as f64).sqrt())
+    }else{optional(s.late_bits,s.late_count)};
+    let count=s.visits.iter().sum::<u64>().max(1) as f64;
+    let entropy=s.visits.iter().filter(|&&n|n>0).map(|&n|{
+        let p=n as f64/count;-p*p.ln()
+    }).sum::<f64>();
+    let visited=s.visits.iter().filter(|&&n|n>0).count();
+    let effective=if visited==0{String::new()}else{format!("{:.5}",entropy.exp())};
+    format!("{},{},{},{late},{},{visited},{effective}",
+        optional(s.alphabet_mass,s.alphabet_count),
+        optional(s.alphabet_bits,s.alphabet_count),
+        optional(s.alphabet_correct as f64,s.alphabet_count),
+        optional(s.late_correct as f64,s.late_count))
+}
+
+// A causal reference deliberately knows the rule family, but not its
+// episode-specific parameters. It infers them only from two past inputs.
+fn rule_prediction(task:&str,a:u8,b:u8)->Option<u8>{
+    match task{
+        "symbols"=>{
+            if !(b'a'..=b'p').contains(&a)||!(b'a'..=b'p').contains(&b){return None;}
+            let rot=|x:u8|((x<<1)&15)|(x>>3);
+            let mask=rot(a-b'a')^(b-b'a');
+            Some(b'a'+(rot(b-b'a')^mask))
+        }
+        "math"=>{
+            let x=(2*i32::from(b%8)-i32::from(a%8)).rem_euclid(8);
+            let y=(2*i32::from(b/8)-i32::from(a/8)).rem_euclid(8);
+            Some((x+8*y) as u8)
+        }
+        _=>None
+    }
+}
+fn reference_report(out:&Path,tasks:&[&str])->Result<()> {
+    let mut csv=File::create(out.join("references.csv"))?;
+    writeln!(csv,"task,reference,metric,accuracy,alphabet_mass,conditional_symbol_bits,conditional_symbol_accuracy,after_two_metric,after_two_accuracy,visited,effective_populations")?;
+    for &task in tasks{
+        let data=fs::read(out.join(format!("{task}.train")))?;
+        let valid=fs::read(out.join(format!("{task}.valid")))?;
+        let mut counts=vec![[1u32;256];257];
+        for e in data[..EXPOSURE].chunks_exact(LEN){
+            let mut prev=256;
+            for &b in e{counts[prev][b as usize]+=1;prev=b as usize;}
+        }
+        let names: &[&str]=if continuous(task){
+            if task=="math"{&["mean","copy","rule_family"]}else{&["mean","copy"]}
+        }else if task=="symbols"{
+            &["uniform256","uniform16","bigram","copy","rule_family"]
+        }else{&["uniform256","bigram","copy"]};
+        for &name in names{
+            let mut s=Score::default();
+            for e in valid.chunks_exact(LEN){
+                for (t,&b) in e.iter().enumerate(){
+                    let last=t.checked_sub(1).map(|i|e[i]);
+                    let predicted=match name {
+                        "copy"=>last,
+                        "rule_family" if t>=2=>rule_prediction(task,e[t-2],e[t-1]),
+                        _=>None
+                    };
+                    if continuous(task){
+                        let y=match sensor(task,b){Signal::Channels(x)=>x,_=>unreachable!()};
+                        let p=match predicted.map(|x|sensor(task,x)){Some(Signal::Channels(x))=>x,_=>[0.;D]};
+                        vector(&mut s,p,y,b,t);
+                    }else{
+                        let mut p=[1./256.;256];
+                        if name=="bigram"{
+                            let row=&counts[last.map(usize::from).unwrap_or(256)];
+                            let total=row.iter().sum::<u32>() as f32;
+                            for (x,&n) in p.iter_mut().zip(row){*x=n as f32/total;}
+                        }else if name=="uniform16" || (name=="rule_family"&&predicted.is_none()){
+                            p.fill(0.001/256.);
+                            for x in &mut p[b'a' as usize..=b'p' as usize]{*x+=0.999/16.;}
+                        }
+                        if let Some(x)=predicted{p.fill(0.001/256.);p[x as usize]+=0.999;}
+                        s.symbol_at(task,t,b,&p);
+                    }
+                }
+            }
+            let diag=diagnostic_fields(&s);
+            writeln!(csv,"{task},{name},{:.7},{:.7},{diag}",metric(&s,valid.len()),s.accuracy())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rule_reference_is_causal_and_solves_held_out_transitions(){
+    for task in ["math","symbols"]{
+        let valid=series(task,VALID,true);
+        for e in valid.chunks_exact(LEN){
+            for t in 2..LEN{assert_eq!(rule_prediction(task,e[t-2],e[t-1]),Some(e[t]));}
+        }
+    }
+}
+#[test]
+fn conditional_symbol_diagnostic_separates_vocabulary_mass(){
+    let mut s=Score::default();
+    let mut p=[0.8/240.;256];
+    for x in &mut p[b'a' as usize..=b'p' as usize]{*x=0.2/16.;}
+    s.symbol_at("symbols",2,b'a',&p);
+    assert!((s.alphabet_mass-0.2).abs()<1e-6);
+    assert!((s.alphabet_bits-4.).abs()<1e-6);
+    assert!(s.bits>6.);
+    assert_eq!(s.late_count,1);
+    s.visit(1023);assert_eq!(s.visits[1023],1);
 }
