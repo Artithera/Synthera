@@ -107,7 +107,7 @@ impl Fabric {
             return Err("invalid SESF pathway flags".into());
         }
         if flags & BANKED != 0 && (flags & !(BANKED | ELECTRIC | HIERARCHIES) != 0 || cfg.active > cfg.groups/cfg.groups.div_ceil(64)) {
-            return Err("banked supports standard/electric only, with active groups fitting every bank".into());
+            return Err("banked supports standard/electric and hierarchy only, with active groups fitting every bank".into());
         }
         if flags&HIERARCHIES!=0 && ((flags&HIERARCHIES).count_ones()!=1 || flags&!(ELECTRIC|BANKED|HIERARCHIES)!=0) {
             return Err("hierarchy supports electric/banked only; choose learned or fixed gates".into());

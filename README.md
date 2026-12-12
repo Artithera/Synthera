@@ -216,3 +216,5 @@ For resource limited training, `synthera-language` supports persistent parallel 
 Use `synthera-language batch-study TRAIN VALID NEW_DIRECTORY` for a short local quality-constrained batch configuration pilot.
 
 See [Scaling research](docs/SCALING.md) for the experimental `banked1b` preset, `scale-check`, `optimizer-grid`, learning schedules and optional GPU resident head cache. The billion parameter shape keeps FP32 weights in host RAM and is not a validated quality or throughput claim.
+
+Experimental shared context and dynamic hierarchy: [research notes, controls and local study](docs/HIERARCHY.md). Existing checkpoints and default pathways remain unchanged.

@@ -12,7 +12,7 @@ Hwang, Wang and Gu, [Dynamic Chunking for End-to-End Hierarchical Sequence Model
 
 The optional hierarchy pathway appends 24,674 shared FP32 weights (257*32 input rows, 2*33 gate coefficients, 256*64 output coefficients), independent of bank count. At each observed byte, a 32-wide encoder combines the observed byte embedding, local recurrent state and current mean group voltage. Two nonlinear recurrent stages aggregate that representation at different learned rates; scalar gates depend on differences between adjacent encoded vectors. Both states are available to the shared byte decoder and propagate gradients back through the group bus. The zero initialized decoder preserves original predictions exactly upon upgrade. The fixed-gate control uses the same architecture and initial parameters but constant 0.25 and 0.0625 gates. The learned variant adds a 0.03 penalty on squared deviations of window-mean gates from those targets. The gradient is exact for these soft updates, except existing detached hard population routing, surprise and BPTT limits. There is no future target input, external tokenizer, retrieval buffer or attention.
 
-This is **not** H-Net's discrete chunking: all shared candidates are calculated each byte, and the gate statistics are not actual compression ratios. It is a causal soft precursor and has bounded state but no demonstrated speedup. H-Net uses a distinct hard selector, confidence smoothing and compression loss. An additional hard variant is included as an experimental control, described below. Nonlinear mixing provides compositional capacity, not proof of concept formation. No online full adaptation with hierarchy. GPU offloads existing group heads only; shared hierarchy runs on CPU.
+The soft pathway is **not** H-Net's discrete chunking: all shared candidates are calculated each byte, and the gate statistics are not actual compression ratios. It is a causal soft precursor and has bounded state but no demonstrated speedup. H-Net uses a distinct hard selector, confidence smoothing and compression loss. An additional hard variant is included as an experimental control, described below. Nonlinear mixing provides compositional capacity, not proof of concept formation. No online full adaptation with hierarchy. GPU offloads existing group heads only; shared hierarchy runs on CPU.
 
 ## Matched local study
 
@@ -29,3 +29,11 @@ Use the diverse corpus builder with a new directory and initialize from the best
 ## Experimental discrete events
 
 `hierarchy-hard` retains the same shared parameter shape but accumulates the learned gate probabilities as a causal phase signal. A medium event occurs when the accumulator reaches one. The slow stage may update only at medium events after its own phase reaches one. Both stages otherwise hold their state exactly. At inference, non-event candidates are skipped. Training computes counterfactual candidates to obtain a straight-through surrogate derivative with respect to the soft gate, while using the actual hard write in state gradients. Phase transitions are detached. This is not the paper's cosine threshold router, STE confidence dechunking or exact gradient. The soft variant remains the exact-gradient control. The approximate 4 and 16 byte event spacing is a target, not guaranteed; observe event counts and held-out quality. The shared encoder and output decoder still run each byte, so reduced candidate updates do not establish a measured overall speedup. The new flag also requires the current checkpoint reader. No hard-event speed or intelligence result is claimed.
+
+To measure stronger references on the exact original 250M corpus without training another model:
+
+```bash
+./target/release/synthera-language.exe references experiments/language250m/train.txt experiments/language250m/validation.txt experiments/language250m-references
+```
+
+The output includes hashes and exact byte counts. N-gram fitting is one pass over unique data, not a comparison at equal compute or repeated exposure. The original 250M checkpoint is not modified.

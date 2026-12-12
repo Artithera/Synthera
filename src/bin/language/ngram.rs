@@ -37,6 +37,22 @@ fn score(train: &[u8], valid: &[u8]) -> [f64; ORDERS] {
     loss.map(|x| x / valid.len() as f64)
 }
 
+pub(super) fn run(args:&[String])->Result<()> {
+    if args.len()!=3{return Err("references TRAIN_FILE VALID_FILE NEW_DIRECTORY".into());}
+    let train=Path::new(&args[0]);let valid=Path::new(&args[1]);
+    if train.canonicalize()?==valid.canonicalize()? {return Err("duplicate paths".into());}
+    if train.metadata()?.len()>8*1024*1024 || valid.metadata()?.len()>4*1024*1024 {
+        return Err("reference caps: 8 MiB training and 4 MiB validation".into());
+    }
+    benchmark_passages::reject_shared_passages(train,valid)?;
+    let data=fs::read(train)?;let dev=fs::read(valid)?;
+    let out=Path::new(&args[2]);fs::create_dir(out)?;
+    let mut manifest=File::create(out.join("manifest.txt"))?;
+    writeln!(manifest,"train_bytes={} train_sha256={} validation_bytes={} validation_sha256={}",
+        data.len(),hash::file(train)?,dev.len(),hash::file(valid)?)?;
+    write_reference(out,&data,&dev)
+}
+
 pub(super) fn write_reference(root:&Path,train:&[u8],valid:&[u8])->Result<()> {
     if train.is_empty() || valid.is_empty(){return Err("empty reference data".into());}
     let clock=Instant::now();
