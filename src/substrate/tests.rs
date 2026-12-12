@@ -446,7 +446,29 @@ fn resident_readout_matches_cpu()->Result<()>{
     let (device,_,readback,dispatches)=gpu.finish()?;
     assert_eq!(device.trained_steps(),cpu.trained_steps());
     assert_eq!(readback,((VECTOR-DECODE)*4) as u64);
-    assert_eq!(dispatches,8);
+    assert_eq!(dispatches,12);
     for(&a,&b)in cpu.weights.iter().zip(&device.weights){assert!((a-b).abs()<0.0002,"{a} vs {b}");}
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a physical Direct3D 11 GPU"]
+fn parallel_readout_matches_serial_and_cpu_partial_batch()->Result<()>{
+    let mut cpu=fixture();
+    let mut parallel=DeviceReadout::new(cpu.clone())?;
+    let mut serial=DeviceReadout::with_parallel(cpu.clone(),false)?;
+    let inputs=[Signal::Start,Signal::Symbol(7),Signal::Symbol(8),Signal::Symbol(9)].repeat(9);
+    let targets=[7,8,9,10].repeat(9);
+    for _ in 0..3{
+        cpu.fit_symbol_readout(&inputs,&targets,4,0.1)?;
+        parallel.train(&inputs,&targets,4,0.1)?;
+        serial.train(&inputs,&targets,4,0.1)?;
+    }
+    let (a,_,_,_)=parallel.finish()?;
+    let (b,_,_,_)=serial.finish()?;
+    for ((&x,&y),&z) in a.weights.iter().zip(&b.weights).zip(&cpu.weights){
+        assert!((x-y).abs()<0.0002 && (x-z).abs()<0.0002);
+    }
     Ok(())
 }

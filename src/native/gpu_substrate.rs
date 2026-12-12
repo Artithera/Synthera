@@ -164,27 +164,32 @@ pub struct DeviceReadout {
     kernel:Kernel,
     forward:Com,
     update:Com,
+    reduce:Option<Com>,
+    partial_at:usize,
     input_at:usize,
     target_at:usize,
     hidden_at:usize,
     scratch:Vec<f32>,
 }
 impl DeviceReadout{
-    pub fn new(model:Network)->Result<Self>{
+    pub fn new(model:Network)->Result<Self>{Self::with_parallel(model,true)}
+    pub fn with_parallel(model:Network,parallel:bool)->Result<Self>{
         if model.architecture()!=crate::substrate::Architecture::default()
             || model.eligible()>64 || model.config().growth_window!=0{
             return Err("GPU readout training requires width 16, original architecture and fixed 1..=64 eligible populations".into());
         }
         let mut kernel=Kernel::new()?;
         let forward=create_shader(&kernel.device,c"substrate_main")?;
-        let update=create_shader(&kernel.device,c"substrate_readout_train")?;
+        let update=create_shader(&kernel.device,if parallel{c"substrate_readout_partial"}else{c"substrate_readout_train"})?;
+        let reduce=if parallel{Some(create_shader(&kernel.device,c"substrate_readout_reduce")?)}else{None};
         let input_at=crate::substrate::BASE+model.eligible()*crate::substrate::LOCAL;
         let target_at=input_at+17*512;
         let hidden_at=target_at+512;
-        kernel.reserve(hidden_at+16*512)?;
+        let partial_at=hidden_at+16*512;
+        kernel.reserve(partial_at+if parallel{32*4352}else{0})?;
         // SAFETY: reserve covers the resident eligible weights and all scratch.
         unsafe{Self::upload(&mut kernel,0,&model.weights[..input_at]);}
-        Ok(Self{model,kernel,forward,update,input_at,target_at,hidden_at,scratch:Vec::with_capacity(17*512)})
+        Ok(Self{model,kernel,forward,update,reduce,partial_at,input_at,target_at,hidden_at,scratch:Vec::with_capacity(17*512)})
     }
     unsafe fn upload(k:&mut Kernel,at:usize,x:&[f32]){
         let region=Region{left:(at*4)as u32,right:((at+x.len())*4)as u32,top:0,bottom:1,front:0,back:1};
@@ -211,6 +216,7 @@ impl DeviceReadout{
             return Err("invalid GPU readout batch".into());
         }
         let total=self.model.steps.checked_add(n as u64).ok_or("readout exposure overflow")?;
+        let compact=inputs.iter().all(|x|!matches!(x,Signal::Channels(_)));
         self.scratch.clear();
         for &x in inputs{
             x.validate()?;
@@ -219,7 +225,8 @@ impl DeviceReadout{
                 Signal::Start=>(256.,[0.;16]),
                 Signal::Symbol(b)=>(f32::from(b),[0.;16]),
             };
-            self.scratch.push(tag);self.scratch.extend_from_slice(&frame);
+            self.scratch.push(tag);
+            if !compact{self.scratch.extend_from_slice(&frame);}
         }
         let k=&mut self.kernel;
         let cfg=self.model.config();
@@ -231,8 +238,15 @@ impl DeviceReadout{
             self.scratch.extend(targets.iter().map(|&b|f32::from(b)));
             Self::upload(k,self.target_at,&self.scratch);
             Self::launch(k,&self.forward,[steps as u32,self.model.eligible()as u32,self.input_at as u32,self.hidden_at as u32,
-                4|u32::from(cfg.retention)|2*u32::from(cfg.latent_weight>0.),16,crate::substrate::BASE as u32,crate::substrate::LOCAL as u32],(n/steps)as u32);
-            Self::launch(k,&self.update,[n as u32,0,self.target_at as u32,self.hidden_at as u32,lr.to_bits(),0,0,0],1);
+                4|8*u32::from(compact)|u32::from(cfg.retention)|2*u32::from(cfg.latent_weight>0.),16,crate::substrate::BASE as u32,crate::substrate::LOCAL as u32],(n/steps)as u32);
+            if let Some(reduce)=&self.reduce{
+                let tiles=n.div_ceil(16)as u32;
+                let shape=[n as u32,tiles,self.target_at as u32,self.hidden_at as u32,lr.to_bits(),0,self.partial_at as u32,0];
+                Self::launch(k,&self.update,shape,tiles);
+                Self::launch(k,reduce,shape,1);
+            }else{
+                Self::launch(k,&self.update,[n as u32,0,self.target_at as u32,self.hidden_at as u32,lr.to_bits(),0,0,0],1);
+            }
         }
         self.model.steps=total;
         Ok(())

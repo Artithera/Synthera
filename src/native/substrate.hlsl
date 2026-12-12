@@ -27,7 +27,7 @@ void substrate_main(uint3 tid:SV_GroupThreadID,uint3 block:SV_GroupID){
     for(uint k=j;k<16*live;k+=256){chemistry[k]=0;protein[k]=0;}
     GroupMemoryBarrierWithGroupSync();
     [loop] for(uint t=0;t<steps;t++){
-        uint index=block.x*steps+t, at=inputAt+17*index, dst=outputAt+outputs*index;
+        uint index=block.x*steps+t, at=inputAt+(((flags&8)!=0)?index:17*index), dst=outputAt+outputs*index;
         if(j<16){
             uint tag=(uint)data[at];
             float obs=tag==257?data[at+1+j]:tanh(data[tag*16+j]);
@@ -139,4 +139,62 @@ void substrate_readout_train(uint3 tid:SV_GroupThreadID){
     float eta=asfloat(flags)/max((float)steps,sqrt(scores[0]));
     [unroll] for(uint k=0;k<16;k++)data[row+k]=clamp(data[row+k]-eta*grad[k],-8.0,8.0);
     data[8208+j]=clamp(data[8208+j]-eta*db,-8.0,8.0);
+}
+
+
+// A tile of 16 observations per group keeps many Pascal SMs busy. The
+// second pass sums tile gradients, clips their global norm, then updates.
+[numthreads(256,1,1)]
+void substrate_readout_partial(uint3 tid:SV_GroupThreadID,uint3 block:SV_GroupID){
+    uint j=tid.x,row=4112+16*j;
+    float grad[16];
+    [unroll] for(uint k=0;k<16;k++)grad[k]=0;
+    float db=0;
+    [loop] for(uint t=16*block.x;t<min(steps,16*(block.x+1));t++){
+        precise float logit=0;
+        [unroll] for(uint i=0;i<16;i++)logit+=data[row+i]*data[outputAt+16*t+i];
+        logit+=data[8208+j];
+        scores[j]=logit;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for(uint m=128;m>0;m>>=1){
+            if(j<m)scores[j]=max(scores[j],scores[j+m]);
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float p=exp(logit-scores[0]);
+        GroupMemoryBarrierWithGroupSync();
+        scores[j]=p;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for(uint n=128;n>0;n>>=1){
+            if(j<n)scores[j]+=scores[j+n];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float d=p/scores[0]-(j==(uint)data[inputAt+t]?1.0:0.0);
+        db+=d;
+        [unroll] for(uint k=0;k<16;k++)grad[k]+=d*data[outputAt+16*t+k];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint dest=populationBase+4352*block.x+17*j;
+    [unroll] for(uint k=0;k<16;k++)data[dest+k]=grad[k];
+    data[dest+16]=db;
+}
+[numthreads(256,1,1)]
+void substrate_readout_reduce(uint3 tid:SV_GroupThreadID){
+    uint j=tid.x,row=4112+16*j;
+    float grad[17];
+    [unroll] for(uint k=0;k<17;k++)grad[k]=0;
+    [loop] for(uint t=0;t<live;t++){
+        uint at=populationBase+4352*t+17*j;
+        [unroll] for(uint k=0;k<17;k++)grad[k]+=data[at+k];
+    }
+    float norm=0;
+    [unroll] for(uint k=0;k<17;k++)norm+=grad[k]*grad[k];
+    scores[j]=norm;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for(uint n=128;n>0;n>>=1){
+        if(j<n)scores[j]+=scores[j+n];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float eta=asfloat(flags)/max((float)steps,sqrt(scores[0]));
+    [unroll] for(uint k=0;k<16;k++)data[row+k]=clamp(data[row+k]-eta*grad[k],-8.0,8.0);
+    data[8208+j]=clamp(data[8208+j]-eta*grad[16],-8.0,8.0);
 }

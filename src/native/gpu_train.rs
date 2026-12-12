@@ -210,7 +210,7 @@ pub use substrate::{DeviceNetwork,DeviceReadout};
 
 fn compile(entry: &std::ffi::CStr) -> Result<Com> {
     let source=if entry==c"forward_main"{&include_bytes!("forward.hlsl")[..]}
-        else if entry==c"substrate_main"||entry==c"substrate_readout_train"{&include_bytes!("substrate.hlsl")[..]}else{HLSL};
+        else if entry==c"substrate_main"||entry==c"substrate_readout_train"||entry==c"substrate_readout_partial"||entry==c"substrate_readout_reduce"{&include_bytes!("substrate.hlsl")[..]}else{HLSL};
     let (mut blob, mut errors) = (Com::default(), Com::default());
     unsafe {
         let status = D3DCompile(source.as_ptr(), source.len(), null(), null_mut(), null_mut(),
@@ -244,6 +244,8 @@ fn tiled_shaders_compile_without_gpu() -> Result<()> {
     compile(c"forward_main")?;
     compile(c"substrate_main")?;
     compile(c"substrate_readout_train")?;
+    compile(c"substrate_readout_partial")?;
+    compile(c"substrate_readout_reduce")?;
     compile(c"head_main")?;
     compile(c"small_head_main")?;
     compile(c"state_main")?;
