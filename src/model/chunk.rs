@@ -27,7 +27,7 @@ struct Event {
 }
 #[derive(Clone,Debug)]
 pub(crate) struct Trace {
-    old_x:V,x:V,features:V,
+    x:V,features:V,
     medium:Option<Event>,slow:Option<Event>,
 }
 impl Trace {
@@ -117,7 +117,7 @@ pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
         *logit+=SCALE*row.iter().zip(features).map(|(a,b)|a*b).sum::<f32>();
     }
     st.x=x;st.steps+=1;
-    record.then(||Box::new(Trace{old_x,x,features,medium,slow}))
+    record.then(||Box::new(Trace{x,features,medium,slow}))
 }
 #[derive(Clone,Copy,Default)]
 struct Adj {prev:V,sum:V,h:V,smooth:V}
