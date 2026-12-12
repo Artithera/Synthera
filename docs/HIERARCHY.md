@@ -69,3 +69,13 @@ Run after the existing 250M experiment, from the mixed corpus:
 ```
 
 Five configurations, three seeds, 256 KiB default (up to 1024 KiB), one pass on identical unique source bytes, 16 KiB development data. Per-child budget 180 seconds; cooperative parent stops launching after 1800 seconds. Baselines and reasoning/context/generation metrics remain. No new default or measured performance claim.
+
+## Stability, routing utilization and width
+
+The 256 KiB fabric study gave semantic routing the highest mean training throughput and 11/360 paired reasoning wins, versus 1/360 for the original control. Its predictive loss remained above ordinary chunk encoding. Integrated seed 199 had 4.488535 validation BPB despite ordinary gradients; a causal mechanism is not established. `chunk-stable` bounds each shared drive coefficient through 0.25*tanh, bounds the bank score with tanh, and subtracts a detached count-based utilization penalty during bank selection. The selected score still receives task gradients; hard choices remain detached. The boundary penalty uses observed hard event frequency per stage and a sigmoid straight-through derivative only where a boundary is optional. This is a surrogate, not an exact derivative through the discrete router. The slow target is conditional on medium events. `chunk-wide` adds a second independent 32-lane hierarchical encoder and decoder, for 64 combined shared readout lanes. The original 32-lane stream alone controls bank routing and group drive. This is a dual-stream width experiment, not a fully connected 64-lane recurrent hierarchy. Both new semantic variants require fresh initialization. Original flags remain unchanged. Validation telemetry includes routing.csv, per-bank usage, and second-stream event counts. `--adaptive-lr validation` uses a 0.005 BPB minimum improvement and two completed validation epochs of patience before halving the next epoch's rate, with the existing floor. Resume restores the plateau state from reports. No claim of improved quality before matched runs.
+
+```bash
+./target/release/synthera-language.exe stability-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/stability-study 256
+```
+
+Four configurations across three seeds. Same exposure, one epoch, CPU. No training jobs started automatically.

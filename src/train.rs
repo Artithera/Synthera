@@ -287,7 +287,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     for k in 0..2 {wide_means[k]/=wide_counts[k].max(1) as f32;}
     let mut chunk_means=[0.;2];let mut chunk_counts=[0u32;2];
     if chunk.is_some(){for step in window {if let Some(t)=&step.chunk {
-        for (k,p) in if chunk_mode.is_some_and(crate::model::chunk::Mode::stable){t.event_rates()}else{t.probabilities()}.into_iter().enumerate(){if let Some(p)=p{chunk_means[k]+=p;chunk_counts[k]+=1;}}
+        for (k,p) in (if chunk_mode.is_some_and(crate::model::chunk::Mode::stable){t.event_rates()}else{t.probabilities()}).into_iter().enumerate(){if let Some(p)=p{chunk_means[k]+=p;chunk_counts[k]+=1;}}
     }}}
     for k in 0..2 {chunk_means[k]/=chunk_counts[k].max(1) as f32;}
     let mut hierarchy= (model.fabric.hierarchy() && chunk_mode.is_none()).then(crate::model::hierarchy::Backward::default);

@@ -151,18 +151,19 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="hierarchy-study") {return batch_study::hierarchy(&args[1..],0);}
     if args.first().is_some_and(|s|s=="chunk-study") {return batch_study::hierarchy(&args[1..],1);}
     if args.first().is_some_and(|s|s=="fabric-study") {return batch_study::hierarchy(&args[1..],2);}
+    if args.first().is_some_and(|s|s=="stability-study") {return batch_study::hierarchy(&args[1..],3);}
     if args.first().is_some_and(|s|s=="gpu-study") {return batch_study::gpu_study(&args[1..]);}
     if args.first().is_some_and(|s|s=="references") {return ngram::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
-        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off|validation --gpu-resident-heads on|off --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed hierarchy-hard chunk chunk-fixed chunk-local chunk-ordered chunk-integrated chunk-semantic chunk-stable chunk-wide");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
-        println!("synthera-language hierarchy-study|chunk-study|fabric-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language hierarchy-study|chunk-study|fabric-study|stability-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language gpu-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language references TRAIN_FILE VALID_FILE NEW_DIRECTORY");
         println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
@@ -241,9 +242,11 @@ fn run(args: &[String]) -> Result<()> {
         _=>return Err("invalid momentum scale".into()),
     };
     let momentum_beta: f32=get("--momentum-beta","0.9").parse()?;
+    let adaptive_mode=get("--adaptive-lr","off");
+    let validation_guided=adaptive_mode=="validation";
     let mut schedule=train::RateSchedule {warmup_bytes:get("--warmup-bytes","0").parse()?,
         decay_bytes:get("--decay-bytes","0").parse()?, floor:get("--lr-floor","0.1").parse()?,
-        adaptive:match get("--adaptive-lr","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid adaptive-lr mode".into())},initial_multiplier:1.0};
+        adaptive:match adaptive_mode.as_str(){"on"=>true,"off"|"validation"=>false,_=>return Err("invalid adaptive-lr mode".into())},initial_multiplier:1.0};
     let resident_heads=match get("--gpu-resident-heads","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid resident-head mode".into())};
     let mut options=train::BatchOptions { sequences, context, rate_scale, schedule, resident_heads,
         momentum_beta, momentum_scale:momentum_mode,
@@ -415,8 +418,20 @@ fn run(args: &[String]) -> Result<()> {
     let mut efficiency = File::create(out.join("learning-efficiency.csv"))?;
     writeln!(efficiency,"epoch,trained_bytes,optimizer_updates,epoch_train_seconds,cumulative_train_seconds,validation_bpb,bpb_improvement,bpb_improvement_per_train_second,effective_lr,update_bytes")?;
     writeln!(efficiency,"{start_epoch},{},0,0,0,{:.6},0,0,{effective_lr},{}",model.trained_bytes,initial.bits_per_byte(),effective_credit*sequences)?;
+    let mut plateau=ValidationPlateau{anchor:initial.bits_per_byte(),bad:0,multiplier:1.,floor:schedule.floor};
+    if validation_guided {if let Some(dir)=flags.get("--resume-dir") {
+        let prior_report=fs::read_to_string(Path::new(dir).join("report.txt"))?;
+        if let Some(line)=prior_report.lines().rev().find(|line|fields(line).contains_key("validation_anchor")) {
+            let values=fields(line);
+            plateau.anchor=values.get("validation_anchor").ok_or("missing validation anchor")?.parse()?;
+            plateau.bad=values.get("validation_bad").ok_or("missing validation patience")?.parse()?;
+            plateau.multiplier=values.get("validation_multiplier").ok_or("missing validation multiplier")?.parse()?;
+            if !plateau.anchor.is_finite() || plateau.bad>1 || !(schedule.floor..=1.).contains(&plateau.multiplier){return Err("invalid validation schedule state".into());}
+        }
+    }}
+    writeln!(report,"adaptive_mode={adaptive_mode} validation_anchor={} validation_bad={} validation_multiplier={}",plateau.anchor,plateau.bad,plateau.multiplier)?;
     let mut schedule_csv=File::create(out.join("schedule.csv"))?;
-    writeln!(schedule_csv,"epoch,trained_bytes,final_lr,adaptive_multiplier,adaptive_reductions")?;
+    writeln!(schedule_csv,"epoch,trained_bytes,final_lr,adaptive_multiplier,adaptive_reductions,next_validation_multiplier")?;
     let mut cumulative_train=0.0f64;
     let mut cumulative_updates=0u64;
     let mut semantics = File::create(out.join("semantic.csv"))?;
@@ -427,7 +442,8 @@ fn run(args: &[String]) -> Result<()> {
     writeln!(contexts, "{}", context::HEADER)?;
     context::report(&model, &valid, start_epoch, &mut contexts, || budget(start, seconds))?;
     let hierarchical=model.pathways().split(',').any(|s|matches!(s,"hierarchy"|"hierarchy-fixed"|"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide"));
-    if hierarchical {hierarchy_report(&model,&valid,start_epoch,&out,||budget(start,seconds))?;}
+    let banked=model.pathways().split(',').any(|s|s=="banked");
+    if hierarchical || banked {hierarchy_report(&model,&valid,start_epoch,&out,||budget(start,seconds))?;}
     let mut latest_epoch = start_epoch;
     let mut previous_loss=initial.bits_per_byte();
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
@@ -455,7 +471,8 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         };
         let sparse = optimizer == "sparse-momentum";
-        let fit = train::train_observed_batch_options(&mut model, &t, 1, lr, learning,
+        let stage_lr=lr*if validation_guided{plateau.multiplier}else{1.};
+        let fit = train::train_observed_batch_options(&mut model, &t, 1, stage_lr, learning,
             sparse, device, options, observe)?;
         let train_wall=train_clock.elapsed().as_secs_f64();
         options.schedule.initial_multiplier=multiplier;
@@ -475,10 +492,13 @@ fn run(args: &[String]) -> Result<()> {
             cpu_seconds(before, fitted), cpu_seconds(fitted, evaluated))?;
         csv.flush()?;
         let improvement=initial.bits_per_byte()-loss;
-        writeln!(efficiency,"{epoch},{},{cumulative_updates},{train_wall:.6},{cumulative_train:.6},{loss:.6},{improvement:.6},{:.6},{effective_lr},{}",
+        writeln!(efficiency,"{epoch},{},{cumulative_updates},{train_wall:.6},{cumulative_train:.6},{loss:.6},{improvement:.6},{:.6},{final_lr},{}",
             model.trained_bytes,improvement/cumulative_train.max(1e-9),effective_credit*sequences)?;
         efficiency.flush()?;
-        writeln!(schedule_csv,"{epoch},{},{final_lr},{multiplier},{reductions}",model.trained_bytes)?;
+        if validation_guided && plateau.observe(loss){
+            console::field("Validation LR",format!("plateau; next multiplier {:.6}",plateau.multiplier));
+        }
+        writeln!(schedule_csv,"{epoch},{},{final_lr},{multiplier},{reductions},{}",model.trained_bytes,plateau.multiplier)?;
         schedule_csv.flush()?;
         let semantic_result = semantic::report(&model);
         writeln!(semantics, "{epoch},{semantic_result}")?;
@@ -489,7 +509,7 @@ fn run(args: &[String]) -> Result<()> {
         console::field("Peak process RAM",if peak.is_empty() {"unavailable".into()}else{peak.parse::<u64>().map(console::size).unwrap_or_else(|_|"unavailable".into())});
         console::stage("Testing context dependence...");
         context::report(&model, &valid, epoch, &mut contexts, || budget(start, seconds))?;
-        if hierarchical {hierarchy_report(&model,&valid,epoch,&out,||budget(start,seconds))?;}
+        if hierarchical || banked {hierarchy_report(&model,&valid,epoch,&out,||budget(start,seconds))?;}
         if reasoning_enabled {
             console::stage("Evaluating 120 paired reasoning contrasts...");
             let wins=reasoning::report(&model,File::create(out.join(format!("reasoning-{epoch}.csv")))?,||budget(start,seconds))?;
@@ -508,7 +528,7 @@ fn run(args: &[String]) -> Result<()> {
             best_epoch = epoch;
             writeln!(report, "best_epoch={epoch} best_bpb={best:.6} checkpoint=epoch-{epoch}.synthera")?;
         }
-        writeln!(report, "latest_epoch={epoch} adaptive_multiplier={multiplier}")?;
+        writeln!(report, "latest_epoch={epoch} adaptive_multiplier={multiplier} validation_anchor={} validation_bad={} validation_multiplier={}",plateau.anchor,plateau.bad,plateau.multiplier)?;
         report.flush()?;
         // Preserve only the latest and best checkpoint; never overwrite one.
         for old in [old_latest, old_best] {
@@ -548,19 +568,61 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+struct ValidationPlateau {anchor:f64,bad:u32,multiplier:f32,floor:f32}
+impl ValidationPlateau {
+    fn observe(&mut self,loss:f64)->bool{
+        if loss<self.anchor-0.005 {self.anchor=loss;self.bad=0;return false;}
+        self.bad+=1;
+        if self.bad<2{return false;}
+        self.bad=0;
+        let next=(self.multiplier*0.5).max(self.floor);
+        let changed=next<self.multiplier;self.multiplier=next;
+        changed
+    }
+}
+#[cfg(test)]
+#[test]
+fn validation_plateau_waits_for_two_epochs(){
+    let mut p=ValidationPlateau{anchor:3.,bad:0,multiplier:1.,floor:0.1};
+    assert!(!p.observe(2.9));assert!(!p.observe(2.899));
+    assert!(!p.observe(2.88));assert!(!p.observe(2.88));
+    assert!(p.observe(2.9));assert_eq!(p.multiplier,0.5);
+}
 fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()->Result<()>)->Result<()> {
     let mut session=model.session();
+    let mut group_counts=vec![0u64;model.config.groups];
     let mut input=START;
     for (i,&byte) in valid.iter().enumerate(){
         if i%256==0 {check()?;}
         let p=model.predict(&mut session,input);
+        for &g in session.active_groups(){group_counts[g]+=1;}
         session.observe(&p,byte);
         input=u16::from(byte);
     }
+    let total=group_counts.iter().sum::<u64>().max(1);
+    let banks=model.config.groups.div_ceil(64);
+    let mut bank_counts=vec![0u64;banks];
+    for (g,&n) in group_counts.iter().enumerate(){bank_counts[((g+1)*banks-1)/model.config.groups]+=n;}
+    let active=group_counts.iter().filter(|&&n|n>0).count();
+    let entropy=bank_counts.iter().filter(|&&n|n>0).map(|&n|{let p=n as f64/total as f64;-p*p.ln()}).sum::<f64>();
+    let largest=bank_counts.iter().copied().max().unwrap_or(0) as f64/total as f64;
+    let mut summary=fs::OpenOptions::new().create(true).append(true).open(out.join("routing.csv"))?;
+    if summary.metadata()?.len()==0{writeln!(summary,"epoch,group_updates,active_groups,total_groups,active_banks,total_banks,effective_banks,max_bank_share")?;}
+    writeln!(summary,"{epoch},{total},{active},{},{},{banks},{:.6},{largest:.8}",model.config.groups,bank_counts.iter().filter(|&&n|n>0).count(),entropy.exp())?;
+    let mut detail=File::create(out.join(format!("bank-usage-{epoch}.csv")))?;
+    writeln!(detail,"bank,group_updates,share")?;
+    for (bank,n) in bank_counts.into_iter().enumerate(){writeln!(detail,"{bank},{n},{:.8}",n as f64/total as f64)?;}
+    console::field("Routing utilization",format!("{active}/{} groups | {:.2}/{banks} effective banks",model.config.groups,entropy.exp()));
     let (steps,sums,hard)=session.hierarchy_statistics();
-    if steps==0{return Err("missing hierarchy statistics".into());}
+    if steps==0{return Ok(());}
     let chunk_mode=model.pathways().split(',').any(|s|matches!(s,"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide"));
     let decisions=if chunk_mode {session.chunk_decisions()}else{[steps;2]};
+    let (wide_steps,wide_decisions,wide_events)=session.wide_chunk_statistics();
+    if wide_steps>0 {
+        let mut csv=fs::OpenOptions::new().create(true).append(true).open(out.join("wide-events.csv"))?;
+        if csv.metadata()?.len()==0{writeln!(csv,"epoch,bytes,medium_decisions,slow_decisions,medium_events,slow_events")?;}
+        writeln!(csv,"{epoch},{wide_steps},{},{},{},{}",wide_decisions[0],wide_decisions[1],wide_events[0],wide_events[1])?;
+    }
     let means=std::array::from_fn::<_,2,_>(|k|sums[k]/decisions[k].max(1) as f64);
     let file=out.join("hierarchy.csv");
     let new=!file.exists();

@@ -188,6 +188,7 @@ impl Session {
     pub fn routing_count(&self) -> u64 { self.fabric.decisions }
     pub fn group_updates(&self) -> u64 { self.fabric.updates }
     pub fn chunk_decisions(&self)->[u64;2] {self.chunk.decisions}
+    pub fn wide_chunk_statistics(&self)->(u64,[u64;2],[u64;2]){(self.wide_chunk.steps,self.wide_chunk.decisions,self.wide_chunk.boundaries)}
     pub fn hierarchy_statistics(&self)->(u64,[f64;2],[u64;2]) {
         if self.chunk.steps>0 {(self.chunk.steps,self.chunk.writes,self.chunk.boundaries)}
         else {(self.hierarchy.steps,self.hierarchy.writes,self.hierarchy.boundaries)}

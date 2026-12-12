@@ -235,7 +235,7 @@ pub(super) fn grid(args:&[String])->Result<()> {
 }
 
 pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
-    let large=study==2;let chunks=study==1;
+    let large=study>=2;let chunks=study==1;let stable=study==3;
     if !(3..=4).contains(&args.len()){return Err("hierarchy-study|chunk-study|fabric-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
     let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(if large{256}else{32});
     let max=if large{1024}else{128};
@@ -272,8 +272,14 @@ pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
         ("integrated128","electric,banked,chunk-integrated","4","128"),
         ("semantic128","electric,banked,chunk-semantic","4","128"),
     ];
-    let arms=if large{&fabric_arms[..]}else if chunks {&chunk_arms[..]}else{&old_arms[..]};
-    let filename=if large{"fabric-study.csv"}else if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
+    let stable_arms=[
+        ("chunk128","electric,banked,chunk","4","128"),
+        ("semantic128","electric,banked,chunk-semantic","4","128"),
+        ("stable128","electric,banked,chunk-stable","4","128"),
+        ("wide128","electric,banked,chunk-wide","4","128"),
+    ];
+    let arms=if stable{&stable_arms[..]}else if large{&fabric_arms[..]}else if chunks {&chunk_arms[..]}else{&old_arms[..]};
+    let filename=if stable{"stability-study.csv"}else if large{"fabric-study.csv"}else if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
     let mut csv=File::create(out.join(filename))?;
     writeln!(csv,"arm,seed,sequences,credit,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,donor_gain32,donor_gain96,reordered_gain32,reordered_gain96,reasoning_pairs,total_wall_seconds")?;
     let start=Instant::now();
