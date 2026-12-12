@@ -1940,3 +1940,28 @@ mod hierarchy_training_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod chunk_training_tests {
+    use super::*;
+    #[test]
+    fn chunk_weights_train_across_banks()->Result<()>{
+        let mut model=Model::new(Config{groups:129,active:1,width:8,chunk:1,seed:73})?;
+        model.enable_pathways("electric,banked,chunk")?;
+        let before=model.fabric.weights.clone();
+        let mut session=model.session();let mut input=START;
+        let mut work=Workspace::default();work.sparse_router=true;
+        for _ in 0..3 {
+            let mut traces=Vec::new();
+            for &byte in b"a branch and a leaf beside the river" {
+                let trace=model.trace(&mut session,input,byte);
+                session.observe(&trace.probabilities,byte);input=u16::from(byte);traces.push(trace);
+            }
+            assert!(update_objective::<true,{usize::MAX}>(&mut model,&traces,0.1,None,&mut work).unwrap().is_finite());
+        }
+        assert_ne!(before,model.fabric.weights);
+        assert_ne!(before[..257*32],model.fabric.weights[..257*32]);
+        assert!(model.fabric.weights.iter().all(|v|v.is_finite()));
+        Ok(())
+    }
+}

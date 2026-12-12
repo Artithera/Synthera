@@ -554,13 +554,21 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
     }
     let (steps,sums,hard)=session.hierarchy_statistics();
     if steps==0{return Err("missing hierarchy statistics".into());}
-    let means=sums.map(|v|v/steps as f64);
+    let chunk_mode=model.pathways().split(',').any(|s|matches!(s,"chunk"|"chunk-fixed"|"chunk-local"));
+    let decisions=if chunk_mode {session.chunk_decisions()}else{[steps;2]};
+    let means=std::array::from_fn::<_,2,_>(|k|sums[k]/decisions[k].max(1) as f64);
     let file=out.join("hierarchy.csv");
     let new=!file.exists();
     let mut csv=fs::OpenOptions::new().create(true).append(true).open(file)?;
     if new {writeln!(csv,"epoch,bytes,mean_medium_gate,mean_slow_gate,medium_events_or_thresholds,slow_events_or_thresholds")?;}
     writeln!(csv,"{epoch},{steps},{:.8},{:.8},{},{}",means[0],means[1],hard[0],hard[1])?;
     console::field("Hierarchy gates",format!("medium {:.4} / slow {:.4}",means[0],means[1]));
+    if chunk_mode {
+        let file=out.join("chunk-events.csv");let new=!file.exists();
+        let mut csv=fs::OpenOptions::new().create(true).append(true).open(file)?;
+        if new {writeln!(csv,"epoch,bytes,medium_decisions,slow_decisions,medium_events,slow_events,medium_events_per_byte,slow_events_per_byte,mean_medium_probability,mean_slow_probability")?;}
+        writeln!(csv,"{epoch},{steps},{},{},{},{},{:.8},{:.8},{:.8},{:.8}",decisions[0],decisions[1],hard[0],hard[1],hard[0] as f64/steps as f64,hard[1] as f64/steps as f64,means[0],means[1])?;
+    }
     if model.pathways().split(',').any(|s|matches!(s,"hierarchy-hard"|"chunk"|"chunk-fixed")) {
         console::field("Discrete state updates",format!("medium {:.2}% / slow {:.2}%",100.*hard[0] as f64/steps as f64,100.*hard[1] as f64/steps as f64));
     }

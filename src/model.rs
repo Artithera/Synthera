@@ -185,6 +185,7 @@ impl Session {
     pub fn retrieval_count(&self) -> u64 { self.fabric.lookups }
     pub fn routing_count(&self) -> u64 { self.fabric.decisions }
     pub fn group_updates(&self) -> u64 { self.fabric.updates }
+    pub fn chunk_decisions(&self)->[u64;2] {self.chunk.decisions}
     pub fn hierarchy_statistics(&self)->(u64,[f64;2],[u64;2]) {
         if self.chunk.steps>0 {(self.chunk.steps,self.chunk.writes,self.chunk.boundaries)}
         else {(self.hierarchy.steps,self.hierarchy.writes,self.hierarchy.boundaries)}
@@ -1684,6 +1685,41 @@ mod hierarchy_integration_tests {
             let(mut a,mut b)=(loaded.session(),lazy.session());
             let mut input=START;
             for &byte in b"the branch of a tree" {
+                let p=loaded.predict(&mut a,input);let q=lazy.predict(&mut b,input)?;
+                assert_eq!(p,q);a.observe(&p,byte);b.observe(&q,byte);input=u16::from(byte);
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;result
+    }
+}
+
+#[cfg(test)]
+mod chunk_integration_tests {
+    use super::*;
+    #[test]
+    fn chunk_upgrade_neutral_and_lazy_parity()->Result<()>{
+        let mut original=Model::new(Config{groups:129,active:1,width:8,chunk:1,seed:73})?;
+        original.enable_pathways("electric,banked")?;
+        let mut expanded=original.clone();
+        expanded.enable_pathways("electric,banked,chunk")?;
+        assert_eq!(expanded.parameter_count()-original.parameter_count(),chunk::PARAMS);
+        let (mut a,mut b)=(original.session(),expanded.session());
+        let mut input=START;
+        for &byte in b"a tree grows beside the river" {
+            let p=original.predict(&mut a,input);let q=expanded.predict(&mut b,input);
+            assert_eq!(p,q);
+            a.observe(&p,byte);b.observe(&q,byte);input=u16::from(byte);
+        }
+        *expanded.fabric.weights.last_mut().unwrap()=0.2;
+        let dir=std::env::temp_dir().join(format!("synthera-chunk-{}",std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result=(||->Result<()>{
+            let path=dir.join("model.synthera");expanded.save(&path)?;
+            let loaded=Model::load(&path)?;let mut lazy=LazyModel::load(&path,2)?;
+            let(mut a,mut b)=(loaded.session(),lazy.session());
+            let mut input=START;
+            for &byte in b"the branch of a tree near the water"{
                 let p=loaded.predict(&mut a,input);let q=lazy.predict(&mut b,input)?;
                 assert_eq!(p,q);a.observe(&p,byte);b.observe(&q,byte);input=u16::from(byte);
             }

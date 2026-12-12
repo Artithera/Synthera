@@ -19,21 +19,38 @@ fn section(path:&Path,offset:u64,limit:usize)->Result<String>{
     Ok(std::str::from_utf8(&bytes[start..end])?.to_owned())
 }
 
-// Interleave complete nonempty lines. Deduplicate exact lines globally;
-// no synthetic expansion and no bytes from validation/test in training.
+// Preserve complete records and internal formatting. For sources without
+// explicit story delimiters, use contiguous blocks of roughly 8 KiB.
+// Exact duplicate records are removed, not individual recurring sentences.
+fn records(source:&str)->Vec<&str>{
+    const END:&str="<|endoftext|>";
+    if source.contains(END) {
+        return source.split_inclusive(END)
+            .filter(|s|s.ends_with(END)&&!s.trim_start_matches(END).trim().is_empty()).collect();
+    }
+    let mut out=Vec::new();let mut start=0;let mut end=0;
+    for line in source.split_inclusive('\n') {
+        end+=line.len();
+        if end-start>=8192 {
+            out.push(&source[start..end]);start=end;
+        }
+    }
+    if start<source.len(){out.push(&source[start..]);}
+    out
+}
 fn merge(sources:&[&str])->String{
-    let mut it:Vec<_>=sources.iter().map(|s|s.lines().map(str::trim).filter(|line|!line.is_empty())).collect();
-    let mut seen=HashSet::new();
-    let mut out=String::new();
+    let mut it:Vec<_>=sources.iter().map(|s|records(s).into_iter()).collect();
+    let mut seen=HashSet::new();let mut out=String::new();
     loop {
         let mut progress=false;
-        for (index,lines) in it.iter_mut().enumerate() {
-            // Preserve long prose spans while spreading small style examples.
-            let quota=if index<2 {16}else{1};
-            for _ in 0..quota {
-                let Some(line)=lines.next() else{break;};
-                progress=true;
-                if seen.insert(line) {out.push_str(line);out.push('\n');}
+        for lines in &mut it {
+            let Some(record)=lines.next() else{continue;};
+            progress=true;
+            let key=record.trim();
+            if !key.is_empty()&&seen.insert(key){
+                out.push_str(record);
+                if !record.ends_with('\n'){out.push('\n');}
+                out.push('\n');
             }
         }
         if !progress {break;}
@@ -58,13 +75,15 @@ pub(super) fn run(args:&[String])->Result<()>{
     // come strictly after the first MiB used by the 250M pilot.
     let replay=section(&tiny,0,target.min(MIB)/8)?;
     let prose=section(&tiny,MIB as u64,target*5/8)?;
+    // The offset is not a guaranteed story boundary; drop its first partial record.
+    let prose=if let Some(i)=prose.find("<|endoftext|>"){&prose[i+"<|endoftext|>".len()..]}else{prose.as_str()};
     let factual=section(&wiki,0,target/2)?;
     let personal=if let Some(path)=args.get(3){
         let path=Path::new(path);
         if path.metadata()?.len()>MIB as u64{return Err("private style input exceeds 1 MiB".into());}
         fs::read_to_string(path)?
     }else{String::new()};
-    let train=merge(&[&prose,&factual,&replay,STYLE,CONCEPTS,&personal]);
+    let train=merge(&[prose,&factual,&replay,STYLE,CONCEPTS,&personal]);
     // These are development data, not an untouched final test.
     let v_story=section(&root.join("validation/tinystories-v2.txt"),0,32768)?;
     let v_wiki=section(&root.join("validation/wikitext103.txt"),0,32768)?;
@@ -85,7 +104,7 @@ pub(super) fn run(args:&[String])->Result<()>{
     writeln!(manifest,"original_style_bytes={} private_style_bytes={} train_bytes={} train_sha256={} validation_bytes={} validation_sha256={}",
         STYLE.len(),personal.len(),train.len(),hash::file(&t)?,valid.len(),hash::file(&v)?)?;
     writeln!(manifest,"original_concept_bytes={}",CONCEPTS.len())?;
-    writeln!(manifest,"Source extents are pre-deduplication; offset sections start after the next newline. Train and validation are not final test data. No near-duplicate guarantee. Private inputs remain local. WikiText-103: CC BY-SA 4.0; TinyStories: CDLA Sharing 1.0. See data/README.md for upstream sources.")?;
+    writeln!(manifest,"Source extents are pre-deduplication; offset sections start after the next newline, and the first partial delimited story is dropped. Complete records are interleaved. Train and validation are not final test data. No near-duplicate guarantee. Private inputs remain local. WikiText-103: CC BY-SA 4.0; TinyStories: CDLA Sharing 1.0. See data/README.md for upstream sources.")?;
     println!("Prepared {} train bytes, {} development bytes; original style {} bytes. {}",train.len(),valid.len(),STYLE.len(),out.display());
     Ok(())
 }
@@ -94,10 +113,15 @@ pub(super) fn run(args:&[String])->Result<()>{
 mod tests {
     use super::*;
     #[test]
-    fn mixture_preserves_sources_without_duplicate_lines(){
+    fn mixture_preserves_records_and_removes_duplicate_records(){
         let a="first\nshared\nlast\n";let b="shared\nother\n";
-        let out=merge(&[a,b,"my voice\n"]);
-        assert_eq!(out.lines().filter(|s|*s=="shared").count(),1);
-        for s in ["first","last","other","my voice"]{assert!(out.lines().any(|x|x==s));}
+        let out=merge(&[a,b,a,"my voice\n"]);
+        assert_eq!(out.matches(a).count(),1);
+        assert!(out.contains(b));assert!(out.contains("my voice"));
+        assert_eq!(out.lines().filter(|s|*s=="shared").count(),2);
+        let stories="one\nsecond line<|endoftext|>another story<|endoftext|>partial";
+        let out=merge(&[stories,"style"]);
+        assert!(out.contains("one\nsecond line<|endoftext|>"));
+        assert!(!out.contains("partial"));
     }
 }
