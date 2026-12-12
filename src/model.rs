@@ -25,11 +25,12 @@ pub struct Config {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        if self.groups == 0 || self.groups > 256
+        if self.groups == 0 || self.groups > 16384
             || self.active == 0 || self.active > self.groups
             || self.width == 0 || self.width > 4096
             || self.chunk == 0 || self.chunk > 4096
-            || self.groups.checked_mul(self.width).unwrap_or(usize::MAX) > 262_144
+            || self.groups.checked_mul(self.width).unwrap_or(usize::MAX) > 2_097_152
+            || self.parameter_count() > 1_125_000_000
         {
             return Err("invalid model dimensions; check groups, active, width and chunk".into());
         }
@@ -843,6 +844,25 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, rou
     select_groups(config.active, &mut session.selected, scores);
 }
 
+// Fixed contextual bank assignment, learned selection within the bank.
+// The previous byte is observed context, never the prediction target.
+fn route_banked(config: &Config, router: &[f32], session: &mut Session, input: u16) {
+    let banks = config.groups.div_ceil(64);
+    let key = (u64::from(session.fabric.previous_input)*257+u64::from(input))
+        .wrapping_mul(0x9e3779b97f4a7c15);
+    let bank = ((key ^ (key >> 32)) % banks as u64) as usize;
+    let begin = bank*config.groups/banks;
+    let end = (bank+1)*config.groups/banks;
+    let row = &router[input as usize*config.groups..][..config.groups];
+    let scores = (begin..end).map(|g| {
+        let offset = g*config.width;
+        let energy = session.v[offset..offset+config.width].iter().map(|v|v.abs()).sum::<f32>()/config.width as f32;
+        (g,row[g]+0.08*energy)
+    });
+    select_groups(config.active,&mut session.selected,scores);
+    session.energy_width=0;
+}
+
 fn select_groups(
     active: usize,
     selected: &mut Vec<usize>,
@@ -1585,3 +1605,31 @@ mod plasticity_tests {
 #[cfg(test)]
 #[path = "frozen_probe.rs"]
 mod frozen_probe;
+
+#[cfg(test)]
+mod banked_tests {
+    use super::*;
+    #[test]
+    fn billion_shape_is_valid_without_allocating_model() -> Result<()> {
+        let cfg=Config{groups:15000,active:1,width:128,chunk:64,seed:73};
+        cfg.validate()?;
+        assert_eq!(cfg.parameter_count(),1_004_175_256);
+        Ok(())
+    }
+    #[test]
+    fn banked_routing_is_deterministic_and_bounded() -> Result<()> {
+        let mut model=Model::new(Config{groups:129,active:1,width:4,chunk:1,seed:73})?;
+        model.enable_pathways("electric,banked")?;
+        let(mut a,mut b)=(model.session(),model.session());
+        let mut input=START;
+        let mut seen=std::collections::BTreeSet::new();
+        for byte in 0..=255u8 {
+            assert_eq!(model.predict(&mut a,input),model.predict(&mut b,input));
+            assert_eq!(a.active_groups(),b.active_groups());
+            seen.extend(a.active_groups().iter().copied());
+            input=u16::from(byte);
+        }
+        assert!(seen.len()>3);
+        Ok(())
+    }
+}

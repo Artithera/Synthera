@@ -15,7 +15,8 @@ const TRACE_READOUT: u32 = 512;
 const MESH: u32 = 1024;
 const BIND: u32 = 2048;
 const REWIRE: u32 = 4096;
-const NAMES: [(&str, u32); 12] = [
+const BANKED: u32 = 8192;
+const NAMES: [(&str, u32); 13] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -28,6 +29,7 @@ const NAMES: [(&str, u32); 12] = [
     ("mesh", MESH),
     ("bind", BIND),
     ("rewire", REWIRE),
+    ("banked", BANKED),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -60,6 +62,7 @@ pub(super) struct State {
     pub readout: Vec<f32>,
     pub old_group: Vec<f32>,
     pub updates: u64,
+    pub previous_input: u16,
     candidates: Vec<usize>,
 }
 
@@ -92,8 +95,11 @@ impl Fabric {
     }
 
     pub fn new(cfg: &Config, flags: u32) -> Result<Self> {
-        if flags == 0 || flags & !(255 | TRACE_READOUT | MESH | BIND | REWIRE) != 0 {
+        if flags == 0 || flags & !(255 | TRACE_READOUT | MESH | BIND | REWIRE | BANKED) != 0 {
             return Err("invalid SESF pathway flags".into());
+        }
+        if flags & BANKED != 0 && (flags & !(BANKED | ELECTRIC) != 0 || cfg.active > cfg.groups/cfg.groups.div_ceil(64)) {
+            return Err("banked supports standard/electric only, with active groups fitting every bank".into());
         }
         let mut weights = Vec::new();
         if flags & SCALES != 0 {
@@ -178,6 +184,7 @@ impl Fabric {
     pub fn linked(&self) -> bool {
         self.flags & LINK != 0
     }
+    pub fn banked(&self) -> bool { self.flags & BANKED != 0 }
     pub fn enhanced(&self) -> bool {
         self.flags & (ELECTRIC | CONSOLIDATE | TRACE_READOUT) != 0
     }
@@ -284,6 +291,7 @@ impl Fabric {
             s.selected.clone_from(&s.fabric.candidates);
         }
         self.dispatch(cfg, router, s, input, every);
+        s.fabric.previous_input = input;
         if self.recruits() {
             s.fabric.candidates.clone_from(&s.selected);
             // Only the previous prediction and the byte just observed enter the decision.
@@ -345,7 +353,8 @@ impl Fabric {
             st.skipped = 0;
         }
         st.decisions += 1;
-        route(cfg, router, s, input, every);
+        if self.banked() { super::route_banked(cfg,router,s,input); }
+        else { route(cfg, router, s, input, every); }
         if learn {
             let changed = s
                 .selected

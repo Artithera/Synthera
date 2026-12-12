@@ -59,7 +59,7 @@ fn v6_combined_pathways_momentum_resume_and_lazy_equivalence() {
     bytes[48]=255;
     fs::write(root.join("conflict.synthera"),&bytes).unwrap();
     assert!(Model::load(&root.join("conflict.synthera")).err().unwrap().to_string().contains("choose electric, consolidate or trace"));
-    bytes[49] |= 32; // Unknown flag above all implemented pathways.
+    bytes[49] |= 64; // Unknown flag above all implemented pathways.
     fs::write(root.join("invalid.synthera"),bytes).unwrap();
     assert!(Model::load(&root.join("invalid.synthera")).err().unwrap().to_string().contains("invalid SESF"));
     fs::remove_dir_all(root).unwrap();

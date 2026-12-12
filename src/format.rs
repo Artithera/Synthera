@@ -32,9 +32,13 @@ impl<W: Write> HashedWriter<W> {
     fn u32(&mut self, x: u32) -> Result<()> { self.put(&x.to_le_bytes()) }
     fn u64(&mut self, x: u64) -> Result<()> { self.put(&x.to_le_bytes()) }
     fn floats(&mut self, xs: &[f32]) -> Result<()> {
-        for &x in xs {
-            if !x.is_finite() { return Err("cannot checkpoint nonfinite parameters".into()); }
-            self.put(&x.to_le_bytes())?;
+        let mut buffer=[0u8;8192];
+        for chunk in xs.chunks(buffer.len()/4) {
+            for (&x,bytes) in chunk.iter().zip(buffer.chunks_exact_mut(4)) {
+                if !x.is_finite() { return Err("cannot checkpoint nonfinite parameters".into()); }
+                bytes.copy_from_slice(&x.to_le_bytes());
+            }
+            self.put(&buffer[..chunk.len()*4])?;
         }
         Ok(())
     }

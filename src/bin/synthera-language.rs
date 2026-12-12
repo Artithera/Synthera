@@ -140,9 +140,9 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="batch-study") {return batch_study::run(&args[1..],false);}
     if args.first().is_some_and(|s|s=="optimizer-study") {return batch_study::run(&args[1..],true);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
+        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --curriculum off|mixed");
-        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire");
+        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         return Ok(());
@@ -173,6 +173,7 @@ fn run(args: &[String]) -> Result<()> {
         "smoke" => (8, 2, 32), "1m" => (16, 4, 128),
         "5m" => (32, 4, 320), "10m" => (64, 4, 320),
         "sparse4m" => (256, 1, 32), "sparse17m" => (256, 1, 128),
+        "banked67m" => (1024, 1, 128), "banked1b" => (15000, 1, 128),
         _ => return Err("invalid preset".into()),
     };
     let train_kib: usize = get("--train-kib", "64").parse()?;
@@ -224,7 +225,7 @@ fn run(args: &[String]) -> Result<()> {
     if !matches!(optimizer.as_str(),"sgd"|"momentum"|"sparse-momentum") || !matches!(curriculum.as_str(),"off"|"mixed"){
         return Err("invalid optimizer or curriculum".into());
     }
-    let pathways=flags.get("--pathways").copied();
+    let pathways=flags.get("--pathways").copied().or(if groups>256 {Some("electric,banked")}else{None});
     let memory = match flags.get("--memory").copied() {
         None => None,
         Some("on") => Some(true),
@@ -235,6 +236,13 @@ fn run(args: &[String]) -> Result<()> {
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid training objective or credit window".into());
     }
+    if groups>256 && (pathways!=Some("electric,banked") && pathways!=Some("banked")) {
+        return Err("large presets require banked or electric,banked pathways".into());
+    }
+    if groups>256 && (optimizer=="momentum" || memory==Some(true) || future_word_weight!=0.0) {
+        return Err("large presets require SGD or sparse momentum without retrieval/auxiliary".into());
+    }
+    if groups>256 && flags.contains_key("--resume-dir") {return Err("large preset resume requires the bounded scale-check runner; regular resume loads multiple copies".into());}
     let mut model = Model::new(config.clone())?;
     if let Some(spec)=pathways {model.enable_pathways(spec)?;}
     if model.has_memory() && memory==Some(false){return Err("selective retrieval conflicts with --memory off".into());}
@@ -388,7 +396,7 @@ fn run(args: &[String]) -> Result<()> {
             }
         }
         if improved {
-            let mut lazy = LazyModel::load(&path, groups)?;
+            let mut lazy = LazyModel::load(&path, groups.min(64))?;
             let mut samples = File::create(out.join(format!("samples-{epoch}.txt")))?;
             for (i, prompt) in PROMPTS.iter().enumerate() {
                 budget(start, seconds)?;

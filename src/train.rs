@@ -214,6 +214,8 @@ struct Workspace {
     velocity: Vec<f32>,
     sparse_momentum: bool,
     momentum_decay: Option<f32>,
+    sparse_router: bool,
+    router_velocity: std::collections::BTreeMap<usize,f32>,
     group_velocity: Vec<Option<Group>>,
     gpu_adjoints: Option<gpu_head::Batch>,
     independent_sequences: bool,
@@ -239,11 +241,26 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let mut auxiliary_grad = auxiliary.as_ref().map(|head| vec![0.0f32; head.weights.len()]);
     let cfg = &model.config;
     let width = cfg.width;
-    let units = cfg.groups * width;
+    let compact = work.sparse_router && auxiliary.is_none();
+    let mut slots = Vec::new();
+    let units = if compact {
+        slots.resize(cfg.groups,usize::MAX);
+        let mut count=0;
+        for trace in window { for cell in &trace.cells {
+            if slots[cell.index]==usize::MAX { slots[cell.index]=count; count+=1; }
+        }}
+        count*width
+    } else { cfg.groups*width };
+    let base_of=|g:usize| if compact {slots[g]*width} else {g*width};
     let mut readout_grad=if model.fabric.enhanced(){vec![0.;units]}else{Vec::new()};
 
     let mut gg: Vec<Option<Group>> = vec![None; cfg.groups];
-    let mut gr = vec![0.0f32; model.router.len()];
+    let mut gr = if work.sparse_router {Vec::new()} else {vec![0.0f32;model.router.len()]};
+    let mut sparse_gr=std::collections::BTreeMap::<usize,f32>::new();
+    let mut router_grad=|index:usize,delta:f32| {
+        if work.sparse_router { *sparse_gr.entry(index).or_default()+=delta; }
+        else { gr[index]+=delta; }
+    };
     let prepared_bias = work.prepared_bias.take();
     let mut gb = prepared_bias.unwrap_or([0.0f32; VOCAB]);
     let mut dv = vec![0.0f32; units];
@@ -300,10 +317,11 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             // Slice once per group and reuse the scaled error for the row,
             // preserving the original byte order and FP32 multiply order.
             let state_gradient = if model.fabric.enhanced(){
-                let d=&mut readout_grad[g*width..(g+1)*width];
+                let base=base_of(g);
+                let d=&mut readout_grad[base..base+width];
                 d.fill(0.);
                 d
-            }else{&mut dv[g * width..(g + 1) * width]};
+            }else{let base=base_of(g); &mut dv[base..base+width]};
             let values=cell.readout();
             if let Some(batch) = &mut gpu {
                 // Head gradients have already been accumulated in reverse temporal order.
@@ -336,7 +354,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             }
             let index = step.input as usize * cfg.groups + g;
             let delta = d_gain * cell.gain * (1.0 - cell.gain * 0.5);
-            gr[index] += delta;
+            router_grad(index,delta);
             if let Some(path) = &mut pathways { path.gain(&model.fabric, g, delta, &features); }
         }
 
@@ -354,7 +372,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             let g = cell.index;
             let params = &model.groups[g];
             let grad = gg[g].as_mut().expect("output pass created group gradients");
-            let base = g * width;
+            let base = base_of(g);
             prior_v.fill(0.0);
             for j in 0..width {
                 let rc = cell.rc[j];
@@ -438,7 +456,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     // This is an explicit regularizer, not an end-to-end gradient of hard top-k.
     let mut balance = |first: &Trace| {
         for cell in &first.cells {
-            gr[first.input as usize * cfg.groups + cell.index] += 0.01;
+            router_grad(first.input as usize * cfg.groups + cell.index,0.01);
         }
     };
     if work.independent_sequences {
@@ -451,7 +469,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         }
     } else if let Some(first) = window.first() { balance(first); }
 
-    let mut norm_sq: f64 = gr.iter().chain(gb.iter()).map(|x| (*x as f64).powi(2)).sum();
+    let mut norm_sq: f64 = gr.iter().chain(sparse_gr.values()).chain(gb.iter()).map(|x| (*x as f64).powi(2)).sum();
     for group in gg.iter().flatten() {
         for a in group.arrays() {
             norm_sq += a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
@@ -489,7 +507,15 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     if let (Some(weights), Some(backward)) = (&mut model.memory, memory) {
         apply(weights, Some(&backward.params));
     }
-    apply(&mut model.router, Some(&gr));
+    if work.sparse_router {
+        for (i,d) in sparse_gr {
+            if work.sparse_momentum {
+                let v=work.router_velocity.entry(i).or_default();
+                *v=beta* *v+eta*d;
+                model.router[i]-=*v;
+            } else { model.router[i]-=eta*d; }
+        }
+    } else { apply(&mut model.router, Some(&gr)); }
     apply(&mut model.bias, Some(&gb));
     for (g, gradient) in gg.into_iter().enumerate() {
         if let Some(mut gradient) = gradient {
@@ -903,6 +929,9 @@ fn train_observed_impl(
     if sequences > 1 && (model.has_memory() || future_word_weight != 0.0) {
         return Err("independent sequences require retrieval and future-word auxiliary loss off".into());
     }
+    if model.config.groups>256 && (!model.fabric.banked() || model.has_memory() || future_word_weight!=0.0 || (momentum && !sparse_momentum)) {
+        return Err("large training requires banked, no retrieval/auxiliary, and SGD or sparse momentum".into());
+    }
     let supported = !model.has_memory() && credit_window * sequences <= 512
         && model.config.width <= 512 && model.config.active <= 4;
     let mut head_backend = HeadBackend::new(backend, supported)?;
@@ -932,6 +961,7 @@ fn train_observed_impl(
             model.config.groups, model.config.width, model.config.seed, future_word_weight));
         let mut work = Workspace::default();
         work.independent_sequences = sequences > 1;
+        work.sparse_router = model.fabric.banked() && (!momentum || sparse_momentum);
         work.momentum_decay = Some(options.resolve_momentum(credit_window * sequences)?);
         if momentum {
             work.sparse_momentum = sparse_momentum;
@@ -940,6 +970,7 @@ fn train_observed_impl(
                 count -= model.config.groups * Group::floats(model.config.width);
                 work.group_velocity.resize_with(model.config.groups, || None);
             }
+            if work.sparse_router { count-=model.router.len(); }
             work.velocity.resize(count + auxiliary.as_ref().map_or(0, |h|h.weights.len()), 0.);
         }
 
