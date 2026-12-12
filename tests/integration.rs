@@ -20,6 +20,56 @@ fn small_config() -> Config {
 }
 
 #[test]
+fn memory_checkpoint_matches_lazy_generation_and_resumed_training() {
+    let root = workspace("memory");
+    let corpus = root.join("train.txt");
+    let valid = root.join("validation.txt");
+    fs::write(&corpus, b"Lan found the shell and kept the shell. ".repeat(9)).unwrap();
+    fs::write(&valid, b"The owl returned to the oak tree.").unwrap();
+    let mut model = Model::new(small_config()).unwrap();
+    model.enable_memory();
+    model.set_routing_interval(3).unwrap();
+    let mut whole = model.clone();
+    train(&mut whole, &corpus, 2, 0.04).unwrap();
+    train(&mut model, &corpus, 1, 0.04).unwrap();
+    let file = root.join("first.synthera");
+    model.save(&file).unwrap();
+    assert!(model.save(&file).is_err());
+    let mut restored = Model::load(&file).unwrap();
+    assert!(LazyModel::load_for_inference(&file, Some(1)).is_err());
+    assert!(LazyModel::load_for_inference(&file, Some(5)).is_err());
+    let mut lazy = LazyModel::load_for_inference(&file, None).unwrap();
+    assert_eq!(lazy.checkpoint_version(), 5);
+    assert_eq!(lazy.routing_interval(), 3);
+    assert_eq!(lazy.parameter_count(), small_config().parameter_count() + 5);
+    assert_eq!(evaluate(&mut restored, &valid).unwrap().bits_per_byte(),
+               evaluate(&mut lazy, &valid).unwrap().bits_per_byte());
+    let prompt = b"The silver owl flew home. ".repeat(13);
+    let mut eager_state = model.session();
+    let mut lazy_state = lazy.session();
+    for input in std::iter::once(START).chain(prompt.iter().copied().map(u16::from)) {
+        assert_eq!(model.predict(&mut eager_state, input), lazy.predict(&mut lazy_state, input).unwrap());
+        assert!(lazy.resident_groups() <= 2);
+    }
+    let sample = generate(&mut lazy, &prompt, 64, 0.8, 42).unwrap();
+    assert_eq!(sample, generate(&mut lazy, &prompt, 64, 0.8, 42).unwrap());
+    let mut full = LazyModel::load_for_inference(&file, Some(4)).unwrap();
+    assert_eq!(sample, generate(&mut full, &prompt, 64, 0.8, 42).unwrap());
+    drop(full);
+    train(&mut restored, &corpus, 1, 0.04).unwrap();
+    whole.save(&root.join("whole.synthera")).unwrap();
+    restored.save(&root.join("continued.synthera")).unwrap();
+    assert_eq!(fs::read(root.join("whole.synthera")).unwrap(),
+               fs::read(root.join("continued.synthera")).unwrap());
+    drop(lazy);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[48] ^= 1; // First learned memory coefficient is checksummed.
+    fs::write(root.join("invalid.synthera"), bytes).unwrap();
+    assert!(Model::load(&root.join("invalid.synthera")).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn checkpoint_roundtrip_and_lazy_group_budget() {
     let root = workspace("checkpoint");
     let path = root.join("seed.synthera");

@@ -6,6 +6,8 @@ use std::path::Path;
 
 use crate::{format, Result};
 
+pub(crate) mod memory;
+
 pub const VOCAB: usize = 256;
 pub const INPUTS: usize = VOCAB + 1;
 pub const START: u16 = 256;
@@ -101,6 +103,7 @@ pub struct Model {
     pub(crate) router: Vec<f32>,
     pub(crate) bias: [f32; VOCAB],
     pub(crate) groups: Vec<Group>,
+    pub(crate) memory: Option<memory::Weights>,
 }
 
 /// Fast, session-local plasticity: three bounded scalars per neuron.
@@ -142,6 +145,7 @@ pub struct Session {
     pub(crate) ticks: u64,
     pub(crate) surprise: f32,
     plasticity: Option<Plasticity>,
+    memory: Option<Box<memory::Memory>>,
 }
 
 impl Session {
@@ -154,7 +158,7 @@ impl Session {
             routing_energy: Vec::new(),
             energy_width: 0,
             selected: Vec::new(),
-            ticks: 0, surprise: 0.0, plasticity: None,
+            ticks: 0, surprise: 0.0, plasticity: None, memory: None,
         }
     }
 
@@ -164,6 +168,12 @@ impl Session {
     /// carried forward between routing ticks.
     pub fn active_groups(&self) -> &[usize] {
         &self.selected
+    }
+
+    /// Target probabilities from the latest prediction with retrieval removed
+    /// and with uniform retrieval. Both use the same underlying recurrent state.
+    pub fn memory_controls(&self, target: u8) -> Option<(f32, f32)> {
+        self.memory.as_ref().map(|memory| memory.controls(target))
     }
 
     /// Enable autonomous fast adaptation. Resetting the session discards these traces.
@@ -176,6 +186,14 @@ impl Session {
     pub fn observe(&mut self, probabilities: &[f32; VOCAB], observed: u8) {
         let nll = -probabilities[observed as usize].max(1e-30).ln();
         self.surprise = 0.95 * self.surprise + 0.05 * (nll / 5.54518).min(3.0);
+    }
+
+    fn prediction_error(&self, mut p: [f32; VOCAB], target: u8) -> [f32; VOCAB] {
+        if let Some(memory) = &self.memory {
+            return memory.error(target, p[target as usize]);
+        }
+        p[target as usize] -= 1.0;
+        p
     }
 }
 
@@ -196,6 +214,7 @@ pub(crate) struct CellTrace {
 }
 
 pub(crate) struct Trace {
+    pub memory: Option<Box<memory::Gradient>>,
     pub input: u16,
     pub target: u8,
     pub cells: Vec<CellTrace>,
@@ -248,7 +267,7 @@ impl Model {
         }
         let router = (0..INPUTS * config.groups)
             .map(|_| (rng.float() - 0.5) * 0.12).collect();
-        Ok(Self { config, trained_bytes: 0, route_every: None, router, bias: [0.0; VOCAB], groups })
+        Ok(Self { config, trained_bytes: 0, route_every: None, router, bias: [0.0; VOCAB], groups, memory: None })
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -260,10 +279,20 @@ impl Model {
         Ok(Self {
             config: source.config, trained_bytes: source.trained_bytes,
             route_every: source.route_every, router: source.router, bias: source.bias, groups,
+            memory: source.memory,
         })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> { format::save(self, path) }
+
+    /// Enable the experimental associative readout. Start a fresh session afterwards.
+    pub fn enable_memory(&mut self) { self.memory.get_or_insert(memory::INITIAL); }
+
+    pub fn has_memory(&self) -> bool { self.memory.is_some() }
+
+    pub fn parameter_count(&self) -> usize {
+        self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS)
+    }
 
     /// Set a routing cadence independent of the training window.
     /// Existing sessions should be discarded when changing this setting.
@@ -291,6 +320,7 @@ impl Model {
             &self.config,
             &self.router,
             &self.bias,
+            self.memory.as_ref(),
             session,
             input,
             |i| &self.groups[i],
@@ -333,8 +363,7 @@ impl Model {
         let probabilities = trace
             .as_ref()
             .map_or_else(|| self.predict(session, input), |trace| trace.probabilities);
-        let mut error = probabilities;
-        error[observed as usize] -= 1.0;
+        let error = session.prediction_error(probabilities, observed);
         if let Some(trace) = trace {
             let width = self.config.width;
             let scale = ((self.config.active * width) as f32).sqrt().recip();
@@ -410,8 +439,7 @@ impl Model {
             .ok_or("training byte count overflow")?;
         session.enable_plasticity();
         let probabilities = self.predict(session, input);
-        let mut error = probabilities;
-        error[observed as usize] -= 1.0;
+        let error = session.prediction_error(probabilities, observed);
         let width = self.config.width;
         let scale = ((self.config.active * width) as f32).sqrt().recip();
         let row = &self.router[input as usize * self.config.groups..][..self.config.groups];
@@ -446,12 +474,20 @@ impl Model {
             &self.config,
             &self.router,
             &self.bias,
+            self.memory.as_ref(),
             session,
             input,
             |i| &self.groups[i],
         );
-        trace.target = target;
+        self.finish_trace(&mut trace, session, target);
         trace
+    }
+
+    fn finish_trace(&self, trace: &mut Trace, session: &Session, target: u8) {
+        trace.target = target;
+        if let (Some(weights), Some(state)) = (&self.memory, &session.memory) {
+            trace.memory = Some(Box::new(state.gradient(weights, target, trace.probabilities[target as usize])));
+        }
     }
     /// Research-only override: control hard selection, not group gains or dynamics.
     #[cfg(test)]
@@ -471,11 +507,12 @@ impl Model {
             &self.config,
             &self.router,
             &self.bias,
+            self.memory.as_ref(),
             session,
             input,
             |i| &self.groups[i],
         );
-        trace.target = target;
+        self.finish_trace(&mut trace, session, target);
         trace
     }
 }
@@ -483,6 +520,7 @@ impl Model {
 /// Only router, output bias, recurrent state and at most cache_groups group blocks
 /// are resident. Cold group weights are sought from the same .synthera artifact.
 pub struct LazyModel {
+    memory: Option<memory::Weights>,
     pub config: Config,
     pub trained_bytes: u64,
     pub file_bytes: u64,
@@ -499,7 +537,20 @@ pub struct LazyModel {
 
 impl LazyModel {
     pub fn load(path: &Path, cache_groups: usize) -> Result<Self> {
+        Self::from_header(format::open(path)?, cache_groups)
+    }
+
+    /// Validate the checkpoint once and size the cache from its routing configuration.
+    pub fn load_for_inference(path: &Path, cache: Option<usize>) -> Result<Self> {
         let source = format::open(path)?;
+        let slots = cache.unwrap_or(source.config.active);
+        if slots < source.config.active {
+            return Err("cache-groups must accommodate all active groups".into());
+        }
+        Self::from_header(source, slots)
+    }
+
+    fn from_header(source: format::Header, cache_groups: usize) -> Result<Self> {
         let count = source.config.groups;
         if cache_groups == 0 || cache_groups > count {
             return Err("cache-groups must be between 1 and total groups".into());
@@ -507,6 +558,7 @@ impl LazyModel {
         Ok(Self {
             config: source.config, trained_bytes: source.trained_bytes,
             file_bytes: source.file_bytes, route_every: source.route_every,
+            memory: source.memory,
             router: source.router, bias: source.bias,
             file: source.file, offset: source.group_offset,
             blocks: vec![None; count], last_use: vec![0; count],
@@ -520,8 +572,14 @@ impl LazyModel {
         self.route_every.unwrap_or(self.config.chunk)
     }
 
+    pub fn parameter_count(&self) -> usize {
+        self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS)
+    }
+
     pub fn checkpoint_version(&self) -> u32 {
-        if self.route_every.is_some() {
+        if self.memory.is_some() {
+            5
+        } else if self.route_every.is_some() {
             4
         } else {
             3
@@ -592,6 +650,7 @@ impl LazyModel {
             &self.config,
             &self.router,
             &self.bias,
+            self.memory.as_ref(),
             session,
             input,
             |i| self.blocks[i].as_ref().expect("routed group loaded"),
@@ -781,6 +840,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     config: &Config,
     router: &[f32],
     bias: &[f32; VOCAB],
+    memory: Option<&memory::Weights>,
     session: &mut Session,
     input: u16,
     group: F,
@@ -889,8 +949,13 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     for v in &mut logits {
         *v /= total;
     }
+    if let Some(weights) = memory {
+        session.memory.get_or_insert_with(Default::default)
+            .read(weights, &session.bus, input, &mut logits);
+    }
     session.ticks += 1;
     Trace {
+        memory: None,
         input,
         target: 0,
         cells,

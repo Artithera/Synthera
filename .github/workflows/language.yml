@@ -16,9 +16,9 @@ on:
         type: number
         default: 8
       learning_profile:
-        description: Training objective (semantic adds future word prediction)
+        description: Profile (semantic adds future word prediction, memory adds associative retrieval)
         type: choice
-        options: [semantic, standard]
+        options: [semantic, standard, memory]
         default: semantic
       credit_window:
         description: Temporal credit window in bytes (64 or 128 recommended)
@@ -101,9 +101,10 @@ jobs:
           if ([int]$env:TRAIN_KIB -lt 1 -or [int]$env:TRAIN_KIB -gt 1024) { throw 'train_kib must be 1 to 1024' }
           if ([int]$env:CREDIT -lt 1 -or [int]$env:CREDIT -gt 512) { throw 'credit_window must be 1 to 512' }
           $weight = if ($env:PROFILE -eq 'semantic') { '0.3' } else { '0' }
+          $memory = if ($env:PROFILE -eq 'memory') { 'on' } else { 'off' }
           $extra = @()
           if (Test-Path previous/report.txt) { $extra = @('--resume-dir', 'previous') }
-          ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out language-results --preset $env:PRESET --train-kib $env:TRAIN_KIB --epochs $env:EPOCHS --budget-seconds 600 --credit-window $env:CREDIT --future-word-weight $weight @extra
+          ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out language-results --preset $env:PRESET --train-kib $env:TRAIN_KIB --epochs $env:EPOCHS --budget-seconds 600 --credit-window $env:CREDIT --future-word-weight $weight --memory $memory @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content language-results/report.txt | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Upload model and evaluation only
@@ -115,6 +116,7 @@ jobs:
             language-results/*.synthera
             language-results/metrics.csv
             language-results/semantic.csv
+            language-results/context.csv
             language-results/report.txt
             language-results/samples-*.txt
           if-no-files-found: warn

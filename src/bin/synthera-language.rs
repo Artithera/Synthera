@@ -6,6 +6,8 @@ use synthera::{hash, model::{Config, Model, LazyModel, START}, train::{self, Tra
 mod benchmark_passages;
 #[path = "language/semantic.rs"]
 mod semantic;
+#[path = "language/context.rs"]
+mod context;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -58,6 +60,11 @@ fn bigram(train: &[u8], valid: &[u8]) -> f64 {
         prev = byte as usize;
     }
     loss / valid.len() as f64
+}
+
+fn cpu_seconds(start: Option<Duration>, end: Option<Duration>) -> String {
+    start.zip(end).and_then(|(a, b)| b.checked_sub(a))
+        .map(|d| format!("{:.6}", d.as_secs_f64())).unwrap_or_default()
 }
 
 fn budget(start: Instant, seconds: u64) -> Result<()> {
@@ -120,11 +127,11 @@ fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, val
 
 fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0]");
+        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -164,6 +171,12 @@ fn run(args: &[String]) -> Result<()> {
     let config = Config { groups, active, width, chunk: get("--chunk", "64").parse()?, seed: get("--seed", "73").parse()? };
     let credit_window: usize = get("--credit-window", &config.chunk.to_string()).parse()?;
     let future_word_weight: f32 = get("--future-word-weight", "0").parse()?;
+    let memory = match flags.get("--memory").copied() {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => return Err("--memory must be on or off".into()),
+    };
     if !(1..=4096).contains(&credit_window) || !future_word_weight.is_finite()
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid training objective or credit window".into());
@@ -186,6 +199,7 @@ fn run(args: &[String]) -> Result<()> {
     let mut start_epoch = 0u64;
     let mut best_epoch = 0u64;
     let mut best = f64::INFINITY;
+    let mut upgraded = false;
     if let Some((restored, last, mut best_model, selected, recorded_loss)) = prior {
         // Re-score the prior best with the current engine instead of trusting a rounded report value.
         best = train::evaluate_with_progress(&mut best_model, &v, |_, _| budget(start, seconds))?.bits_per_byte();
@@ -193,6 +207,17 @@ fn run(args: &[String]) -> Result<()> {
             return Err("resume validation score changed; restart or use matching engine".into());
         }
         model = restored;
+        if model.has_memory() != best_model.has_memory() ||
+            (memory == Some(false) && model.has_memory()) {
+            return Err("resume memory configuration mismatch".into());
+        }
+        if memory == Some(true) && !model.has_memory() {
+            upgraded = true;
+            model.enable_memory();
+            best_model.enable_memory();
+            best = train::evaluate_with_progress(&mut best_model, &v, |_, _| budget(start, seconds))?.bits_per_byte();
+            if !best.is_finite() { return Err("nonfinite upgraded validation loss".into()); }
+        }
         start_epoch = last;
         best_epoch = selected;
         best_model.save(&out.join(format!("epoch-{best_epoch}.synthera")))?;
@@ -200,10 +225,15 @@ fn run(args: &[String]) -> Result<()> {
             model.save(&out.join(format!("epoch-{start_epoch}.synthera")))?;
         }
         println!("Resuming epoch {start_epoch}; prior best epoch {best_epoch} ({best:.6} BPB)");
+    } else if memory == Some(true) {
+        model.enable_memory();
     }
     let mut report = File::create(out.join("report.txt"))?;
     let baseline = bigram(&train, &valid);
-    writeln!(report, "preset={preset} parameters={} groups={groups} active={active} width={width} chunk={} route_every={route} seed={} lr={lr} epochs={epochs} budget_seconds={seconds} credit_window={credit_window} future_word_weight={future_word_weight}", model.config.parameter_count(), model.config.chunk, model.config.seed)?;
+    if model.has_memory() {
+        writeln!(report, "memory_objective=mixture_plus_vocabulary")?;
+    }
+    writeln!(report, "preset={preset} parameters={} groups={groups} active={active} width={width} chunk={} route_every={route} seed={} lr={lr} epochs={epochs} budget_seconds={seconds} credit_window={credit_window} future_word_weight={future_word_weight} memory={} upgraded={upgraded}", model.parameter_count(), model.config.chunk, model.config.seed, model.has_memory())?;
     writeln!(report, "train_bytes={} train_sha256={}\nvalidation_bytes={} validation_sha256={}\nbigram_bpb={baseline:.6}", train.len(), hash::file(&t)?, valid.len(), hash::file(&v)?)?;
     writeln!(report, "Exact overlap audit passed on selected bytes only; near duplicates and shorter unaligned passages are not excluded.")?;
     if start_epoch > 0 {
@@ -215,28 +245,41 @@ fn run(args: &[String]) -> Result<()> {
     writeln!(report, "initial_bpb={:.6}", initial.bits_per_byte())?;
     report.flush()?;
     let mut csv = File::create(out.join("metrics.csv"))?;
-    writeln!(csv, "epoch,trained_bytes,train_bpb,validation_bpb,validation_accuracy,train_bytes_per_second,validation_bytes_per_second")?;
+    writeln!(csv, "epoch,trained_bytes,train_bpb,validation_bpb,validation_accuracy,train_bytes_per_second,validation_bytes_per_second,train_seconds,validation_seconds,train_cpu_seconds,validation_cpu_seconds,process_peak_rss_bytes")?;
     let mut semantics = File::create(out.join("semantic.csv"))?;
     writeln!(semantics, "epoch,correct,questions,paired_correct,pairs,mean_log_margin")?;
     writeln!(semantics, "{start_epoch},{}", semantic::report(&model))?;
     semantics.flush()?;
+    let mut contexts = File::create(out.join("context.csv"))?;
+    writeln!(contexts, "{}", context::HEADER)?;
+    context::report(&model, &valid, start_epoch, &mut contexts, || budget(start, seconds))?;
     let mut latest_epoch = start_epoch;
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
     for epoch in start_epoch + 1..=end_epoch {
+        let before = train::process_cpu_time();
         let fit = train::train_with_learning_options(&mut model, &t, 1, lr, credit_window, future_word_weight, |event| {
             budget(start, seconds)?;
             if let TrainingEvent::EpochCompleted(s) = event { println!("epoch {epoch}: {}", s.summary()); }
             Ok(())
         })?;
+        let fitted = train::process_cpu_time();
         let score = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
+        let evaluated = train::process_cpu_time();
+        let peak = train::estimated_peak_rss_bytes().map(|n| n.to_string()).unwrap_or_default();
         let loss = score.bits_per_byte();
         if !loss.is_finite() { return Err("nonfinite validation loss".into()); }
-        writeln!(csv, "{epoch},{},{:.6},{loss:.6},{:.6},{:.2},{:.2}", model.trained_bytes, fit.bits_per_byte(), score.accuracy(), fit.bytes_per_second(), score.bytes_per_second())?;
+        writeln!(csv, "{epoch},{},{:.6},{loss:.6},{:.6},{:.2},{:.2},{:.6},{:.6},{},{},{peak}",
+            model.trained_bytes, fit.bits_per_byte(), score.accuracy(),
+            fit.bytes_per_second(), score.bytes_per_second(),
+            fit.elapsed.as_secs_f64(), score.elapsed.as_secs_f64(),
+            cpu_seconds(before, fitted), cpu_seconds(fitted, evaluated))?;
         csv.flush()?;
         let semantic_result = semantic::report(&model);
         writeln!(semantics, "{epoch},{semantic_result}")?;
         semantics.flush()?;
         println!("semantic epoch {epoch}: {semantic_result} (correct,questions,paired_correct,pairs,mean_log_margin)");
+        context::report(&model, &valid, epoch, &mut contexts, || budget(start, seconds))?;
+        budget(start, seconds)?;
         let path = out.join(format!("epoch-{epoch}.synthera"));
         model.save(&path)?;
         let old_latest = latest_epoch;
@@ -313,7 +356,7 @@ mod tests {
         let valid = root.join("valid.txt");
         fs::write(&train, b"a cat sat on a mat.\na dog ran in the sun.\n".repeat(5))?;
         fs::write(&valid, b"the cat ran to the tree.\n")?;
-        let execute = |name: &str, epochs: &str, prior: Option<&Path>| -> Result<()> {
+        let execute = |name: &str, epochs: &str, prior: Option<&Path>, memory: Option<&str>| -> Result<()> {
             let mut args = vec![
                 "--train".into(), train.to_string_lossy().into_owned(),
                 "--valid".into(), valid.to_string_lossy().into_owned(),
@@ -325,11 +368,22 @@ mod tests {
             if let Some(p) = prior {
                 args.extend(["--resume-dir".into(), p.to_string_lossy().into_owned()]);
             }
+            if let Some(mode) = memory { args.extend(["--memory".into(), mode.into()]); }
             run(&args)
         };
-        execute("whole", "3", None)?;
-        execute("first", "2", None)?;
-        execute("resumed", "1", Some(&root.join("first")))?;
+        execute("whole", "3", None, None)?;
+        let metrics = fs::read_to_string(root.join("whole/metrics.csv"))?;
+        for row in metrics.lines().skip(1) {
+            let columns: Vec<_> = row.split(',').collect();
+            assert_eq!(columns.len(), 12);
+            assert!(columns[7].parse::<f64>()? > 0.0 && columns[8].parse::<f64>()? > 0.0);
+            if cfg!(windows) {
+                assert!(columns[9].parse::<f64>()? >= 0.0 && columns[10].parse::<f64>()? >= 0.0);
+                assert!(columns[11].parse::<u64>()? > 0);
+            }
+        }
+        execute("first", "2", None, None)?;
+        execute("resumed", "1", Some(&root.join("first")), None)?;
         assert_eq!(
             fs::read(root.join("whole/epoch-3.synthera"))?,
             fs::read(root.join("resumed/epoch-3.synthera"))?
@@ -338,8 +392,14 @@ mod tests {
         assert_eq!(epoch_entry(&report, "latest_epoch")?, 3);
         let best = epoch_entry(&report, "best_epoch")?;
         assert!(root.join(format!("resumed/epoch-{best}.synthera")).is_file());
+        execute("upgrade", "1", Some(&root.join("first")), Some("on"))?;
+        assert!(Model::load(&root.join("upgrade/epoch-3.synthera"))?.has_memory());
+        assert!(!Model::load(&root.join("first/epoch-2.synthera"))?.has_memory());
+        execute("continued", "1", Some(&root.join("upgrade")), None)?;
+        let err = execute("downgrade", "1", Some(&root.join("upgrade")), Some("off")).unwrap_err();
+        assert!(err.to_string().contains("memory configuration mismatch"));
         fs::write(&train, b"changed training text\n")?;
-        let err = execute("mismatch", "1", Some(&root.join("resumed"))).unwrap_err();
+        let err = execute("mismatch", "1", Some(&root.join("resumed")), None).unwrap_err();
         assert!(err.to_string().contains("train_sha256 mismatch"));
         Ok(())
     }

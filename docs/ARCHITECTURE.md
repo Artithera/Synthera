@@ -4,7 +4,7 @@
 
 Synthera was redesigned from a narrow symbolic/cognitive application into a **trainable reusable sequence model**. SESF is a single computational substrate, not a controller composed of fixed planner, language or memory modules. Its biological terminology is analogy only. No physical electrical chemistry, protein synthesis, biological claim of equivalence or frontier-scale result is asserted.
 
-Goals: **bounded recurrent context**, **sparse local processing**, **separable stored vs resident parameters**, **multiple time scales**, and a falsifiable empirical comparison against strong conventional models. The initial reference implementation is intentionally small, auditable, deterministic given a file order and seed, and CPU only.
+The design goal is to learn better predictors sooner and deliver more capable responses with less compute and RAM. Bounded recurrence, sparse local processing, independent control of resident weights and multiple time scales are ways to test that goal. Measure their [quality and resource costs](RESEARCH.md#how-to-compare-changes) together. Stored file size is secondary to the actual cost of running the model.
 
 ## Computational graph
 
@@ -62,8 +62,10 @@ four-byte routing interval before the bias. Training, continuation,
 eager and lazy inference all use the saved cadence automatically.
 Default initialization, including when the requested cadence equals
 the training window, still writes the byte-compatible v3 layout.
-This build reads both versions; older builds that only know v3
-cannot open v4 and should be upgraded. Defaults are unchanged.
+This build also reads and writes `SYNTHR05` for the optional associative
+memory. It stores the routing interval, four FP32 similarity coefficients
+and one FP32 gate logit before the bias. Older builds cannot open v5.
+Without memory the v3 and v4 layouts are unchanged.
 
 Saving stages a new file and atomically publishes it through a hard link on the same filesystem, refusing to overwrite any existing destination. The user must choose a new file for continued training. Checkpoints store no hidden session state or optimizer moments, and are resumable at document boundaries. Exact continuation through a partially read file is not supported.
 

@@ -2,14 +2,15 @@
 //! Inactive groups are seekable without materializing the rest of the model.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write, BufWriter};
+use std::io::{Read, Seek, SeekFrom, Write, BufReader, BufWriter};
 use std::path::Path;
 
-use crate::model::{validate_routing_interval, Config, Group, Model, INPUTS, VOCAB};
+use crate::model::{memory, validate_routing_interval, Config, Group, Model, INPUTS, VOCAB};
 use crate::Result;
 
 const MAGIC_V3: &[u8; 8] = b"SYNTHR03";
 const MAGIC_V4: &[u8; 8] = b"SYNTHR04";
+const MAGIC_V5: &[u8; 8] = b"SYNTHR05";
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
@@ -38,10 +39,10 @@ impl<W: Write> HashedWriter<W> {
     }
 }
 
-struct HashedReader<'a> { file: &'a mut File, checksum: u64 }
+struct HashedReader<'a> { file: BufReader<&'a mut File>, checksum: u64 }
 
 impl<'a> HashedReader<'a> {
-    fn new(file: &'a mut File) -> Self { Self { file, checksum: FNV_OFFSET } }
+    fn new(file: &'a mut File) -> Self { Self { file: BufReader::new(file), checksum: FNV_OFFSET } }
     fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut bytes = [0u8; N];
         self.file.read_exact(&mut bytes)?;
@@ -58,6 +59,7 @@ impl<'a> HashedReader<'a> {
 }
 
 pub(crate) struct Header {
+    pub memory: Option<memory::Weights>,
     pub file: File,
     pub config: Config,
     pub route_every: Option<usize>,
@@ -77,7 +79,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     let version = reader.u32()?;
     let separate_routing = match (&magic, version) {
         (MAGIC_V3, 3) => false,
-        (MAGIC_V4, 4) => true,
+        (MAGIC_V4, 4) | (MAGIC_V5, 5) => true,
         _ => return Err("unsupported Synthera checkpoint version".into()),
     };
     let config = Config {
@@ -97,11 +99,15 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
         None
     };
     let mut bias = [0.0f32; VOCAB];
+    let memory = if version == 5 {
+        let mut weights = [0.0; memory::PARAMS];
+        for x in &mut weights { *x = reader.float()?; }
+        Some(weights)
+    } else { None };
     for v in &mut bias { *v = reader.float()?; }
     let mut router = vec![0.0f32; INPUTS * config.groups];
     for v in &mut router { *v = reader.float()?; }
-    let group_offset = 8 + 4 + 4 * 4 + 8 + 8 + u64::from(separate_routing) * 4
-        + (VOCAB + INPUTS * config.groups) as u64 * 4;
+    let group_offset = reader.file.stream_position()?;
     let group_bytes = (Group::floats(config.width) as u64)
         .checked_mul(4).and_then(|x| x.checked_mul(config.groups as u64))
         .ok_or("checkpoint dimensions overflow")?;
@@ -122,7 +128,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     if checksum != u64::from_le_bytes(tail) {
         return Err("Synthera checkpoint checksum mismatch".into());
     }
-    Ok(Header { file, config, route_every, router, bias, trained_bytes, group_offset, file_bytes })
+    Ok(Header { file, config, route_every, memory, router, bias, trained_bytes, group_offset, file_bytes })
 }
 
 pub(crate) fn read_group(
@@ -148,28 +154,38 @@ pub(crate) fn read_group_into(
     }
     let offset = start + (index as u64) * (Group::floats(config.width) as u64) * 4;
     file.seek(SeekFrom::Start(offset))?;
-    // Read bounded blocks instead of issuing one file read per weight.
-    let mut buffer = [0u8; 8192];
-    for array in group.arrays_mut() {
-        read_group_array(file, array, &mut buffer)?;
-    }
-    Ok(())
+    read_group_arrays(file, group.arrays_mut())
 }
 
-fn read_group_array(
+// Keep the 8 KiB scratch budget, but let adjacent arrays share a read.
+// Never prefetch the next group, which may be cold or outside the cache.
+fn read_group_arrays<const N: usize>(
     reader: &mut impl Read,
-    weights: &mut [f32],
-    buffer: &mut [u8; 8192],
+    arrays: [&mut [f32]; N],
 ) -> Result<()> {
-    for chunk in weights.chunks_mut(buffer.len() / 4) {
-        let bytes = &mut buffer[..chunk.len() * 4];
-        reader.read_exact(bytes)?;
-        for (x, bytes) in chunk.iter_mut().zip(bytes.chunks_exact(4)) {
-            let value = f32::from_le_bytes(bytes.try_into().expect("four bytes per weight"));
-            if !value.is_finite() {
-                return Err("nonfinite group weight in checkpoint".into());
+    let mut buffer = [0u8; 8192];
+    let mut remaining = arrays.iter().map(|a| a.len() * 4).sum::<usize>();
+    let mut available = &[][..];
+    for mut weights in arrays {
+        while !weights.is_empty() {
+            if available.is_empty() {
+                let n = remaining.min(buffer.len());
+                reader.read_exact(&mut buffer[..n])?;
+                remaining -= n;
+                available = &buffer[..n];
             }
-            *x = value;
+            let count = weights.len().min(available.len() / 4);
+            let (chunk, rest) = weights.split_at_mut(count);
+            let (bytes, tail) = available.split_at(count * 4);
+            for (x, bytes) in chunk.iter_mut().zip(bytes.chunks_exact(4)) {
+                let value = f32::from_le_bytes(bytes.try_into().expect("four bytes per weight"));
+                if !value.is_finite() {
+                    return Err("nonfinite group weight in checkpoint".into());
+                }
+                *x = value;
+            }
+            weights = rest;
+            available = tail;
         }
     }
     Ok(())
@@ -186,7 +202,10 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         {
             let mut writer = HashedWriter::new(BufWriter::new(&mut file));
-            if model.route_every.is_some() {
+            if model.memory.is_some() {
+                writer.put(MAGIC_V5)?;
+                writer.u32(5)?;
+            } else if model.route_every.is_some() {
                 writer.put(MAGIC_V4)?;
                 writer.u32(4)?;
             } else {
@@ -199,10 +218,12 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
             writer.u32(model.config.chunk as u32)?;
             writer.u64(model.config.seed)?;
             writer.u64(model.trained_bytes)?;
-            if let Some(bytes) = model.route_every {
+            if model.route_every.is_some() || model.memory.is_some() {
+                let bytes = model.routing_interval();
                 validate_routing_interval(bytes)?;
                 writer.u32(bytes as u32)?;
             }
+            if let Some(weights) = &model.memory { writer.floats(weights)?; }
             writer.floats(&model.bias)?;
             writer.floats(&model.router)?;
             for group in &model.groups {
@@ -228,8 +249,7 @@ mod tests {
 
     #[test]
     fn chunked_reads_preserve_bits_and_do_not_consume_the_next_array() {
-        let mut buffer = [0; 8192];
-        let expected: Vec<_> = (0..buffer.len() / 4 + 2)
+        let expected: Vec<_> = (0..8192 / 4 + 2)
             .map(|i| if i % 2 == 0 { -0.0 } else { i as f32 / 3.0 })
             .collect();
         let mut bytes = Vec::new();
@@ -239,7 +259,8 @@ mod tests {
         bytes.push(91);
         let mut read = bytes.as_slice();
         let mut decoded = vec![0.0; expected.len()];
-        read_group_array(&mut read, &mut decoded, &mut buffer).unwrap();
+        let (a, b) = decoded.split_at_mut(7);
+        read_group_arrays(&mut read, [a, b]).unwrap();
         assert_eq!(read, &[91]);
         for (a, b) in decoded.iter().zip(&expected) {
             assert_eq!(a.to_bits(), b.to_bits());
@@ -248,11 +269,10 @@ mod tests {
 
     #[test]
     fn chunked_reads_reject_truncation_and_nonfinite_weights() {
-        let mut buffer = [0; 8192];
         let mut weights = [0.0, 0.0];
         let mut truncated = &0.0_f32.to_le_bytes()[..];
-        assert!(read_group_array(&mut truncated, &mut weights, &mut buffer).is_err());
+        assert!(read_group_arrays(&mut truncated, [&mut weights[..]]).is_err());
         let mut invalid = &f32::INFINITY.to_le_bytes()[..];
-        assert!(read_group_array(&mut invalid, &mut weights[..1], &mut buffer).is_err());
+        assert!(read_group_arrays(&mut invalid, [&mut weights[..1]]).is_err());
     }
 }

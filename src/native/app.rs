@@ -165,7 +165,7 @@ fn execute(
             if secondary {
                 let model=LazyModel::load(&path,1)?;
                 Ok(format!("{} | {} parameters | {}/{} active groups | {} trained bytes | {} file bytes",
-                    path.display(),model.config.parameter_count(),model.config.active,
+                    path.display(),model.parameter_count(),model.config.active,
                     model.config.groups,model.trained_bytes,model.file_bytes))
             } else {
                 let model=Model::new(config(&values)?)?;
@@ -189,8 +189,7 @@ fn execute(
         }
         3=>{
             let path=Path::new(get(&values,"trained_model")?);
-            let probe=LazyModel::load(path,1)?;
-            let mut model=LazyModel::load(path,probe.config.active)?;
+            let mut model=LazyModel::load_for_inference(path,None)?;
             let mut last=0;
             let metrics=evaluate_with_progress(&mut model,
                 Path::new(get(&values,"validation_dir")?),
@@ -236,8 +235,7 @@ fn execute(
         }
         _=>{
             let path=Path::new(get(&values,"trained_model")?);
-            let probe=LazyModel::load(path,1)?;
-            let mut model=LazyModel::load(path,probe.config.active)?;
+            let mut model=LazyModel::load_for_inference(path,None)?;
             let prompt=get(&values,"prompt")?;
             let length:usize=integer(&values,"bytes")?;
             if length>65536 {return Err("limit generation to 65536 bytes".into());}

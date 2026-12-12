@@ -47,6 +47,7 @@ impl Metrics {
 /// Summary of a single training run, emitted before the first byte is processed.
 #[derive(Clone, Debug)]
 pub struct TrainingPlan {
+    pub parameters: usize,
     pub corpus: PathBuf,
     pub files: usize,
     pub bytes_per_epoch: u64,
@@ -62,7 +63,7 @@ impl TrainingPlan {
         format!(
             "corpus={} | files={} | bytes/epoch={} | total bytes={} | epochs={} | lr={} | parameters={} | groups={} active={} ({:.1}%) width={} chunk={} | previously trained={}",
             self.corpus.display(), self.files, self.bytes_per_epoch, self.total_bytes,
-            self.epochs, self.learning_rate, self.config.parameter_count(),
+            self.epochs, self.learning_rate, self.parameters,
             self.config.groups, self.config.active, active_fraction(&self.config) * 100.0,
             self.config.width, self.config.chunk, self.prior_trained_bytes,
         )
@@ -221,6 +222,11 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let mut dc = vec![0.0f32; units];
     let mut dp = vec![0.0f32; units];
     let mut dbus = vec![0.0f32; width];
+    // Only voltage has a lateral dependency. Chemical and protein gradients
+    // can be replaced in place once their incoming values have been read.
+    let mut previous_bus_gradient = vec![0.0f32; width];
+    let mut prior_v = vec![0.0f32; width];
+    let mut memory = model.memory.map(|_| crate::model::memory::Backward::new(window.len(), width));
 
     for (index, step) in window.iter().enumerate().rev() {
         if !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0) {
@@ -231,8 +237,17 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             dp.fill(0.0);
             dbus.fill(0.0);
         }
-        let mut dlogits = step.probabilities;
-        dlogits[step.target as usize] -= 1.0;
+        let dlogits = if let (Some(backward), Some(weights)) = (&mut memory, &model.memory) {
+            let span = if THROUGH_TIME { SPAN } else { 1 };
+            let start = index / span * span;
+            let end = start.saturating_add(span).min(window.len());
+            backward.accumulate(&window[..end], index, start, weights, &mut dbus);
+            step.memory.as_ref().unwrap().error
+        } else {
+            let mut error = step.probabilities;
+            error[step.target as usize] -= 1.0;
+            error
+        };
         for (g, delta) in gb.iter_mut().zip(dlogits) { *g += delta; }
 
         // Cross entropy -> output heads, differentiable routing gains and state.
@@ -276,7 +291,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             head.accumulate(step, target, scale, grad, &mut dv);
         }
 
-        let mut previous_bus_gradient = vec![0.0f32; width];
+        previous_bus_gradient.fill(0.0);
         // Backpropagate from future relay and recurrent traces through each active cell.
         // For inactive cells, gradients pass unchanged through the identity state update.
         for cell in &step.cells {
@@ -284,9 +299,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             let params = &model.groups[g];
             let grad = gg[g].as_mut().expect("output pass created group gradients");
             let base = g * width;
-            let mut prior_v = vec![0.0f32; width];
-            let mut prior_c = vec![0.0f32; width];
-            let mut prior_p = vec![0.0f32; width];
+            prior_v.fill(0.0);
             for j in 0..width {
                 let rc = cell.rc[j];
                 let rp = cell.rp[j];
@@ -294,9 +307,9 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 let protein_grad = dp[base + j];
                 let chemical_grad = dc[base + j] + protein_grad * (1.0 - rp);
                 grad.protein_decay[j] += protein_grad * (cell.old_p[j] - cell.new_c[j]) * rp * (1.0 - rp);
-                prior_p[j] += protein_grad * rp;
+                dp[base + j] = protein_grad * rp;
                 grad.chemical_decay[j] += chemical_grad * (cell.old_c[j] - cell.new_v[j]) * rc * (1.0 - rc);
-                prior_c[j] += chemical_grad * rc;
+                dc[base + j] = chemical_grad * rc;
 
                 let electric_grad = dv[base + j]
                     + dbus[j] / cfg.active as f32
@@ -306,8 +319,8 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
 
                 prior_v[j] += electric_grad * (1.0 - gate)
                     + drive_grad * params.electrical[j];
-                prior_c[j] += drive_grad * params.chemical[j];
-                prior_p[j] += drive_grad * params.protein[j] + 0.12 * gate_grad;
+                dc[base + j] += drive_grad * params.chemical[j];
+                dp[base + j] += drive_grad * params.protein[j] + 0.12 * gate_grad;
                 let neighbor = (j + width - 1) % width;
                 prior_v[neighbor] += drive_grad * params.lateral[j];
                 previous_bus_gradient[j] += drive_grad * params.relay[j];
@@ -321,10 +334,8 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 grad.gate[j] += gate_grad;
             }
             dv[base..base + width].copy_from_slice(&prior_v);
-            dc[base..base + width].copy_from_slice(&prior_c);
-            dp[base..base + width].copy_from_slice(&prior_p);
         }
-        dbus = previous_bus_gradient;
+        std::mem::swap(&mut dbus, &mut previous_bus_gradient);
     }
 
     // Mild router score balancing prevents permanently monopolized groups.
@@ -344,9 +355,15 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     if let Some(grad) = &auxiliary_grad {
         norm_sq += grad.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
     }
+    if let Some(backward) = &memory {
+        norm_sq += backward.params.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+    }
     let norm = norm_sq.sqrt() / window.len() as f64;
     let clip = if norm > 1.0 { (1.0 / norm) as f32 } else { 1.0 };
     let eta = learning_rate * clip / window.len() as f32;
+    if let (Some(weights), Some(backward)) = (&mut model.memory, memory) {
+        for (w, d) in weights.iter_mut().zip(backward.params) { *w -= eta * d; }
+    }
     for (v, d) in model.router.iter_mut().zip(gr) { *v -= eta * d; }
     for (v, d) in model.bias.iter_mut().zip(gb) { *v -= eta * d; }
     for (g, gradient) in gg.into_iter().enumerate() {
@@ -420,6 +437,7 @@ pub fn train_with_learning_options(
     if total == 0 { return Err("corpus contains zero bytes".into()); }
 
     on_event(TrainingEvent::Started(TrainingPlan {
+        parameters: model.parameter_count(),
         corpus: path.to_owned(), files: files.len(), bytes_per_epoch: epoch_total,
         total_bytes: total, epochs, learning_rate: lr, config: model.config.clone(),
         prior_trained_bytes: model.trained_bytes,
@@ -703,6 +721,17 @@ pub fn generate_with_plasticity(model: &mut LazyModel, prompt: &[u8], length: us
     Ok(output)
 }
 
+#[cfg(windows)]
+#[path = "native/process.rs"]
+mod process;
+
+#[cfg(windows)]
+pub use process::{cpu_time as process_cpu_time, peak_bytes as estimated_peak_rss_bytes};
+
+#[cfg(not(windows))]
+pub fn process_cpu_time() -> Option<Duration> { None }
+
+#[cfg(not(windows))]
 pub fn estimated_peak_rss_bytes() -> Option<u64> {
     // Linux VmHWM is a process peak, not a pure model-only allocation estimate.
     let text = fs::read_to_string("/proc/self/status").ok()?;

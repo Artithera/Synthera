@@ -32,6 +32,14 @@ where T::Err: std::fmt::Display {
     }
 }
 
+fn inference_model(args: &[String]) -> Result<LazyModel> {
+    let path = Path::new(required(args, "--model")?);
+    let cache = if args.iter().any(|a| a == "--cache-groups") {
+        Some(required(args, "--cache-groups")?.parse()?)
+    } else { None };
+    LazyModel::load_for_inference(path, cache)
+}
+
 fn config(args: &[String]) -> Result<Config> {
     let cfg = Config {
         groups: number(args, "--groups", 8)?,
@@ -134,11 +142,11 @@ fn help() {
     println!(r#"Synthera | Sparse Electrochemical State Fabric (SESF)
 
 Usage:
-  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73] [--route-every 1]
+  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73] [--route-every 1] [--memory]
   synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
   synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01] [--bias-only|--readout-only]
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2] [--adaptive]
-  synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --adaptive]
+  synthera generate --model trained.synthera --prompt "Hello" [--bytes 128 --temperature 0.9 --seed 42 --cache-groups 2 --adaptive]
   synthera inspect --model trained.synthera
   synthera corpus --dataset all [--data data] [--max-train-mib 16 | --split validation|test [--verify-only]]
   synthera audit-split --train corpus/train --eval corpus/heldout [--check-passages]
@@ -197,13 +205,14 @@ fn run(args: &[String]) -> Result<()> {
         "init" => {
             let out = Path::new(required(args, "--out")?);
             let mut model = Model::new(config(args)?)?;
+            if args.iter().any(|arg| arg == "--memory") { model.enable_memory(); }
             if args.iter().any(|arg| arg == "--route-every") {
                 let bytes = required(args, "--route-every")?.parse::<usize>()?;
                 model.set_routing_interval(bytes)?;
             }
             model.save(out)?;
             println!("initialized {} | parameters={} active_fraction={:.3}",
-                     out.display(), model.config.parameter_count(), active_fraction(&model.config));
+                     out.display(), model.parameter_count(), active_fraction(&model.config));
         }
         "train" => {
             let mut model = Model::load(Path::new(required(args, "--model")?))?;
@@ -216,7 +225,7 @@ fn run(args: &[String]) -> Result<()> {
             model.save(out)?;
             report("train", &stats);
             println!("saved={} trained_bytes={} parameters={}",
-                     out.display(), model.trained_bytes, model.config.parameter_count());
+                     out.display(), model.trained_bytes, model.parameter_count());
         }
         "adapt" => {
             let mut model = Model::load(Path::new(required(args, "--model")?))?;
@@ -240,10 +249,7 @@ fn run(args: &[String]) -> Result<()> {
             println!("saved={} trained_bytes={}", out.display(), model.trained_bytes);
         }
         "eval" => {
-            let path = Path::new(required(args, "--model")?);
-            let probe = LazyModel::load(path, 1)?;
-            let cache: usize = number(args, "--cache-groups", probe.config.active)?;
-            let mut model = LazyModel::load(path, cache)?;
+            let mut model = inference_model(args)?;
             let data = Path::new(required(args, "--data")?);
             if args.iter().any(|arg| arg == "--adaptive") {
                 let stats = evaluate_session_plasticity(&mut model, data)?;
@@ -256,9 +262,7 @@ fn run(args: &[String]) -> Result<()> {
                      model.resident_groups(), model.config.groups, model.file_bytes);
         }
         "generate" => {
-            let path = Path::new(required(args, "--model")?);
-            let probe = LazyModel::load(path, 1)?;
-            let mut model = LazyModel::load(path, probe.config.active)?;
+            let mut model = inference_model(args)?;
             let prompt = option(args, "--prompt").unwrap_or("");
             let output = generate_with_plasticity(
                 &mut model, prompt.as_bytes(), number(args, "--bytes", 128)?,
@@ -274,7 +278,7 @@ fn run(args: &[String]) -> Result<()> {
                 "SESF v{} | groups={} active={} width={} chunk={} seed={} parameters={} trained_bytes={} file_bytes={} resident_groups={} route_every={}",
                 model.checkpoint_version(),
                 model.config.groups, model.config.active, model.config.width,
-                model.config.chunk, model.config.seed, model.config.parameter_count(),
+                model.config.chunk, model.config.seed, model.parameter_count(),
                 model.trained_bytes, model.file_bytes, model.resident_groups(), model.routing_interval()
             );
         }
@@ -307,23 +311,24 @@ fn run(args: &[String]) -> Result<()> {
                 let evaluated = evaluate(&mut model, heldout)?;
                 report(&format!("{name}/train"), &trained);
                 report(&format!("{name}/heldout"), &evaluated);
+                let peak = estimated_peak_rss_bytes();
                 println!(
                     "{name}: params={} fraction={:.3} total_s={:.3} peak_process_rss_bytes={}",
                     cfg.parameter_count(), active_fraction(&cfg), started.elapsed().as_secs_f64(),
-                    estimated_peak_rss_bytes().map(|x| x.to_string()).unwrap_or("unavailable".into())
+                    peak.map(|x| x.to_string()).unwrap_or("unavailable".into())
                 );
-                results.push((name, cfg, trained, evaluated));
+                results.push((name, cfg, trained, evaluated, peak));
             }
             if let Some(out) = option(args, "--out") {
                 let mut file = OpenOptions::new().write(true).create_new(true).open(out)?;
                 writeln!(file, "architecture,parameters,groups,active,active_fraction,train_bytes,train_seconds,train_bytes_per_second,heldout_bytes,heldout_bits_per_byte,heldout_accuracy,eval_seconds,eval_bytes_per_second,process_peak_rss_bytes")?;
-                for (name, cfg, trained, evaluated) in &results {
+                for (name, cfg, trained, evaluated, peak) in &results {
                     writeln!(file, "{},{},{},{},{:.6},{},{:.6},{:.3},{},{:.6},{:.6},{:.6},{:.3},{}",
                         name, cfg.parameter_count(), cfg.groups, cfg.active, active_fraction(cfg),
                         trained.bytes, trained.elapsed.as_secs_f64(), trained.bytes_per_second(),
                         evaluated.bytes, evaluated.bits_per_byte(), evaluated.accuracy(),
                         evaluated.elapsed.as_secs_f64(), evaluated.bytes_per_second(),
-                        estimated_peak_rss_bytes().map(|x| x.to_string()).unwrap_or_default())?;
+                        peak.map(|x| x.to_string()).unwrap_or_default())?;
                 }
                 println!("wrote {out}");
             }

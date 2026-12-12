@@ -59,6 +59,7 @@ fn extract_examples(
                 &model.config,
                 &model.router,
                 &model.bias,
+                model.memory.as_ref(),
                 &mut s,
                 input,
                 |i| &model.groups[i],

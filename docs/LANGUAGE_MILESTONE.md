@@ -1,6 +1,6 @@
 # First usable language milestone
 
-The primary objective is a trainable, useful general purpose SESF model. First demonstrate coherent, original continuations on unseen prompts. Statistical probes are supporting evidence, not substitutes for end to end neural training.
+The objective is coherent, original continuations on unseen prompts with less training and inference work. Compare time to a given quality level and quality at a fixed CPU and RAM budget. Follow the [efficiency protocol](RESEARCH.md#how-to-compare-changes) alongside the capability checks below. Statistical probes provide supporting evidence.
 
 ## Windows quick start
 
@@ -24,6 +24,51 @@ Create the parent directory first with `mkdir -p experiments`. Use a fresh outpu
 Start with smoke; do not assume that larger models improve quality or fit the time budget. Change one setting at a time. Compare routing intervals 1 and 32, gradient windows 32 and 64, and learning rates using identical inputs and seed. Repeat promising settings with seeds 73, 101 and 199. Increase data volume only after measuring throughput and validation improvement.
 
 The harness saves exact selected corpus hashes, a frozen add-one bigram comparison, untrained validation loss, per-epoch heldout metrics, immutable improving checkpoints and five fixed prompt continuations per improvement. It reports invalid UTF8 and exact 32-byte training overlap, without hiding malformed outputs. The checkpoint selection uses validation only; these numbers are not an independent test. Prompts that appear verbatim in either selected corpus are skipped. The exact passage audit does not exclude all shorter or approximate overlaps. Never publish selected corpus snapshots as model artifacts.
+
+## Contextual memory
+
+The optional memory learns to match a sequence of relay states to earlier states in the same session. It contributes to the actual next byte distribution during training, validation, sampling and generation. It can exploit repetition, including names and spelling. That alone cannot establish that the model understands who did what.
+
+Run a matched comparison in Git Bash after the build and corpus commands above. Each arm gets the same data, initial SESF weights, credit window, training exposure and time limit. Each output path must be unused.
+
+```bash
+mkdir -p experiments
+for seed in 73 101 199; do
+  for mode in off on; do
+    ./target/release/synthera-language.exe \
+      --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt \
+      --out "experiments/context-$seed-$mode" --preset smoke --seed "$seed" \
+      --train-kib 64 --valid-kib 16 --epochs 1 --budget-seconds 120 \
+      --credit-window 128 --future-word-weight 0 --memory "$mode" || exit 1
+  done
+done
+```
+
+**Mechanism.** Normalize the shared relay by the square root of its squared norm plus 0.000001. For each of the previous 256 positions, compute the dot product between the current key and that earlier key. Combine the current similarity with the previous three similarities at the same distance using learned coefficients initialized to 4, 2, 1 and 0.5. Missing comparisons contribute zero. Softmax over positions assigns mass to the bytes observed immediately after those keys. A byte enters memory only as the next input. A learned sigmoid gate initialized at logit −2 mixes this distribution with the vocabulary head. It is capped at 0.9999 and disabled for empty history.
+
+Training minimizes the sum of two byte losses. The mixture loss trains the gate, all four coefficients and the recurrent features on both sides of each comparison within the credit window. The vocabulary loss trains the underlying generator even when retrieval already predicts the byte. Reported BPB uses only the actual mixture predictions. Earlier keys remain readable across updates with their gradients detached. Streaming adaptation keeps the coefficients fixed and weights the local vocabulary update by its share of the target probability. Each fresh session starts empty. History resets between files and can span stories within a file. State storage scales with 260 relay vectors per session. Each prediction adds at most 256 vector comparisons.
+
+**Checkpoints.** The CLI defaults to memory off for new models and inherits the saved architecture when resuming. Use `--memory on` to upgrade a previous baseline into a fresh output directory. The harness verifies the original best score first, then evaluates the upgraded best again. The previous artifact stays intact. Explicitly disabling memory when resuming a memory model fails. For the manual workflow select `standard` and `memory` with the same baseline run ID or restart both. Both profiles use zero future word weight. The existing `semantic` profile remains available. For the ordinary trainer use `synthera init --memory --out seed.synthera`. All readers recognize v5 automatically.
+
+**Interpretation.** Use `metrics.csv` for the whole validation prefix and throughput. Use `context.csv` for a bounded intervention at initialization and after each epoch. From up to 32 complete 288 byte blocks after the first block, score only the final 32 bytes. Keep 32 or 96 immediately preceding bytes identical and vary the 160 bytes before those. The donor comes from the corresponding region of the preceding block. The reordered control reverses the order of ten 16 byte chunks without changing their contents. Fewer than 576 validation bytes yields a header only.
+
+Positive differences in BPB favor intact history. The base and uniform controls rescore the same intact states using only the vocabulary head or the same gate with equal weight on each past position. These isolate readout effects while keeping the original surprise trajectory. They coincide with intact scores when memory is disabled. Compare with initialization to separate the prior from learned behavior. Donor blocks can share a story and reordering can disrupt words. These scores measure prediction sensitivity. Check the paired reversals in `semantic.csv`, generated samples, copying and independent test material before claiming contextual reasoning.
+
+### Local Windows pilot
+
+The commands above and a second comparison with `--train-kib 256` used seeds 73, 101 and 199, one pass per arm, and the same 16 KiB validation prefix. Values are arithmetic means. Training exposure was matched within each size. Memory required more compute per byte.
+
+| Train KiB | Readout | Validation BPB | Accuracy | Train bytes/s | Validation bytes/s | Bigram BPB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 64 | Standard | 6.374 | 18.97% | 28,224 | 132,090 | 3.511 |
+| 64 | Memory, mixture loss only at `508cb2e` | 3.661 | 38.53% | 18,431 | 59,969 | 3.511 |
+| 64 | Memory, both losses at `022a897` | 3.647 | 38.57% | 18,650 | 63,588 | 3.511 |
+| 256 | Standard | 5.138 | 18.97% | 30,864 | 133,381 | 3.375 |
+| 256 | Memory, both losses | 3.539 | 39.39% | 19,873 | 61,850 | 3.375 |
+
+On the 96 byte gap sample, adding the direct vocabulary loss at 64 KiB improved the vocabulary head alone from 7.931 to 6.405 BPB. At 256 KiB, using the donor cost 0.159 BPB, reordering cost 0.158 BPB and uniform retrieval cost 1.133 BPB. Some sensitivity existed before training. Donor and reordering costs at initialization were 0.094 and 0.086 BPB.
+
+The three 256 KiB memory models scored 3.554, 3.540 and 3.522 BPB in seed order. They solved 2, 4 and 3 of eight paired reversals, compared with 2, 3 and 3 at initialization. The learned gate assigned about 92% of probability mass to retrieval. The 15 continuations repeated fragments and only six were valid UTF8. None contained an exact 32 byte training window. These results support context sensitive retrieval. Coherent generation, reliable fact binding and the bigram gate remain open. This is a development comparison on shared validation data.
 
 ## Resume training
 

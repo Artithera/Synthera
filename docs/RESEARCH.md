@@ -1,6 +1,15 @@
 # Synthera research and training
 
-The Sparse Electrochemical State Fabric (SESF) is a **nonTransformer** recurrent, sparsely routed language model with electrical, chemical and proteinlike state variables. Its neuromodulation and local recurrence are research hypotheses, not evidence of superior intelligence.
+The main question for the Sparse Electrochemical State Fabric is how much useful language capability it can learn and serve within a fixed compute and memory budget. The current engine runs on CPU. Checkpoint size matters only when it affects runtime costs such as loading, memory residency or latency.
+
+## How to compare changes
+
+1. Fix the hardware, input order, data split, seeds, initialization, optimizer settings and evaluation prompts. Record any intentional differences. Compare both equal training exposure and equal CPU time. Report how long each arm takes to reach the same validation target, including failures to reach it.
+2. Track validation BPB, accuracy, context reversals and the quality of unseen continuations. Include a frozen count baseline. Keep a separate test set for the final decision. Measure repeated text, valid UTF8, relevance, consistency and originality.
+3. Report training and inference wall time, CPU seconds, throughput and peak resident memory. Measure cold startup separately from sustained evaluation and generation. Use a fresh process per arm for RAM comparisons. Include GPU time, utilization and peak VRAM when a GPU backend exists.
+4. For equivalent outputs prefer the cheaper implementation. For a change in predictions, compare quality at the same budgets and disclose any tradeoff. Repeat across seeds and inputs before changing defaults. The [language milestone](LANGUAGE_MILESTONE.md) defines the capability checks.
+
+The language harness appends train and validation wall seconds, process CPU seconds and peak resident bytes to `metrics.csv`. Windows records kernel plus user time around each phase and peak working set through validation. Linux reports peak RSS via VmHWM. Unsupported counters are blank. CPU intervals include callbacks. The peak covers the process since startup, including previous phases and epochs. The two arms of `synthera benchmark` share a process, so the second peak includes the first arm. Never subtract peaks to estimate model memory.
 
 ## Bounded reproducible experiments
 
@@ -48,11 +57,11 @@ not a compute- or training-step-matched comparison.
 - Novelty ranking by byte trigrams is a speculative data curation heuristic, not a proven improvement.
 - No Transformer, Mamba or RWKV reference is implemented in this workflow; do not claim superiority from internal ablation results.
 - Training resets recurrence on each segment, giving exact checkpoint continuation but not measuring long document retention.
-- No currently implemented GPU training, learned associative memory, eligibility trace optimizer, ternary weight training, or distillation exists in this milestone.
+* [Associative memory](LANGUAGE_MILESTONE.md#contextual-memory) is experimental. GPU training, an eligibility trace optimizer, ternary weight training and distillation remain outside this milestone.
 
 ## Next controlled research stages
 
-1. Profile recurrent state updates, learned routing, output projections and manual gradient computation; optimize critical CPU kernels.
+1. Profile recurrent state updates, routing, projection and gradients. Measure the cost of retrieval separately. Test whether less retrieval can preserve context gains while reducing repetition and latency.
 2. Add no-surprise, no-chemical, no-protein, no-relay and routing ablations.
 3. Add matched parameter and compute external baselines with Transformer and modern recurrent sequence models.
 4. Test compressed, learned associative storage and delayed recall with separate validation datasets.

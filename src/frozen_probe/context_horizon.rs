@@ -13,6 +13,7 @@ fn replay(model: &Model, session: &mut Session, selected: &[usize], input: u16) 
         &model.config,
         &model.router,
         &model.bias,
+        model.memory.as_ref(),
         session,
         input,
         |i| &model.groups[i],
