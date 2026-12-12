@@ -117,11 +117,7 @@ extern "system" {
     pub fn SendMessageW(w: H, m: u32, p: usize, l: isize) -> isize;
     pub fn PostMessageW(w: H, m: u32, p: usize, l: isize) -> i32;
     pub fn MoveWindow(w: H, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
-    pub fn SetFocus(w: H) -> H;
-    pub fn GetFocus() -> H;
-    pub fn GetKeyState(k: i32) -> i16;
     pub fn SetTimer(w: H, id: usize, ms: u32, f: usize) -> usize;
-    pub fn GetNextDlgTabItem(w: H, child: H, back: i32) -> H;
     pub fn MessageBoxW(w: H, text: *const u16, title: *const u16, style: u32) -> i32;
     pub fn EnableWindow(w: H, enabled: i32) -> i32;
 }
@@ -152,7 +148,6 @@ extern "system" {
     pub fn CreatePen(style: i32, width: i32, c: u32) -> H;
     pub fn MoveToEx(dc: H, x: i32, y: i32, p: *mut Point) -> i32;
     pub fn LineTo(dc: H, x: i32, y: i32) -> i32;
-    pub fn Ellipse(dc: H, l: i32, t: i32, r: i32, b: i32) -> i32;
     pub fn RoundRect(dc: H, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> i32;
     pub fn CreateCompatibleDC(dc: H) -> H;
     pub fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
@@ -163,10 +158,6 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> H;
-}
-#[link(name = "uxtheme")]
-extern "system" {
-    pub fn SetWindowTheme(w: H, sub: *const u16, id: *const u16) -> i32;
 }
 #[link(name = "dwmapi")]
 extern "system" {
@@ -262,19 +253,6 @@ impl Canvas<'_> {
             let ob = SelectObject(self.dc, b);
             let op = SelectObject(self.dc, p);
             RoundRect(self.dc, r.left, r.top, r.right, r.bottom, radius, radius);
-            SelectObject(self.dc, ob);
-            SelectObject(self.dc, op);
-            DeleteObject(b);
-            DeleteObject(p);
-        }
-    }
-    pub fn circle(&self, x: i32, y: i32, r: i32, c: u32) {
-        unsafe {
-            let b = CreateSolidBrush(c);
-            let p = CreatePen(0, 1, c);
-            let ob = SelectObject(self.dc, b);
-            let op = SelectObject(self.dc, p);
-            Ellipse(self.dc, x - r, y - r, x + r + 1, y + r + 1);
             SelectObject(self.dc, ob);
             SelectObject(self.dc, op);
             DeleteObject(b);
