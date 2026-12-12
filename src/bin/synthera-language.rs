@@ -324,6 +324,7 @@ fn run(args: &[String]) -> Result<()> {
             }
         }
         benchmark_passages::reject_shared_passages(&previous_train,&v)?;
+        benchmark_passages::reject_shared_passages(&t,&previous_valid)?;
         let checkpoint=dir.join(format!("epoch-{epoch}.synthera"));
         let old_base=prior_report.lines().find_map(|line|fields(line).get("base_trained_bytes").copied()).map(str::parse::<u64>).transpose()?.unwrap_or(0);
         model=load_resume(&checkpoint,&config,route,epoch,previous_train.metadata()?.len(),old_base)?;
@@ -554,6 +555,37 @@ mod tests {
         fs::write(&train, b"changed training text\n")?;
         let err = execute("mismatch", "1", Some(&root.join("resumed")), None).unwrap_err();
         assert!(err.to_string().contains("train_sha256 mismatch"));
+        Ok(())
+    }
+
+    #[test]
+    fn initialize_new_data_and_resume_retains_prior_exposure() -> Result<()> {
+        let root=env::temp_dir().join(format!("synthera-language-init-{}",std::process::id()));
+        fs::create_dir(&root)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        let old=root.join("old.txt");let new=root.join("new.txt");let valid=root.join("valid.txt");
+        fs::write(&old,b"the river flows past the town.\n".repeat(5))?;
+        fs::write(&new,b"a stone fell from the bridge.\n".repeat(7))?;
+        fs::write(&valid,b"water moved beneath the old bridge.\n")?;
+        let execute=|data:&Path,name:&str,prior:Option<(&str,&Path)>|->Result<()> {
+            let mut args=vec!["--train".into(),data.to_string_lossy().into_owned(),
+                "--valid".into(),valid.to_string_lossy().into_owned(),"--out".into(),
+                root.join(name).to_string_lossy().into_owned(),"--epochs".into(),"1".into(),
+                "--train-kib".into(),"1".into(),"--valid-kib".into(),"1".into(),"--samples".into(),"off".into()];
+            if let Some((flag,path))=prior {args.extend([flag.into(),path.to_string_lossy().into_owned()]);}
+            run(&args)
+        };
+        execute(&old,"first",None)?;
+        execute(&new,"stage",Some(("--init-run",&root.join("first"))))?;
+        let prior=old.metadata()?.len();let added=new.metadata()?.len();
+        let report=fs::read_to_string(root.join("stage/report.txt"))?;
+        assert_eq!(report_value(&report,"base_trained_bytes")?.parse::<u64>()?,prior);
+        assert_eq!(Model::load(&root.join("stage/epoch-1.synthera"))?.trained_bytes,prior+added);
+        execute(&new,"continued",Some(("--resume-dir",&root.join("stage"))))?;
+        assert_eq!(Model::load(&root.join("continued/epoch-2.synthera"))?.trained_bytes,prior+2*added);
+        assert!(root.join("first/epoch-1.synthera").is_file());
         Ok(())
     }
 

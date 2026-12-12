@@ -83,7 +83,7 @@ pub(super) fn run(args:&[String])->Result<()>{
     }
     writeln!(manifest,"original_style_bytes={} private_style_bytes={} train_bytes={} train_sha256={} validation_bytes={} validation_sha256={}",
         STYLE.len(),personal.len(),train.len(),hash::file(&t)?,valid.len(),hash::file(&v)?)?;
-    writeln!(manifest,"Source extents are pre-deduplication; offset sections start after the next newline. Train and validation are not final test data. No near-duplicate guarantee. Private inputs remain local.")?;
+    writeln!(manifest,"Source extents are pre-deduplication; offset sections start after the next newline. Train and validation are not final test data. No near-duplicate guarantee. Private inputs remain local. WikiText-103: CC BY-SA 4.0; TinyStories: CDLA Sharing 1.0. See data/README.md for upstream sources.")?;
     println!("Prepared {} train bytes, {} development bytes; original style {} bytes. {}",train.len(),valid.len(),STYLE.len(),out.display());
     Ok(())
 }

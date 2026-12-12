@@ -145,3 +145,95 @@ I want it to learn to recognize the same concept even when it is described in a 
 A system should be able to tell the difference between a general rule and an exception to that rule. Treating every observation as an independent fact wastes a lot of information.
 
 The thing I'm interested in is how we can get more intelligence out of less computation. Everything else is secondary to that.
+
+Hmm. That seems to be a different problem than the one we're trying to solve.
+
+Okay, but what is it actually doing with that information?
+
+No, I mean the underlying mechanism, not the behavior we see at the end.
+
+Can we test that without training another model from scratch?
+
+That would be fine if it didn't have to do it every single time.
+
+The output looks better. How much more memory is it using now?
+
+Keep the original quality. Figure out where the performance problem is instead.
+
+Why is that even being allocated if that part of the model isn't active?
+
+I'm more interested in whether this works with data it hasn't seen.
+
+I don't want another setting for that. It should be able to determine it itself.
+
+Make it a separate experiment. I don't want to lose the model we already trained.
+
+That's not quite what I meant. I want the underlying representation to change, not just the way we display it.
+
+Well, if it has to relearn the same concept every time it's used, then what did it actually learn?
+
+Wouldn't that essentially be a lookup table?
+
+What happens when the input is something it has never encountered before?
+
+Don't just increase the amount of computation. Figure out why the current computation isn't effective.
+
+I think we need more variation in the data rather than more repetitions of the same data.
+
+So the memory is there, but the model isn't using it?
+
+That doesn't seem particularly efficient.
+
+We can keep that as a control and compare it to the new implementation.
+
+Why does it need to be a completely separate system? Couldn't we incorporate that into the existing model?
+
+If the output is correct for the wrong reason, then changing the circumstances should expose that.
+
+I want to know if it can learn a new rule and apply it to a problem that looks nothing like the examples it learned from.
+
+A texture being loaded isn't the same thing as a texture being rendered. Check which one is taking up the resources.
+
+If one thread is doing all the work, then the total CPU utilization isn't going to tell us whether that thread is saturated.
+
+A program doesn't become more efficient simply because it's written in Rust. The algorithm and the way it accesses memory still matter.
+
+If two objects have the same behavior, then we should be able to represent that behavior independently of the objects.
+
+Say you have a container that leaks at the same rate you fill it. The amount of water remains constant, but water is still moving through it. A stable measurement doesn't necessarily mean nothing is happening.
+
+If a door is locked, pushing harder on it isn't going to solve the problem. The relevant thing is the state of the lock, not the amount of force.
+
+The same principle applies to a program waiting for a lock. Giving the waiting thread more CPU time doesn't remove the dependency.
+
+If a population is consuming food faster than the food regenerates, increasing its reproduction rate is probably going to make the problem worse.
+
+That is a feedback loop. The population affects the available resources, and the available resources affect the population.
+
+A buffer is useful when the producer and consumer operate at different rates. It doesn't fix a sustained difference in their throughput. Eventually the buffer fills up or runs out.
+
+If a network request takes a hundred milliseconds and the processing takes one millisecond, making the processing twice as fast won't have much of an effect on the total time.
+
+The point of a hierarchy would be to reuse a representation of a smaller pattern inside a larger one. We shouldn't need a new representation for every possible combination.
+
+For example, opening a box and opening a door are different physical actions, but both involve changing something from a closed state to an open state.
+
+A model that understands that shared relationship should be able to apply it to a window it hasn't seen before.
+
+If I tell it that a particular object is in a drawer and then tell it that the object was moved, the second observation should replace the relevant part of its state, not erase everything else it knows.
+
+A state that can only be added to isn't going to handle conflicting information very well. It needs a way to revise a belief when the evidence changes.
+
+If the same signal has a different effect depending on the prior state of the system, then the signal alone is insufficient to explain the response.
+
+I'm not saying that the analogy proves anything. I'm saying it gives us a mechanism we can try to implement and test.
+
+We shouldn't use a benchmark to train the model and then use that same benchmark to establish that it generalizes.
+
+Rather than judging it based on a single generated sentence, measure whether it consistently favors the right continuation when the context changes.
+
+A lot of these problems seem to come down to deciding what information should be shared and what information should remain specific to the current context.
+
+What if we let the model learn when a representation is useful instead of assuming every representation needs to be updated at the same rate?
+
+The important thing is that changing one part of the system shouldn't require relearning everything that isn't affected by the change.
