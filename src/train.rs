@@ -360,8 +360,18 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                     grad.chemical_decay[j]+=decay_c;
                     dv_from_c
                 }else{
-                    let protein_grad = dp[i];
-                    let chemical_grad = dc[i] + protein_grad * (1.0 - rp);
+                    let mut protein_grad = dp[i];
+                    let mut direct_chemical = 0.0;
+                    if model.fabric.trace_readout() {
+                        let w = model.fabric.trace_weights(j);
+                        let dw = model.fabric.trace_gradient(j, &mut pathways.as_mut().unwrap().grad);
+                        let new_p = rp * cell.old_p[j] + (1.0 - rp) * cell.new_c[j];
+                        dw[0] += direct * cell.new_c[j];
+                        dw[1] += direct * new_p;
+                        direct_chemical = direct * w[0];
+                        protein_grad += direct * w[1];
+                    }
+                    let chemical_grad = dc[i] + protein_grad * (1.0 - rp) + direct_chemical;
                     grad.protein_decay[j] += protein_grad * (cell.old_p[j] - cell.new_c[j]) * rp * (1.0 - rp);
                     dp[i] = protein_grad * rp;
                     grad.chemical_decay[j] += chemical_grad * (cell.old_c[j] - cell.new_v[j]) * rc * (1.0 - rc);
@@ -904,5 +914,66 @@ mod consolidation_tests {
             if grad.abs()>0.0001 {changed+=1;}
         }
         assert!(changed>5);
+    }
+}
+
+#[cfg(test)]
+mod trace_readout_tests {
+    use super::*;
+
+    #[test]
+    fn trace_readout_is_neutral_then_has_correct_temporal_gradient() {
+        let cfg = crate::model::Config { groups: 1, active: 1, width: 4, chunk: 8, seed: 101 };
+        let mut electric = Model::new(cfg).unwrap();
+        let mut model = electric.clone();
+        electric.enable_pathways("electric").unwrap();
+        model.enable_pathways("trace").unwrap();
+        let (mut a, mut b) = (electric.session(), model.session());
+        for input in std::iter::once(START).chain(b"abaccaba".iter().map(|&x| u16::from(x))) {
+            assert_eq!(electric.predict(&mut a, input), model.predict(&mut b, input));
+        }
+        for weight in &mut model.groups[0].head { *weight *= 16.0; }
+        model.groups[0].chemical_decay.fill(0.2);
+        model.groups[0].protein_decay.fill(0.7);
+        model.fabric.weights.fill(0.3);
+        let trace = |m: &Model| {
+            let mut state = m.session();
+            let mut input = START;
+            b"abaccaba".iter().map(|&byte| {
+                let step = m.trace(&mut state, input, byte);
+                input = u16::from(byte);
+                step
+            }).collect::<Vec<_>>()
+        };
+        let loss = |m: &Model| trace(m).iter().map(|s| {
+            -f64::from(s.probabilities[s.target as usize]).ln()
+        }).sum::<f64>() / 8.0;
+        let mut next = model.clone();
+        let norm = update(&mut next, &trace(&model), 0.1).unwrap();
+        let mut nonzero = 0;
+        for i in 0..model.fabric.weights.len() {
+            let mut alt = model.clone();
+            alt.fabric.weights[i] += 0.01;
+            let high = loss(&alt);
+            alt.fabric.weights[i] -= 0.02;
+            let numerical = (high - loss(&alt)) / 0.02;
+            let gradient = f64::from(model.fabric.weights[i] - next.fabric.weights[i]) * 10.0 * norm.max(1.0);
+            assert!((gradient - numerical).abs() < 0.0002, "{i}: {gradient} vs {numerical}");
+            nonzero += usize::from(gradient.abs() > 0.0001);
+        }
+        assert!(nonzero > 0);
+        // Verify temporal credit through the existing slow retention parameters.
+        for protein in [false, true] {
+            let mut alt = model.clone();
+            let weight = |m: &Model| if protein { m.groups[0].protein_decay[0] } else { m.groups[0].chemical_decay[0] };
+            if protein { alt.groups[0].protein_decay[0] += 0.01; }
+            else { alt.groups[0].chemical_decay[0] += 0.01; }
+            let high = loss(&alt);
+            if protein { alt.groups[0].protein_decay[0] -= 0.02; }
+            else { alt.groups[0].chemical_decay[0] -= 0.02; }
+            let numerical = (high - loss(&alt)) / 0.02;
+            let gradient = f64::from(weight(&model) - weight(&next)) * 10.0 * norm.max(1.0);
+            assert!((gradient - numerical).abs() < 0.0002);
+        }
     }
 }

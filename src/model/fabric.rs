@@ -11,7 +11,8 @@ const ELECTRIC: u32 = 32;
 const CONSOLIDATE: u32 = 64;
 const RECRUIT: u32 = 128;
 pub(crate) const RETRIEVAL: u32 = 256;
-const NAMES: [(&str, u32); 8] = [
+const TRACE_READOUT: u32 = 512;
+const NAMES: [(&str, u32); 9] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -20,6 +21,7 @@ const NAMES: [(&str, u32); 8] = [
     ("electric", ELECTRIC),
     ("consolidate", CONSOLIDATE),
     ("recruit", RECRUIT),
+    ("trace", TRACE_READOUT),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -81,7 +83,7 @@ impl Fabric {
     }
 
     pub fn new(cfg: &Config, flags: u32) -> Result<Self> {
-        if flags == 0 || flags >= RETRIEVAL {
+        if flags == 0 || flags & !(255 | TRACE_READOUT) != 0 {
             return Err("invalid SESF pathway flags".into());
         }
         let mut weights = Vec::new();
@@ -101,14 +103,18 @@ impl Fabric {
         if flags & LINK != 0 {
             weights.resize(weights.len() + CHANNELS * cfg.groups, 0.);
         }
-        if flags & ELECTRIC != 0 && flags & CONSOLIDATE != 0 {
-            return Err("choose electric or consolidate".into());
+        if (flags & (ELECTRIC | CONSOLIDATE | TRACE_READOUT)).count_ones() > 1 {
+            return Err("choose electric, consolidate or trace".into());
         }
         let composition_offset = weights.len();
         if flags & CONSOLIDATE != 0 {
             for _ in 0..cfg.width {
                 weights.extend_from_slice(&super::consolidation::INITIAL);
             }
+        }
+        if flags & TRACE_READOUT != 0 {
+            // Direct linear access to the existing traces; initially identical to electric.
+            weights.resize(weights.len() + 2 * cfg.width, 0.);
         }
         Ok(Self {
             flags,
@@ -142,13 +148,22 @@ impl Fabric {
         self.flags & LINK != 0
     }
     pub fn enhanced(&self) -> bool {
-        self.flags & (ELECTRIC | CONSOLIDATE) != 0
+        self.flags & (ELECTRIC | CONSOLIDATE | TRACE_READOUT) != 0
     }
     pub fn consolidates(&self) -> bool {
         self.flags & CONSOLIDATE != 0
     }
     pub fn recruits(&self) -> bool {
         self.flags & RECRUIT != 0
+    }
+    pub fn trace_readout(&self) -> bool {
+        self.flags & TRACE_READOUT != 0
+    }
+    pub fn trace_weights(&self, j: usize) -> &[f32] {
+        &self.weights[self.composition_offset + 2 * j..][..2]
+    }
+    pub fn trace_gradient<'a>(&self, j: usize, d: &'a mut [f32]) -> &'a mut [f32] {
+        &mut d[self.composition_offset + 2 * j..][..2]
     }
     pub fn composition(&self, j: usize) -> &[f32] {
         &self.weights[self.composition_offset + 10 * j..][..10]

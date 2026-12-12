@@ -291,6 +291,24 @@ impl Model {
         Ok(Self { config, trained_bytes: 0, route_every: None, router, bias: [0.0; VOCAB], groups, memory: None, fabric: Default::default() })
     }
 
+    /// Initialize diverse retention horizons before training. Uses the same
+    /// parameter layout and update equations as the reference architecture.
+    pub fn initialize_temporal_bands(&mut self) -> Result<()> {
+        if self.trained_bytes != 0 {
+            return Err("temporal initialization requires an untrained model".into());
+        }
+        let chemical = [2.0_f32, 8.0, 16.0, 32.0];
+        let protein = [16.0_f32, 64.0, 128.0, 256.0];
+        for group in &mut self.groups {
+            for j in 0..self.config.width {
+                let band = j % 4;
+                group.chemical_decay[j] = (chemical[band] - 1.0).ln();
+                group.protein_decay[j] = (protein[band] - 1.0).ln();
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut source = format::open(path)?;
         let mut groups = Vec::with_capacity(source.config.groups);
@@ -388,6 +406,9 @@ impl Model {
         if input as usize >= INPUTS || session.v.len() != self.config.groups * self.config.width
             || session.bus.len() != self.config.width {
             return Err("invalid online input or session dimensions".into());
+        }
+        if self.fabric.trace_readout() && update == OnlineUpdate::All {
+            return Err("trace pathway requires backpropagation for full adaptation; use readout-only or bias-only".into());
         }
         let count = self.trained_bytes.checked_add(1).ok_or("training byte count overflow")?;
         session.enable_plasticity();
@@ -968,8 +989,15 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 let rc = sigmoid(b.chemical_decay[j]);
                 let rp = sigmoid(b.protein_decay[j]);
                 let c = rc * old_c + (1.0 - rc) * new_v;
-                if fabric.enhanced(){session.fabric.readout[j]=(consolidation::SCALE*new_v).tanh();}
-                (rc,rp,c,rp*old_p+(1.-rp)*c)
+                let p = rp * old_p + (1. - rp) * c;
+                if fabric.trace_readout() {
+                    let w = fabric.trace_weights(j);
+                    session.fabric.readout[j] =
+                        (consolidation::SCALE * (new_v + w[0] * c + w[1] * p)).tanh();
+                } else if fabric.enhanced() {
+                    session.fabric.readout[j] = (consolidation::SCALE * new_v).tanh();
+                }
+                (rc, rp, c, p)
             };
             session.v[i] = new_v;
             session.c[i] = new_c;
