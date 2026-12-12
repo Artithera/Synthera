@@ -13,6 +13,8 @@ const MAGIC_V4: &[u8; 8] = b"SYNTHR04";
 const MAGIC_V5: &[u8; 8] = b"SYNTHR05";
 const MAGIC_V6: &[u8; 8] = b"SYNTHR06";
 const MAGIC_V7: &[u8; 8] = b"SYNTHR07";
+#[path="substrate/checkpoint.rs"]
+mod substrate;
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
@@ -214,6 +216,10 @@ fn read_group_arrays<const N: usize>(
 
 pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     model.config.validate()?;
+    publish(path,|writer| save_weights(model,writer))
+}
+
+fn publish(path:&Path, write:impl FnOnce(&mut HashedWriter<BufWriter<&mut File>>)->Result<()>)->Result<()> {
     if path.exists() { return Err("refusing to overwrite an existing model file".into()); }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() { fs::create_dir_all(parent)?; }
@@ -223,6 +229,20 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         {
             let mut writer = HashedWriter::new(BufWriter::new(&mut file));
+            write(&mut writer)?;
+            writer.writer.write_all(&writer.checksum.to_le_bytes())?;
+            writer.writer.flush()?;
+        }
+        file.sync_all()?;
+        fs::hard_link(&tmp, path)?;
+        Ok(())
+    })();
+    drop(file);
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+fn save_weights(model:&Model, writer:&mut HashedWriter<BufWriter<&mut File>>)->Result<()> {
             if model.development().is_some() {
                 writer.put(MAGIC_V7)?;
                 writer.u32(7)?;
@@ -266,17 +286,7 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
             for group in &model.groups {
                 for array in group.arrays() { writer.floats(array)?; }
             }
-            let checksum = writer.checksum;
-            writer.writer.write_all(&checksum.to_le_bytes())?;
-            writer.writer.flush()?;
-        }
-        file.sync_all()?;
-        fs::hard_link(&tmp, path)?;
-        Ok(())
-    })();
-    drop(file);
-    let _ = fs::remove_file(tmp);
-    result
+    Ok(())
 }
 
 

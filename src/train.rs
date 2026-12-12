@@ -1055,6 +1055,36 @@ fn independent_window(model: &Model, bytes: &[u8], credit: usize) -> Result<Vec<
     })
 }
 
+/// Matched short episode baseline for the continuous fabric experiments.
+/// Each episode has a fresh session and exactly one ordinary SGD update.
+#[derive(Default)]
+pub struct EpisodeTrainer {
+    workspace: Workspace,
+}
+impl EpisodeTrainer {
+    pub fn train(&mut self, model:&mut Model, bytes:&[u8], rate:f32)->Result<()> {
+        if bytes.is_empty() || bytes.len()>256 || !(0.0..=1.0).contains(&rate) || rate==0.
+            || model.config.groups>256 || model.has_memory() || model.pathways()!="electric" {
+            return Err("matched baseline requires electric SESF, at most 256 groups and 1 to 256 bytes".into());
+        }
+        let count=model.trained_bytes.checked_add(bytes.len() as u64).ok_or("episode exposure overflow")?;
+        let mut session=model.session();
+        let mut input=START;
+        let mut window=Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            let trace=model.trace(&mut session,input,byte);
+            session.observe(&trace.probabilities,byte);
+            input=byte.into();
+            window.push(trace);
+        }
+        self.workspace.groups.retain(|g|g.gate.len()==model.config.width);
+        update_objective::<true,{usize::MAX}>(model,&window,rate,None,&mut self.workspace)
+            .ok_or("invalid episode gradient")?;
+        model.trained_bytes=count;
+        Ok(())
+    }
+}
+
 // Each stream owns a contiguous disjoint file range, its reader and session.
 // Only the credit window is buffered. No hidden state is shared between lanes.
 struct StreamLane {
