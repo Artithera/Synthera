@@ -22,6 +22,18 @@ const ARMS: [&str; 17] = [
     "consolidate-one",
 ];
 const SEEDS: [u64; 3] = [73, 101, 199];
+// Cross the readout and recruitment controls under the same optimizer.
+const STUDY: [&str; 9] = [
+    "standard",
+    "memory",
+    "momentum",
+    "electric-momentum",
+    "consolidate-momentum",
+    "electric-recruit-momentum",
+    "intrinsic-momentum",
+    "electric-one-momentum",
+    "consolidate-one-momentum",
+];
 const HEADER:&str="arm,seed,comparison,trained_bytes,budget_ms,clock,train_seconds,train_cpu_seconds,train_bytes_per_s,bpb,bigram_bpb,accuracy,validation_seconds,validation_cpu_seconds,validation_bytes_per_s,first_prediction_us,routes,retrievals,historical_correct,historical_questions,historical_pairs,historical_total,historical_margin,binding,revision,order,causal,transfer,retention,paired_wins,valid_utf8,samples,repeat8_fraction,copied32,load_ms,generation_bytes_per_s,generation_cpu_seconds,peak_process_bytes,first_bigram_hit_ms,groups_per_byte";
 const VALID: usize = 4096;
 
@@ -29,14 +41,20 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if args.len() == 7 {
         let arm = args[5].as_str();
         let seed = args[6].parse()?;
-        if !ARMS.contains(&arm) || !SEEDS.contains(&seed) {
+        if !(ARMS.contains(&arm) || STUDY.contains(&arm)) || !SEEDS.contains(&seed) {
             return Err("unknown comparison".into());
         }
         return worker(&args[..5], arm, seed);
     }
-    if !matches!(args.len(), 3 | 5) {
-        return Err("compare TRAIN VALID NEW_DIRECTORY [train_KiB budget_ms]".into());
-    }
+    let (args, arms) = match args {
+        [a @ .., study] if a.len() == 5 && study == "intrinsic" => (a, &STUDY[..]),
+        a if matches!(a.len(), 3 | 5) => (a, &ARMS[..]),
+        _ => {
+            return Err(
+                "compare TRAIN VALID NEW_DIRECTORY [train_KiB budget_ms [intrinsic]]".into(),
+            )
+        }
+    };
     let mut args = args.to_vec();
     if args.len() == 3 {
         args.extend(["32".into(), "300".into()]);
@@ -74,9 +92,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let exe = env::current_exe()?;
     let start = Instant::now();
     for (index, seed) in SEEDS.into_iter().enumerate() {
-        for i in 0..ARMS.len() {
+        for i in 0..arms.len() {
             budget(start, 600)?;
-            let arm = ARMS[(i + index * 4) % ARMS.len()];
+            let arm = arms[(i + index * 4) % arms.len()];
             let status = Command::new(&exe)
                 .arg("compare")
                 .args(&args)
@@ -132,7 +150,8 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     benchmark_passages::reject_shared_passages(&train_path, &valid_path)?;
     let dir = root.join(format!("{arm}-{seed}"));
     fs::create_dir(&dir)?;
-    let active = if matches!(arm, "one" | "consolidate-one") {
+    let variant = arm.strip_suffix("-momentum").unwrap_or(arm);
+    let active = if variant == "one" || variant.ends_with("-one") {
         1
     } else {
         2
@@ -144,9 +163,11 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
         ..Config::default()
     })?;
     model.set_routing_interval(1)?;
-    match arm {
+    match variant {
         "scales" | "context" | "relay" | "refresh" | "selective" | "electric" | "consolidate"
-        | "recruit" => model.enable_pathways(arm)?,
+        | "recruit" => model.enable_pathways(variant)?,
+        "electric-one" => model.enable_pathways("electric")?,
+        "electric-recruit" => model.enable_pathways("electric,recruit")?,
         "intrinsic" => model.enable_pathways("consolidate,recruit")?,
         "consolidate-one" => model.enable_pathways("consolidate")?,
         "memory" => model.enable_memory(),
@@ -155,7 +176,7 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     let learning = train::Learning {
         credit: if arm == "credit64" { 64 } else { 128 },
         auxiliary: if arm == "auxiliary" { 0.3 } else { 0. },
-        momentum: arm == "momentum",
+        momentum: arm == "momentum" || arm.ends_with("-momentum"),
     };
     let mut selected = None;
     let start = Instant::now();
