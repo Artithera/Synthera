@@ -162,6 +162,8 @@ Use `--pathways consolidate,recruit --optimizer momentum --memory off` to train 
 
 ## Compare models
 
+The [capacity study](docs/SESF_CAPACITY.md) tests larger stored models at a short training time target rather than restricting total parameter count. It also compares ordinary momentum with event based sparse group momentum.
+
 Use the same data, seed, hardware, prompts and input order. Change one variable. Record CPU time and wall time separately. Measure peak RAM in separate processes, warm the binaries before timing and alternate execution order. Reserve fresh test data for the final decision.
 
 ```bash

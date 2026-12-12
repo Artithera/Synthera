@@ -17,3 +17,5 @@
 - Never claim a research hypothesis (sparse recurrence, byte diversity, biological analogy) is a validated advantage without matched benchmarks.
 
 - Prioritize end to end language generation and measurable intelligence. Use `docs/LANGUAGE_MILESTONE.md` as the advancement criteria. Integrate validated mechanisms into the production engine when supported by controlled comparisons; do not substitute isolated probes for language capability.
+
+- Optimize intelligence per unit of computation, not model file size or total parameter count. Do not impose an arbitrary one million parameter research limit. Vary stored capacity independently of active computation; report actual training time, active parameters, peak RAM/VRAM and quality. Existing implementation safety bounds remain until justified changes. Prefer short local opt-in studies; do not start expensive training or repeated Actions runs without explicit approval. Early results establish initial learning efficiency, not ultimate capability.

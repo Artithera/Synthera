@@ -53,6 +53,27 @@ const MESH_STUDY: [&str; 8] = [
     "electric-momentum",
     "mesh-momentum",
 ];
+// Capacity is varied independently of active width. All but the dense
+// optimizer reference use the same event based group momentum.
+const CAPACITY: [&str; 5] = [
+    "capacity-8x32-dense",
+    "capacity-8x32",
+    "capacity-256x32",
+    "capacity-8x128",
+    "capacity-256x128",
+];
+
+fn capacity_shape(arm: &str) -> Option<(usize, usize, bool)> {
+    match arm {
+        "capacity-8x32-dense" => Some((8, 32, false)),
+        "capacity-8x32" => Some((8, 32, true)),
+        "capacity-256x32" => Some((256, 32, true)),
+        "capacity-8x128" => Some((8, 128, true)),
+        "capacity-256x128" => Some((256, 128, true)),
+        _ => None,
+    }
+}
+
 const HEADER:&str="arm,seed,comparison,trained_bytes,budget_ms,clock,train_seconds,train_cpu_seconds,train_bytes_per_s,bpb,bigram_bpb,accuracy,validation_seconds,validation_cpu_seconds,validation_bytes_per_s,first_prediction_us,routes,retrievals,historical_correct,historical_questions,historical_pairs,historical_total,historical_margin,binding,revision,order,causal,transfer,retention,paired_wins,valid_utf8,samples,repeat8_fraction,copied32,load_ms,generation_bytes_per_s,generation_cpu_seconds,peak_process_bytes,first_bigram_hit_ms,groups_per_byte";
 const VALID: usize = 4096;
 
@@ -60,7 +81,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if args.len() == 7 {
         let arm = args[5].as_str();
         let seed = args[6].parse()?;
-        if !(ARMS.contains(&arm) || STUDY.contains(&arm) || TRACE_STUDY.contains(&arm) || MESH_STUDY.contains(&arm)) || !SEEDS.contains(&seed) {
+        if !(ARMS.contains(&arm) || STUDY.contains(&arm) || TRACE_STUDY.contains(&arm) || MESH_STUDY.contains(&arm) || CAPACITY.contains(&arm)) || !SEEDS.contains(&seed) {
             return Err("unknown comparison".into());
         }
         return worker(&args[..5], arm, seed);
@@ -69,10 +90,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         [a @ .., study] if a.len() == 5 && study == "intrinsic" => (a, &STUDY[..]),
         [a @ .., study] if a.len() == 5 && study == "trace" => (a, &TRACE_STUDY[..]),
         [a @ .., study] if a.len() == 5 && study == "mesh" => (a, &MESH_STUDY[..]),
+        [a @ .., study] if a.len() == 5 && study == "capacity" => (a, &CAPACITY[..]),
         a if matches!(a.len(), 3 | 5) => (a, &ARMS[..]),
         _ => {
             return Err(
-                "compare TRAIN VALID NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh]]".into(),
+                "compare TRAIN VALID NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]".into(),
             )
         }
     };
@@ -110,6 +132,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     }
     let mut summary = File::create(out.join("results.csv"))?;
     writeln!(summary, "{HEADER}")?;
+    let mut capacity_rows = if arms == &CAPACITY[..] {
+        let mut out = File::create(out.join("capacity.csv"))?;
+        writeln!(out, "arm,seed,groups,width,stored_parameters,active_group_parameters,router_parameters,training_peak_process_bytes,stop_reason,actual_train_ms,clock")?;
+        Some(out)
+    } else { None };
     let exe = env::current_exe()?;
     let start = Instant::now();
     for (index, seed) in SEEDS.into_iter().enumerate() {
@@ -128,6 +155,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             let rows = fs::read_to_string(out.join(format!("{arm}-{seed}/rows.csv")))?;
             write!(summary, "{rows}")?;
             summary.flush()?;
+            if let Some(output) = &mut capacity_rows {
+                write!(output, "{}", fs::read_to_string(out.join(format!("{arm}-{seed}/capacity.csv")))?)?;
+                output.flush()?;
+            }
             println!("{arm} seed {seed} complete");
         }
     }
@@ -176,7 +207,8 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     let dir = root.join(format!("{arm}-{seed}"));
     fs::create_dir(&dir)?;
     let variant = arm.strip_suffix("-momentum").unwrap_or(arm);
-    let active = if variant == "one" || variant.ends_with("-one") {
+    let capacity = capacity_shape(arm);
+    let active = if capacity.is_some() || variant == "one" || variant.ends_with("-one") {
         1
     } else {
         2
@@ -185,10 +217,12 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
         seed,
         active,
         chunk: 64,
-        ..Config::default()
+        groups: capacity.map_or(Config::default().groups, |v| v.0),
+        width: capacity.map_or(Config::default().width, |v| v.1),
     })?;
     model.set_routing_interval(1)?;
     match variant {
+        _ if capacity.is_some() => model.enable_pathways("electric")?,
         "scales" | "context" | "relay" | "refresh" | "selective" | "electric" | "consolidate"
         | "recruit" => model.enable_pathways(variant)?,
         "electric-one" | "electric-bands-one" | "electric-long-one" => model.enable_pathways("electric")?,
@@ -206,7 +240,7 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     let learning = train::Learning {
         credit: if arm == "credit64" { 64 } else if variant.contains("-long-") { 256 } else { 128 },
         auxiliary: if arm == "auxiliary" { 0.3 } else { 0. },
-        momentum: arm == "momentum" || arm.ends_with("-momentum"),
+        momentum: capacity.is_some() || arm == "momentum" || arm.ends_with("-momentum"),
     };
     let mut selected = None;
     let start = Instant::now();
@@ -219,13 +253,8 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     };
     // Stop the selection clock at completed optimizer boundaries. No validation
     // labels or scores are available to the training callback.
-    train::train_observed(
-        &mut model,
-        &train_path,
-        1,
-        0.04,
-        learning,
-        |current, event| {
+    let mut stopped = false;
+    let mut observe = |current: &Model, event: TrainingEvent| -> Result<()> {
             budget(start, 60)?;
             if matches!(event, TrainingEvent::Progress(_)) {
                 let wall = start.elapsed();
@@ -233,7 +262,14 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
                 if cpu0.is_some() && cpu.is_none() {
                     return Err("CPU timer unavailable".into());
                 }
-                if cpu.unwrap_or(wall) <= cap {
+                if capacity.is_some() {
+                    // No model clones in capacity runs. Stop at the first
+                    // complete 1 KiB optimizer boundary at/above the target.
+                    if cpu.unwrap_or(wall) >= cap {
+                        stopped = true;
+                        return Err("capacity time target reached".into());
+                    }
+                } else if cpu.unwrap_or(wall) <= cap {
                     selected = Some(Snapshot {
                         model: current.clone(),
                         wall,
@@ -242,21 +278,40 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
                 }
             }
             Ok(())
-        },
-    )?;
+    };
+    let result = if capacity.is_some_and(|v| v.2) {
+        train::train_observed_sparse_momentum(&mut model, &train_path, 1, 0.04, learning, &mut observe)
+    } else {
+        train::train_observed(&mut model, &train_path, 1, 0.04, learning, &mut observe)
+    };
+    if !stopped { result?; }
     let full = Snapshot {
         model,
         wall: start.elapsed(),
         cpu: elapsed(),
     };
-    let selected = selected.ok_or("time cap too short for first 1 KiB")?;
-    if selected.model.trained_bytes == full.model.trained_bytes {
-        return Err("increase training data or reduce time cap for a distinct comparison".into());
-    }
+    let snapshots = if capacity.is_some() {
+        let cfg = &full.model.config;
+        let clock = if full.cpu.is_some() { "cpu" } else { "wall" };
+        let peak = train::estimated_peak_rss_bytes().map(|v| v.to_string()).unwrap_or_default();
+        let reason = if stopped { "time_target" } else { "corpus_end" };
+        let mut info = File::create(dir.join("capacity.csv"))?;
+        writeln!(info, "{arm},{seed},{},{},{},{},{},{peak},{reason},{:.3},{clock}",
+            cfg.groups, cfg.width, full.model.parameter_count(),
+            cfg.active * cfg.width * 521, cfg.groups * 257,
+            full.cpu.unwrap_or(full.wall).as_secs_f64() * 1000.0)?;
+        vec![("capacity", full)]
+    } else {
+        let selected = selected.ok_or("time cap too short for first 1 KiB")?;
+        if selected.model.trained_bytes == full.model.trained_bytes {
+            return Err("increase training data or reduce time cap for a distinct comparison".into());
+        }
+        vec![("budget", selected), ("exposure", full)]
+    };
     let mut rows = File::create(dir.join("rows.csv"))?;
     let mut first_hit = String::new();
     let reference = bigram(&train, &valid);
-    for (mode, snap) in [("budget", selected), ("exposure", full)] {
+    for (mode, snap) in snapshots {
         let model = snap.model;
         let seen = &train[..model.trained_bytes as usize];
         let matched_bigram = bigram(seen, &valid);

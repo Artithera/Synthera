@@ -210,6 +210,8 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
 struct Workspace {
     groups: Vec<Group>,
     velocity: Vec<f32>,
+    sparse_momentum: bool,
+    group_velocity: Vec<Option<Group>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -460,12 +462,26 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     apply(&mut model.bias, Some(&gb));
     for (g, gradient) in gg.into_iter().enumerate() {
         if let Some(mut gradient) = gradient {
-            for (weights, dw) in model.groups[g].arrays_mut().into_iter().zip(gradient.arrays_mut()) {
-                apply(weights, Some(dw));
-                dw.fill(0.);
+            if work.sparse_momentum {
+                // Momentum advances on this group's optimizer events only.
+                // Inactive groups neither allocate velocity nor drift.
+                let velocity = work.group_velocity[g].get_or_insert_with(|| Group::zero(width));
+                for ((weights, dw), velocity) in model.groups[g].arrays_mut().into_iter()
+                    .zip(gradient.arrays_mut()).zip(velocity.arrays_mut()) {
+                    for ((w, d), v) in weights.iter_mut().zip(dw.iter_mut()).zip(velocity) {
+                        *v = 0.9 * *v + eta * *d;
+                        *w -= *v;
+                        *d = 0.;
+                    }
+                }
+            } else {
+                for (weights, dw) in model.groups[g].arrays_mut().into_iter().zip(gradient.arrays_mut()) {
+                    apply(weights, Some(dw));
+                    dw.fill(0.);
+                }
             }
             work.groups.push(gradient);
-        } else {
+        } else if !work.sparse_momentum {
             for weights in model.groups[g].arrays_mut() { apply(weights, None); }
         }
     }
@@ -531,6 +547,26 @@ pub fn train_configured(
 pub fn train_observed(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
     learning: Learning,
+    on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    train_observed_impl(model, path, epochs, lr, learning, false, on_event)
+}
+
+/// Experimental event based group momentum. Shared parameters retain ordinary
+/// momentum, while idle groups keep weights and velocity unchanged. This is
+/// a different optimizer, not a numerically equivalent dense implementation.
+pub fn train_observed_sparse_momentum(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning,
+    on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    if !learning.momentum { return Err("sparse momentum requires momentum".into()); }
+    train_observed_impl(model, path, epochs, lr, learning, true, on_event)
+}
+
+fn train_observed_impl(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning, sparse_momentum: bool,
     mut on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     let Learning{credit:credit_window,auxiliary:future_word_weight,momentum}=learning;
@@ -567,7 +603,13 @@ pub fn train_observed(
             model.config.groups, model.config.width, model.config.seed, future_word_weight));
         let mut work = Workspace::default();
         if momentum {
-            work.velocity.resize(model.parameter_count()+auxiliary.as_ref().map_or(0, |h|h.weights.len()),0.);
+            work.sparse_momentum = sparse_momentum;
+            let mut count = model.parameter_count();
+            if sparse_momentum {
+                count -= model.config.groups * Group::floats(model.config.width);
+                work.group_velocity.resize_with(model.config.groups, || None);
+            }
+            work.velocity.resize(count + auxiliary.as_ref().map_or(0, |h|h.weights.len()), 0.);
         }
 
         let snapshot = |file_index: usize, file: &Path, file_done: u64,
@@ -1026,5 +1068,41 @@ mod mesh_learning_tests {
             nonzero += usize::from(gradient.abs() > 0.0001);
         }
         assert!(nonzero > 0);
+    }
+}
+
+#[cfg(test)]
+mod sparse_momentum_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_momentum_matches_dense_for_one_group() {
+        let cfg = crate::model::Config { groups: 1, active: 1, width: 4, chunk: 8, seed: 73 };
+        let mut dense = Model::new(cfg).unwrap();
+        let mut sparse = dense.clone();
+        let mut a = Workspace::default();
+        a.velocity.resize(dense.parameter_count(), 0.0);
+        let mut b = Workspace::default();
+        b.sparse_momentum = true;
+        b.group_velocity.push(None);
+        b.velocity.resize(sparse.parameter_count() - Group::floats(4), 0.0);
+        for _ in 0..3 {
+            let trace = |m: &Model| {
+                let mut session = m.session();
+                let mut input = START;
+                b"abaccaba".iter().map(|&byte| {
+                    let t = m.trace(&mut session, input, byte);
+                    input = u16::from(byte);
+                    t
+                }).collect::<Vec<_>>()
+            };
+            let da = trace(&dense);
+            let db = trace(&sparse);
+            update_objective::<true, {usize::MAX}>(&mut dense, &da, 0.04, None, &mut a);
+            update_objective::<true, {usize::MAX}>(&mut sparse, &db, 0.04, None, &mut b);
+            assert_eq!(dense.bias, sparse.bias);
+            assert_eq!(dense.router, sparse.router);
+            assert_eq!(dense.groups[0].arrays(), sparse.groups[0].arrays());
+        }
     }
 }
