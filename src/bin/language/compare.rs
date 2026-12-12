@@ -131,6 +131,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             println!("{arm} seed {seed} complete");
         }
     }
+    drop(summary);
+    // Run statistical controls in the parent, after all neural workers exit.
+    // Their allocations and time never enter a neural worker measurement.
+    ngram::report(&out)?;
     Ok(())
 }
 

@@ -14,6 +14,8 @@ mod curriculum;
 mod reasoning;
 #[path = "language/compare.rs"]
 mod compare;
+#[path = "language/ngram.rs"]
+mod ngram;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",

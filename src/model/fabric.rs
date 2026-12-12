@@ -533,6 +533,26 @@ mod tests {
     }
 
     #[test]
+    fn rewiring_changes_only_weak_edges_and_resets_their_momentum() {
+        let cfg = Config { groups: 2, active: 1, width: 8, chunk: 1, seed: 73 };
+        let mut f = Fabric::parse(&cfg, "electric,mesh,rewire").unwrap();
+        let old = f.weights.clone();
+        let mut momentum = vec![0.1; f.weights.len()];
+        f.rewire(&cfg, 4095, &mut momentum);
+        assert_eq!(f.weights, old);
+        f.rewire(&cfg, 4096, &mut momentum);
+        assert_ne!(f.weights, old);
+        f.validate_sources(&cfg).unwrap();
+        let changed = f.weights[f.source_offset..].iter().zip(&old[f.source_offset..])
+            .filter(|(a, b)| a != b).count();
+        assert_eq!(changed, cfg.groups);
+        assert_eq!(momentum.iter().filter(|&&x| x == 0.0).count(), cfg.groups);
+        let mut invalid = f.clone();
+        invalid.weights[f.source_offset] = cfg.width as f32;
+        assert!(invalid.validate_sources(&cfg).is_err());
+    }
+
+    #[test]
     fn shared_state_adjoint_matches_numerical_derivative() {
         let cfg = Config {
             groups: 1,
