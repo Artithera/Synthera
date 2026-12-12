@@ -62,14 +62,20 @@ pub struct Architecture {
     pub relational:bool,
     pub hierarchical:bool,
     pub gradual_growth:bool,
+    pub binding:bool,
+    pub factorized:bool,
+    pub balanced:bool,
+    pub mature_growth:bool,
 }
 impl Architecture {
     pub(crate) fn bits(self)->u32{
         u32::from(self.relational)|u32::from(self.hierarchical)<<1|u32::from(self.gradual_growth)<<2
+            |u32::from(self.binding)<<3|u32::from(self.factorized)<<4|u32::from(self.balanced)<<5|u32::from(self.mature_growth)<<6
     }
     pub(crate) fn from_bits(bits:u32)->Result<Self>{
-        if bits>7{return Err("unknown substrate architecture flags".into());}
-        Ok(Self{relational:bits&1!=0,hierarchical:bits&2!=0,gradual_growth:bits&4!=0})
+        if bits>127{return Err("unknown substrate architecture flags".into());}
+        Ok(Self{relational:bits&1!=0,hierarchical:bits&2!=0,gradual_growth:bits&4!=0,
+            binding:bits&8!=0,factorized:bits&16!=0,balanced:bits&32!=0,mature_growth:bits&64!=0})
     }
 }
 
@@ -151,6 +157,9 @@ pub struct FabricState<const W:usize> {
     selected: Option<usize>,
     previous:[f32;W],
     has_previous:bool,
+    // Fast associative synapses are session activity, not stored weights.
+    binding:Vec<f32>,
+    route_visits:Vec<u32>,
 }
 impl<const W:usize> FabricState<W> {
     pub fn representation(&self) -> &[f32; W] {
@@ -169,6 +178,8 @@ impl<const W:usize> FabricState<W> {
         self.selected = None;
         self.previous=[0.;W];
         self.has_previous=false;
+        self.binding.fill(0.);
+        self.route_visits.fill(0);
     }
     pub fn reset(&mut self) {
         if self.dirty.is_empty(){
@@ -199,6 +210,11 @@ fn dot<const W:usize>(a: &[f32], b: &[f32; W]) -> f32 {
 }
 fn project<const W:usize>(w: &[f32], x: &[f32; W]) -> [f32; W] {
     std::array::from_fn(|j| dot(&w[j * W..][..W], x).tanh())
+}
+const RANK:usize=4;
+fn factor_project<const W:usize>(w:&[f32],x:&[f32;W])->[f32;W]{
+    let z:[f32;RANK]=std::array::from_fn(|r|dot(&w[r*W..][..W],x));
+    std::array::from_fn(|j|(0..RANK).map(|r|w[RANK*W+j*RANK+r]*z[r]).sum())
 }
 fn local_at<const W:usize>(group: usize) -> usize {
     Layout::<W>::BASE + group * Layout::<W>::LOCAL
@@ -241,8 +257,15 @@ impl<const W:usize> Fabric<W> {
         }
         weights[Layout::<W>::BIAS..Layout::<W>::VECTOR].fill(0.);
         for block in weights[Layout::<W>::BASE..].chunks_exact_mut(Layout::<W>::LOCAL) {
+            if architecture.factorized{
+                // Each dense matrix reserves its legacy span for checkpoint
+                // compatibility. Only the first 2*W*RANK coefficients are used.
+                for matrix in block[..2*W*W].chunks_exact_mut(W*W){
+                    matrix[2*W*RANK..].fill(0.);
+                }
+            }
             for j in 0..W {
-                block[j * W + j] += 0.5;
+                if !architecture.factorized{block[j * W + j] += 0.5;}
                 block[Layout::<W>::KEY + W + j] = -1.0;
                 block[Layout::<W>::KEY + 3 * W + j] = 0.4;
                 block[Layout::<W>::KEY + 4 * W + j] = -3.0;
@@ -284,6 +307,12 @@ impl<const W:usize> Fabric<W> {
     pub fn parameter_count(&self) -> usize {
         self.weights.len()
     }
+    pub fn effective_parameter_count(&self)->usize{
+        self.weights.len()-if self.architecture.factorized{self.config.populations*(2*W*W-4*W*RANK)}else{0}
+    }
+    pub fn recurrent_projection_parameters(&self)->usize{
+        if self.architecture.factorized{4*W*RANK}else{2*W*W}
+    }
     pub fn state(&self) -> FabricState<W> {
         FabricState {
             traces: vec![Traces::<W>::default(); self.config.populations],
@@ -294,6 +323,8 @@ impl<const W:usize> Fabric<W> {
             selected: None,
             previous:[0.;W],
             has_previous:false,
+            binding:if self.architecture.binding{vec![0.;W*W]}else{Vec::new()},
+            route_visits:if self.architecture.balanced{vec![0;self.config.populations]}else{Vec::new()},
         }
     }
     fn encode(&self, s: Signal) -> [f32; W] {
@@ -306,7 +337,9 @@ impl<const W:usize> Fabric<W> {
         }
     }
     fn check(&self, state: &FabricState<W>) -> Result<()> {
-        if state.traces.len() != self.config.populations {
+        if state.traces.len() != self.config.populations
+            ||state.binding.len()!=if self.architecture.binding{W*W}else{0}
+            ||state.route_visits.len()!=if self.architecture.balanced{self.config.populations}else{0} {
             return Err("state size mismatch".into());
         }
         Ok(())
@@ -397,7 +430,21 @@ impl<const W:usize> Fabric<W> {
         let previous=state.previous;
         // Causal difference and product features; the learned local/context
         // projections combine them with retained neural activity.
-        let context=if related{std::array::from_fn(|j|prior[j]+0.5*(u[j]-previous[j]))}else{prior};
+        let mut context=if related{std::array::from_fn(|j|prior[j]+0.5*(u[j]-previous[j]))}else{prior};
+        if self.architecture.binding && input!=Signal::Start{
+            // Query before writing the transition. A decayed delta rule binds
+            // distributed activity without retaining tokens or positions.
+            for (j,row) in state.binding.chunks_exact(W).enumerate(){
+                context[j]+=0.5*dot(row,&u).tanh();
+            }
+            if state.has_previous{
+                let eta=0.5/(dot(&previous,&previous)+0.05);
+                for(j,row)in state.binding.chunks_exact_mut(W).enumerate(){
+                    let error=u[j]-dot(row,&previous);
+                    for(k,w)in row.iter_mut().enumerate(){*w=(0.98**w+eta*error*previous[k]).clamp(-4.,4.);}
+                }
+            }
+        }
         let x: [f32; W] = std::array::from_fn(|j| {
             let z=u[j]+0.25*error[j]+0.4*prior[j]+0.15*u[j]*prior[j];
             if related{(z+0.25*(u[j]-previous[j])+0.25*u[j]*previous[j]).tanh()}else{z.tanh()}
@@ -413,13 +460,17 @@ impl<const W:usize> Fabric<W> {
             }
             (leader,(leader+32).min(self.live),Some(leader),0.5*value)
         }else{(0,self.live,None,0.)};
+        let mut priority=f32::NEG_INFINITY;
         for g in begin..end {
             let score = dot(&self.weights[local_at::<W>(g) + Layout::<W>::KEY..][..W], &x);
-            if score > best {
+            let adjusted=if self.architecture.balanced{score-0.08*(1.+state.route_visits[g]as f32).ln()}else{score};
+            if adjusted > priority {
+                priority=adjusted;
                 best = score;
                 group = g;
             }
         }
+        if self.architecture.balanced{state.route_visits[group]=state.route_visits[group].saturating_add(1);}
         let w = &self.weights[local_at::<W>(group)..][..Layout::<W>::LOCAL];
         let old = state.traces[group];
         let gain = sigmoid(if coarse.is_some(){best+coarse_score}else{best});
@@ -428,10 +479,15 @@ impl<const W:usize> Fabric<W> {
         let mut slow = [0.; W];
         let mut new = Traces::<W>::default();
         let mut h = [0.; W];
+        let (left,right)=if self.architecture.factorized{
+            (factor_project(w,&x),factor_project(&w[Layout::<W>::M..],&context))
+        }else{([0.;W],[0.;W])};
         for j in 0..W {
             let k = Layout::<W>::KEY + j;
-            v[j] = (dot(&w[j * W..][..W], &x)
-                + dot(&w[Layout::<W>::M + j * W..][..W], &context)
+            let projected=if self.architecture.factorized{left[j]+right[j]}else{
+                dot(&w[j*W..][..W],&x)+dot(&w[Layout::<W>::M+j*W..][..W],&context)
+            };
+            v[j] = (projected
                 + w[k + 6 * W] * x[j] * old.chemical[j]
                 + 0.2 * old.protein[j])
                 .tanh();
@@ -456,7 +512,7 @@ impl<const W:usize> Fabric<W> {
         state.selected = Some(group);
         state.representation = h;
         state.prediction = forecast;
-        if self.architecture.relational{state.previous=u;state.has_previous=input!=Signal::Start;}
+        if self.architecture.relational||self.architecture.binding{state.previous=u;state.has_previous=input!=Signal::Start;}
         Step {
             input,
             group,

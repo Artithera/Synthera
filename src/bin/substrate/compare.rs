@@ -18,6 +18,7 @@ const CAPACITY_ARMS: [&str; 7] = ["fixed","fixed16","stored1024","all64","all256
 const RELATION_ARMS:[&str;9]=["adaptive","fixed","combined","relational","relation-smooth","relation-forecast","smooth","forecast-sampled","tf2"];
 const WIDTH_ARMS:[&str;5]=["fixed","wide32","wide64","wide128","tf2"];
 const ROUTE_ARMS:[&str;7]=["fixed","all256","all1024","hier256","hier1024","grow-double","grow-gradual"];
+const NEXT_ARMS:[&str;8]=["fixed","relation-forecast","binding","factor32","factor64","hier1024","balanced1024","grow-mature"];
 const EXPOSURE: usize = 16 * 1024;
 const POOL: usize = 128 * 1024;
 const BUDGET: Duration = Duration::from_millis(125);
@@ -58,7 +59,7 @@ impl<const W:usize> FabricCandidate for Run<W>{
     fn keys(&self)->usize{self.net.routing_keys()}
     fn counts(&self,task:&str)->(usize,usize,usize){
         let head=if continuous(task){D*W}else{W+256*(W+1)};
-        (self.net.parameter_count(),2*W*W+7*W+(self.net.routing_keys()-1)*W+W*W+head,self.net.eligible())
+        (self.net.parameter_count(),self.net.recurrent_projection_parameters()+7*W+(self.net.routing_keys()-1)*W+W*W+head,self.net.eligible())
     }
     fn rollout(&self,task:&str,data:&[u8])->Result<[String;2]>{
         let mut fields=[String::new(),String::new()];
@@ -113,23 +114,27 @@ impl Candidate {
         let mut config=Config{seed,..Config::default()};
         let architecture=Architecture{
             relational:matches!(arm,"relational"|"relation-smooth"|"relation-forecast"),
-            hierarchical:matches!(arm,"hier256"|"hier1024"|"grow-double"|"grow-gradual"),
+            hierarchical:matches!(arm,"hier256"|"hier1024"|"grow-double"|"grow-gradual"|"balanced1024"|"grow-mature"),
             gradual_growth:arm=="grow-gradual",
+            binding:arm=="binding",
+            factorized:matches!(arm,"factor32"|"factor64"),
+            balanced:matches!(arm,"balanced1024"|"grow-mature"),
+            mature_growth:arm=="grow-mature",
         };
         match arm{
-            "fixed"|"wide32"|"wide64"|"wide128" => config.growth_window=0,
+            "fixed"|"wide32"|"wide64"|"wide128"|"factor32"|"factor64"|"binding" => config.growth_window=0,
             "fixed16"=>{config.initial=16;config.growth_window=0;}
             "stored1024"=>{config.populations=1024;config.growth_window=0;}
-            "all64"|"all256"|"all1024"|"hier256"|"hier1024"=>{
+            "all64"|"all256"|"all1024"|"hier256"|"hier1024"|"balanced1024"=>{
                 config.populations=match arm{"all64"=>64,"all256"|"hier256"=>256,_=>1024};
                 config.initial=config.populations;config.growth_window=0;
             }
-            "grow-double"|"grow-gradual"=>{config.populations=256;config.growth_window=2048;}
+            "grow-double"|"grow-gradual"|"grow-mature"=>{config.populations=256;config.growth_window=2048;}
             _=>{}
         }
         match arm{
-            "wide32"=>fabric::<32>(arm,config,architecture,credit,horizon),
-            "wide64"=>fabric::<64>(arm,config,architecture,credit,horizon),
+            "wide32"|"factor32"=>fabric::<32>(arm,config,architecture,credit,horizon),
+            "wide64"|"factor64"=>fabric::<64>(arm,config,architecture,credit,horizon),
             "wide128"=>fabric::<128>(arm,config,architecture,credit,horizon),
             _=>fabric::<16>(arm,config,architecture,credit,horizon),
         }
@@ -232,6 +237,7 @@ pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
         "relation"=>(&RELATION_ARMS,&TASKS),
         "width"=>(&WIDTH_ARMS,&TASKS),
         "routing"=>(&ROUTE_ARMS,&TASKS),
+        "next"=>(&NEXT_ARMS,&TASKS),
         _=>return Err("invalid study kind".into()),
     };
     cpu()?;
@@ -317,7 +323,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
     let seed = args[3].parse()?;
     let rate = args[4].parse()?;
     if !TASKS.contains(&task)
-        || !(ARMS.contains(&arm)||RULE_ARMS.contains(&arm)||CAPACITY_ARMS.contains(&arm)||RELATION_ARMS.contains(&arm)||WIDTH_ARMS.contains(&arm)||ROUTE_ARMS.contains(&arm))
+        || !(ARMS.contains(&arm)||RULE_ARMS.contains(&arm)||CAPACITY_ARMS.contains(&arm)||RELATION_ARMS.contains(&arm)||WIDTH_ARMS.contains(&arm)||ROUTE_ARMS.contains(&arm)||NEXT_ARMS.contains(&arm))
         || !SEEDS.contains(&seed)
         || !GRID.contains(&rate)
     {

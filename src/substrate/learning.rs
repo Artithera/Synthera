@@ -83,6 +83,18 @@ fn outer<const W:usize>(grad: &mut [f32], w: &[f32], x: &[f32; W], up: f32, dx: 
     }
 }
 
+fn factor_reverse<const W:usize>(g:&mut[f32],w:&[f32],x:&[f32;W],dy:&[f32;W],dx:&mut[f32;W]){
+    let z:[f32;RANK]=std::array::from_fn(|r|dot(&w[r*W..][..W],x));
+    let mut dz=[0.;RANK];
+    for(j,&d)in dy.iter().enumerate(){
+        for r in 0..RANK{
+            let i=RANK*W+j*RANK+r;
+            g[i]+=d*z[r];dz[r]+=d*w[i];
+        }
+    }
+    for r in 0..RANK{outer(&mut g[r*W..],&w[r*W..],x,dz[r],dx);}
+}
+
 impl<const W:usize> Trainer<W> {
     /// Optional training policy, independent of model storage. Horizon 4
     /// supervises offsets 1, 2 and 4. Horizon 1 preserves ordinary training.
@@ -412,6 +424,7 @@ impl<const W:usize> Trainer<W> {
             let mut gain = 0.;
             let adj = &mut self.adj[slot];
             let block = &mut grad[local_at::<W>(slot)..local_at::<W>(slot + 1)];
+            let mut drives=[0.;W];
             for j in 0..W {
                 let k = at + Layout::<W>::KEY + j;
                 let dz = dh[j] * (1. - t.h[j] * t.h[j]);
@@ -436,15 +449,11 @@ impl<const W:usize> Trainer<W> {
                     adj.chemical[j] = dc * (1. - a);
                 }
                 let drive = signal * (1. - t.v[j] * t.v[j]);
-                let i = at + j * W;
-                outer(&mut block[j * W..], &w[i..], &t.x, drive, &mut dx);
-                outer(
-                    &mut block[j * W + Layout::<W>::M..],
-                    &w[i + Layout::<W>::M..],
-                    &t.context,
-                    drive,
-                    &mut prior,
-                );
+                if net.architecture.factorized{drives[j]=drive;}else{
+                    let i=at+j*W;
+                    outer(&mut block[j*W..],&w[i..],&t.x,drive,&mut dx);
+                    outer(&mut block[j*W+Layout::<W>::M..],&w[i+Layout::<W>::M..],&t.context,drive,&mut prior);
+                }
                 if net.config.retention {
                     block[Layout::<W>::KEY + j + 6 * W] += drive * t.x[j] * t.old.chemical[j];
                     dx[j] += drive * w[k + 6 * W] * t.old.chemical[j];
@@ -452,6 +461,12 @@ impl<const W:usize> Trainer<W> {
                     adj.protein[j] += 0.2 * drive;
                 }
             }
+            if net.architecture.factorized{
+                factor_reverse(block,&w[at..],&t.x,&drives,&mut dx);
+                factor_reverse(&mut block[Layout::<W>::M..],&w[at+Layout::<W>::M..],&t.context,&drives,&mut prior);
+            }
+            // Fast binding activity is deliberately detached from weight
+            // gradients. The recurrent projections learn to use its readout.
             // The winning key learns through gain. Discrete selection is detached.
             outer(
                 &mut block[Layout::<W>::KEY..],
@@ -503,14 +518,14 @@ impl<const W:usize> Fabric<W> {
         }
         if self.live >= self.config.populations
             || self.config.growth_window == 0
-            || self.stage < self.config.growth_window
-            || self.recent >= 0.95 * self.reference
+            || self.stage < self.config.growth_window.saturating_mul(if self.architecture.mature_growth{4}else{1})
+            || self.recent >= (if self.architecture.mature_growth{0.85}else{0.95}) * self.reference
         {
             return;
         }
         // Inherit a trained transformation. Perturb only the competing key
         // so parent and child can specialize on different contexts.
-        let end = (if self.architecture.gradual_growth{self.live+(self.live/4).max(1)}else{self.live*2}).min(self.config.populations);
+        let end = (if self.architecture.mature_growth{self.live+1}else if self.architecture.gradual_growth{self.live+(self.live/4).max(1)}else{self.live*2}).min(self.config.populations);
         let mut rng = Rng::new(self.config.seed ^ self.steps);
         for g in self.live..end {
             let parent = g - self.live;

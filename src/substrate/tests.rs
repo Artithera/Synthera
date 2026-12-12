@@ -472,3 +472,41 @@ fn parallel_readout_matches_serial_and_cpu_partial_batch()->Result<()>{
     }
     Ok(())
 }
+
+#[test]
+fn factorized_projections_have_correct_gradient()->Result<()>{
+    let mut n=Fabric::<32>::with_architecture(Config{initial:1,populations:1,growth_window:0,..Config::default()},
+        Architecture{factorized:true,..Architecture::default()})?;
+    let pairs=episode();let mut l=Trainer::<32>::default();let mut copy=n.clone();
+    l.train(&mut copy,&mut n.state(),&pairs,0.01)?;
+    let score=|n:&Fabric<32>|->Result<f64>{
+        let mut state=n.state();let mut sum=0.;
+        for &(a,b) in &pairs{
+            n.observe(&mut state,a)?;let y=n.encode(b);
+            for j in 0..D{sum+=0.5*f64::from(n.channels(&state)[j]-y[j]).powi(2);}
+            for j in 0..32{sum+=0.5*f64::from(n.config.latent_weight)*f64::from(state.prediction[j]-y[j]).powi(2);}
+        }Ok(sum)
+    };
+    for k in [Layout::<32>::BASE+3,Layout::<32>::BASE+128+3,Layout::<32>::BASE+1024+4]{
+        let old=n.weights[k];let eps=0.003;
+        n.weights[k]=old+eps;let plus=score(&n)?;
+        n.weights[k]=old-eps;let minus=score(&n)?;n.weights[k]=old;
+        let exact=f64::from(l.grad[k]);let numeric=(plus-minus)/f64::from(2.*eps);
+        assert!((numeric-exact).abs()<0.004+0.004*exact.abs(),"{k}: {numeric} vs {exact}");
+    }
+    assert!(n.effective_parameter_count()<n.parameter_count());
+    assert_eq!(n.recurrent_projection_parameters(),512);
+    Ok(())
+}
+#[test]
+fn binding_is_causal_and_resets()->Result<()>{
+    let n=Network::with_architecture(Config::default(),Architecture{binding:true,..Architecture::default()})?;
+    let mut state=n.state();
+    n.observe(&mut state,Signal::Symbol(3))?;
+    assert!(state.binding.iter().all(|&x|x==0.));
+    n.observe(&mut state,Signal::Symbol(4))?;
+    assert!(state.binding.iter().any(|&x|x!=0.));
+    state.reset();
+    assert!(state.binding.iter().all(|&x|x==0.));
+    Ok(())
+}

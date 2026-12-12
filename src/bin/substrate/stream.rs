@@ -88,7 +88,7 @@ fn train_width<const W:usize>(args: &[String]) -> Result<()> {
     let prior=args.get(pos).filter(|s|!s.starts_with("--"));
     if prior.is_some(){pos+=1;}
     let mut flags=BTreeMap::new();
-    let allowed=["--seed","--populations","--eligible","--growth-window","--credit-window","--credit","--horizon","--lr","--reset-shared","--forecast-decode","--encoder-rate","--decoder-rate","--forecast-rate","--recurrent-rate","--router-rate","--width","--relations","--routing","--growth","--smoothing","--forecast-stride"];
+    let allowed=["--seed","--populations","--eligible","--growth-window","--credit-window","--credit","--horizon","--lr","--reset-shared","--forecast-decode","--encoder-rate","--decoder-rate","--forecast-rate","--recurrent-rate","--router-rate","--width","--relations","--routing","--growth","--smoothing","--forecast-stride","--binding","--factorized","--balanced"];
     if (args.len()-pos)%2!=0{return Err("expected option/value pairs".into());}
     for pair in args[pos..].chunks_exact(2){
         let key=pair[0].as_str();
@@ -115,9 +115,13 @@ fn train_width<const W:usize>(args: &[String]) -> Result<()> {
     let architecture=Architecture{
         relational:match get("--relations","off"){"on"=>true,"off"=>false,_=>return Err("relations must be on or off".into())},
         hierarchical:match get("--routing","flat"){"hierarchical"=>true,"flat"=>false,_=>return Err("invalid routing".into())},
-        gradual_growth:match get("--growth","double"){"gradual"=>true,"double"=>false,_=>return Err("invalid growth policy".into())},
+        gradual_growth:match get("--growth","double"){"gradual"=>true,"double"|"mature"=>false,_=>return Err("invalid growth policy".into())},
+        mature_growth:get("--growth","double")=="mature",
+        binding:match get("--binding","off"){"on"=>true,"off"=>false,_=>return Err("invalid binding option".into())},
+        factorized:match get("--factorized","off"){"on"=>true,"off"=>false,_=>return Err("invalid factorization option".into())},
+        balanced:match get("--balanced","off"){"on"=>true,"off"=>false,_=>return Err("invalid balance option".into())},
     };
-    if prior.is_some() && ["--seed","--populations","--eligible","--growth-window","--width","--relations","--routing","--growth"].iter().any(|k|flags.contains_key(*k)){
+    if prior.is_some() && ["--seed","--populations","--eligible","--growth-window","--width","--relations","--routing","--growth","--binding","--factorized","--balanced"].iter().any(|k|flags.contains_key(*k)){
         return Err("resume inherits architecture settings from the checkpoint".into());
     }
     let smoothing:f32=get("--smoothing","0").parse()?;
