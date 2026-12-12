@@ -137,13 +137,13 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="compare") {return compare::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
-        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --curriculum off|mixed");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -193,9 +193,20 @@ fn run(args: &[String]) -> Result<()> {
         _ => return Err("invalid training backend".into()),
     };
     let sequences: usize = get("--sequences","1").parse()?;
-    if !(1..=8).contains(&sequences) || credit_window.saturating_mul(sequences)>4096 {
-        return Err("invalid independent sequence batch size".into());
-    }
+    let sequence_context=get("--sequence-context","reset");
+    let context=match sequence_context.as_str() {
+        "reset"=>train::SequenceContext::Reset, "carry"=>train::SequenceContext::Carry,
+        _=>return Err("invalid sequence context".into()),
+    };
+    let lr_scale=get("--lr-scale","none");
+    let rate_scale=match lr_scale.as_str() {
+        "none"=>train::RateScale::None, "sqrt"=>train::RateScale::Sqrt, "linear"=>train::RateScale::Linear,
+        _=>return Err("invalid learning rate scale".into()),
+    };
+    let options=train::BatchOptions { sequences, context, rate_scale,
+        update_bytes:flags.get("--update-bytes").map(|s|s.parse::<usize>()).transpose()?,
+        reference_bytes:get("--lr-reference-bytes","128").parse()? };
+    let (effective_credit,effective_lr)=options.resolve(credit_window,lr)?;
     let curriculum=get("--curriculum","off");
     if !matches!(optimizer.as_str(),"sgd"|"momentum"|"sparse-momentum") || !matches!(curriculum.as_str(),"off"|"mixed"){
         return Err("invalid optimizer or curriculum".into());
@@ -270,7 +281,7 @@ fn run(args: &[String]) -> Result<()> {
         model.enable_memory();
     }
     let mut report = File::create(out.join("report.txt"))?;
-    writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences}",model.pathways())?;
+    writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences} sequence_context={sequence_context} lr_scale={lr_scale} lr_reference_bytes={} effective_credit={effective_credit} update_bytes={} effective_lr={effective_lr}",model.pathways(),options.reference_bytes,effective_credit*sequences)?;
     let baseline = bigram(&train, &valid);
     if model.has_memory() {
         writeln!(report, "memory_objective=mixture_plus_vocabulary")?;
@@ -288,6 +299,11 @@ fn run(args: &[String]) -> Result<()> {
     report.flush()?;
     let mut csv = File::create(out.join("metrics.csv"))?;
     writeln!(csv, "epoch,trained_bytes,train_bpb,validation_bpb,validation_accuracy,train_bytes_per_second,validation_bytes_per_second,train_seconds,validation_seconds,train_cpu_seconds,validation_cpu_seconds,process_peak_rss_bytes")?;
+    let mut efficiency = File::create(out.join("learning-efficiency.csv"))?;
+    writeln!(efficiency,"epoch,trained_bytes,optimizer_updates,epoch_train_seconds,cumulative_train_seconds,validation_bpb,bpb_improvement,bpb_improvement_per_train_second,effective_lr,update_bytes")?;
+    writeln!(efficiency,"{start_epoch},{},0,0,0,{:.6},0,0,{effective_lr},{}",model.trained_bytes,initial.bits_per_byte(),effective_credit*sequences)?;
+    let mut cumulative_train=0.0f64;
+    let mut cumulative_updates=0u64;
     let mut semantics = File::create(out.join("semantic.csv"))?;
     writeln!(semantics, "epoch,correct,questions,paired_correct,pairs,mean_log_margin")?;
     writeln!(semantics, "{start_epoch},{}", semantic::report(&model))?;
@@ -300,14 +316,22 @@ fn run(args: &[String]) -> Result<()> {
     for epoch in start_epoch + 1..=end_epoch {
         let before = train::process_cpu_time();
         let learning=train::Learning{credit:credit_window, auxiliary:future_word_weight, momentum:optimizer!="sgd"};
+        let train_clock=Instant::now();
+        let mut updates=0;
         let observe = |_: &Model, event: TrainingEvent| -> Result<()> {
             budget(start, seconds)?;
-            if let TrainingEvent::EpochCompleted(s) = event { println!("epoch {epoch}: {}", s.summary()); }
+            if let TrainingEvent::EpochCompleted(s) = event {
+                updates=s.optimizer_steps;
+                println!("epoch {epoch}: {}", s.summary());
+            }
             Ok(())
         };
         let sparse = optimizer == "sparse-momentum";
-        let fit = train::train_observed_batched(&mut model, &t, 1, lr, learning,
-            sparse, device, sequences, observe)?;
+        let fit = train::train_observed_batch_options(&mut model, &t, 1, lr, learning,
+            sparse, device, options, observe)?;
+        let train_wall=train_clock.elapsed().as_secs_f64();
+        cumulative_train+=train_wall;
+        cumulative_updates+=updates;
         let fitted = train::process_cpu_time();
         let score = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
         let evaluated = train::process_cpu_time();
@@ -320,6 +344,10 @@ fn run(args: &[String]) -> Result<()> {
             fit.elapsed.as_secs_f64(), score.elapsed.as_secs_f64(),
             cpu_seconds(before, fitted), cpu_seconds(fitted, evaluated))?;
         csv.flush()?;
+        let improvement=initial.bits_per_byte()-loss;
+        writeln!(efficiency,"{epoch},{},{cumulative_updates},{train_wall:.6},{cumulative_train:.6},{loss:.6},{improvement:.6},{:.6},{effective_lr},{}",
+            model.trained_bytes,improvement/cumulative_train.max(1e-9),effective_credit*sequences)?;
+        efficiency.flush()?;
         let semantic_result = semantic::report(&model);
         writeln!(semantics, "{epoch},{semantic_result}")?;
         semantics.flush()?;

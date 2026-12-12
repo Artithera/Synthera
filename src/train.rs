@@ -2,7 +2,7 @@
 //! held-out evaluation and comparable sparse/full-execution ablations.
 
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -216,6 +216,7 @@ struct Workspace {
     group_velocity: Vec<Option<Group>>,
     gpu_adjoints: Option<gpu_head::Batch>,
     independent_sequences: bool,
+    sequence_starts: Vec<usize>,
     prepared_bias: Option<[f32; VOCAB]>,
 }
 
@@ -259,7 +260,8 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         let active=step.cells.len();
         let scale=((active*width) as f32).sqrt().recip();
         let detach = !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0)
-            || (work.independent_sequences && window.get(index + 1).is_some_and(|next| next.input == START));
+            || (work.independent_sequences && (work.sequence_starts.binary_search(&(index + 1)).is_ok()
+                || (work.sequence_starts.is_empty() && window.get(index + 1).is_some_and(|next| next.input == START))));
         if detach {
             // Detach incoming state gradients, not forward state, local
             // derivatives, loss normalization, or optimizer updates.
@@ -436,7 +438,8 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     // Mild router score balancing prevents permanently monopolized groups.
     // This is an explicit regularizer, not an end-to-end gradient of hard top-k.
     for (i, first) in window.iter().enumerate() {
-        if i == 0 || (work.independent_sequences && first.input == START) {
+        if i == 0 || (work.independent_sequences && (work.sequence_starts.binary_search(&i).is_ok()
+            || (work.sequence_starts.is_empty() && first.input == START))) {
             for cell in &first.cells {
                 gr[first.input as usize * cfg.groups + cell.index] += 0.01;
             }
@@ -571,7 +574,7 @@ pub fn train_observed(
     learning: Learning,
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
-    train_observed_impl(model, path, epochs, lr, learning, false, TrainingBackend::Cpu, 1, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, false, TrainingBackend::Cpu, BatchOptions::default(), on_event)
 }
 
 /// Experimental event based group momentum. Shared parameters retain ordinary
@@ -583,7 +586,7 @@ pub fn train_observed_sparse_momentum(
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if !learning.momentum { return Err("sparse momentum requires momentum".into()); }
-    train_observed_impl(model, path, epochs, lr, learning, true, TrainingBackend::Cpu, 1, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, true, TrainingBackend::Cpu, BatchOptions::default(), on_event)
 }
 
 /// Optional Windows hardware GPU training. Batches vocabulary head gradients
@@ -595,7 +598,7 @@ pub fn train_observed_gpu(
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if sparse_momentum && !learning.momentum { return Err("sparse momentum requires momentum".into()); }
-    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, TrainingBackend::Gpu, 1, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, TrainingBackend::Gpu, BatchOptions::default(), on_event)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,7 +612,61 @@ pub fn train_observed_batched(
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if sparse_momentum && !learning.momentum { return Err("sparse momentum requires momentum".into()); }
-    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, backend, sequences, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, backend, BatchOptions { sequences, ..BatchOptions::default() }, on_event)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceContext { Reset, Carry }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateScale { None, Sqrt, Linear }
+
+/// Credit remains an upper bound on per-stream truncation. update_bytes
+/// optionally sets the total byte budget per optimizer step.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchOptions {
+    pub sequences: usize,
+    pub context: SequenceContext,
+    pub update_bytes: Option<usize>,
+    pub rate_scale: RateScale,
+    pub reference_bytes: usize,
+}
+impl Default for BatchOptions {
+    fn default() -> Self {
+        Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
+            rate_scale: RateScale::None, reference_bytes: 128 }
+    }
+}
+impl BatchOptions {
+    pub fn resolve(&self, credit: usize, lr: f32) -> Result<(usize, f32)> {
+        if !(1..=8).contains(&self.sequences) || !(1..=4096).contains(&credit)
+            || self.reference_bytes == 0 || self.reference_bytes > 4096 {
+            return Err("invalid batch dimensions".into());
+        }
+        let total = self.update_bytes.unwrap_or(credit * self.sequences);
+        if total == 0 || total > 4096 || total % self.sequences != 0 || total / self.sequences > credit {
+            return Err("update bytes must be divisible by sequence count, <=4096, and <= credit times sequences".into());
+        }
+        let ratio = total as f32 / self.reference_bytes as f32;
+        let effective = lr * match self.rate_scale {
+            RateScale::None => 1.0,
+            RateScale::Sqrt => ratio.sqrt(),
+            RateScale::Linear => ratio,
+        };
+        if !effective.is_finite() || effective <= 0.0 || effective > 1.0 {
+            return Err("scaled learning rate must be in (0,1]".into());
+        }
+        Ok((total / self.sequences, effective))
+    }
+}
+
+pub fn train_observed_batch_options(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning, sparse_momentum: bool, backend: TrainingBackend, options: BatchOptions,
+    on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    if sparse_momentum && !learning.momentum { return Err("sparse momentum requires momentum".into()); }
+    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, backend, options, on_event)
 }
 
 struct HeadBackend {
@@ -733,12 +790,81 @@ fn independent_window(model: &Model, bytes: &[u8], credit: usize) -> Result<Vec<
     })
 }
 
+// Each stream owns a contiguous disjoint file range, its reader and session.
+// Only the credit window is buffered. No hidden state is shared between lanes.
+struct StreamLane {
+    reader: BufReader<File>,
+    remaining: u64,
+    session: Session,
+    input: u16,
+    bytes: Vec<u8>,
+}
+fn stream_ranges(size: u64, lanes: usize) -> Vec<(u64, u64)> {
+    let q = size / lanes as u64;
+    let r = size % lanes as u64;
+    (0..lanes as u64).map(|i| {
+        let offset = i*q+i.min(r);
+        (offset, q + u64::from(i<r))
+    }).collect()
+}
+fn stream_lanes(model: &Model, file: &Path, size: u64, lanes: usize, credit: usize) -> Result<Vec<StreamLane>> {
+    stream_ranges(size, lanes).into_iter().filter(|&(_, n)| n>0).map(|(offset, remaining)| {
+        let mut reader = BufReader::new(File::open(file)?);
+        reader.seek(SeekFrom::Start(offset))?;
+        Ok(StreamLane { reader, remaining, session: model.session(), input: START,
+            bytes: Vec::with_capacity(credit) })
+    }).collect()
+}
+fn carried_window(model: &Model, lanes: &mut [StreamLane], credit: usize,
+                  starts: &mut Vec<usize>) -> Result<Vec<Trace>> {
+    starts.clear();
+    std::thread::scope(|scope| -> Result<Vec<Trace>> {
+        let tasks: Vec<_> = lanes.iter_mut().map(|lane| scope.spawn(move || -> Result<Vec<Trace>> {
+            let count = lane.remaining.min(credit as u64) as usize;
+            lane.bytes.resize(count, 0);
+            lane.reader.read_exact(&mut lane.bytes)?;
+            lane.remaining -= count as u64;
+            let mut traces = Vec::with_capacity(count);
+            for &target in &lane.bytes {
+                let trace = model.trace(&mut lane.session, lane.input, target);
+                lane.session.observe(&trace.probabilities, target);
+                traces.push(trace);
+                lane.input = u16::from(target);
+            }
+            Ok(traces)
+        })).collect();
+        let mut window = Vec::with_capacity(tasks.len() * credit);
+        for task in tasks {
+            let traces = task.join().map_err(|_| "persistent training worker panicked")??;
+            if !traces.is_empty() {
+                starts.push(window.len());
+                window.extend(traces);
+            }
+        }
+        Ok(window)
+    })
+}
+
+fn recycle_carried(lanes: &mut [StreamLane], window: Vec<Trace>) {
+    // Lane order matches the merged window. The bytes vector records the
+    // exact length of each stream's current credit segment, including tails.
+    let mut traces = window.into_iter();
+    for lane in lanes {
+        for _ in 0..lane.bytes.len() {
+            lane.session.recycle(traces.next().expect("trace per carried byte"));
+        }
+    }
+    debug_assert!(traces.next().is_none());
+}
+
 fn train_observed_impl(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
-    learning: Learning, sparse_momentum: bool, backend: TrainingBackend, sequences: usize,
+    learning: Learning, sparse_momentum: bool, backend: TrainingBackend, options: BatchOptions,
     mut on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
-    let Learning{credit:credit_window,auxiliary:future_word_weight,momentum}=learning;
+    let Learning{credit,auxiliary:future_word_weight,momentum}=learning;
+    let (credit_window, lr) = options.resolve(credit, lr)?;
+    let sequences = options.sequences;
     if !(1..=4096).contains(&credit_window) || !future_word_weight.is_finite()
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid temporal credit window or auxiliary objective weight".into());
@@ -813,6 +939,30 @@ fn train_observed_impl(
         };
 
         for (index, file) in files.iter().enumerate() {
+            if sequences > 1 && options.context == SequenceContext::Carry {
+                let mut lanes = stream_lanes(model, file, sizes[index], sequences, credit_window)?;
+                let mut file_done = 0u64;
+                while lanes.iter().any(|lane| lane.remaining > 0) {
+                    let window = carried_window(model, &mut lanes, credit_window, &mut work.sequence_starts)?;
+                    let count = window.len() as u64;
+                    for trace in &window {
+                        metrics.record(&trace.probabilities, trace.target);
+                        epoch_metrics.record(&trace.probabilities, trace.target);
+                    }
+                    let norm = head_backend.update(model, &window, lr, None, &mut work)?;
+                    optimizer.record(norm);
+                    model.trained_bytes += count;
+                    epoch_done += count;
+                    file_done += count;
+                    model.fabric.rewire(&model.config, model.trained_bytes, &mut work.velocity);
+                    recycle_carried(&mut lanes, window);
+                    on_event(model, TrainingEvent::Progress(snapshot(
+                        index + 1, file, file_done, sizes[index], epoch_done,
+                        &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+                    )))?;
+                }
+                continue;
+            }
             let mut reader = BufReader::new(File::open(file)?);
             if sequences > 1 {
                 let mut bytes = vec![0u8; credit_window * sequences];
@@ -1386,5 +1536,74 @@ mod independent_batch_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod persistent_stream_tests {
+    use super::*;
+    #[test]
+    fn stream_ranges_cover_file_once() {
+        assert_eq!(stream_ranges(11,4), vec![(0,3),(3,3),(6,3),(9,2)]);
+        assert_eq!(stream_ranges(2,4), vec![(0,1),(1,1),(2,0),(2,0)]);
+    }
+    #[test]
+    fn update_frequency_and_rate_are_independent() {
+        let mut options = BatchOptions { sequences: 4, context: SequenceContext::Carry,
+            update_bytes: Some(128), ..BatchOptions::default() };
+        assert_eq!(options.resolve(128,0.04).unwrap(), (32,0.04));
+        options.update_bytes = None;
+        options.rate_scale = RateScale::Sqrt;
+        assert_eq!(options.resolve(128,0.04).unwrap(), (128,0.08));
+        options.rate_scale = RateScale::Linear;
+        assert_eq!(options.resolve(128,0.04).unwrap(), (128,0.16));
+        options.update_bytes = Some(127);
+        assert!(options.resolve(128,0.04).is_err());
+    }
+    #[test]
+    fn streams_keep_context_and_detach_reverse_credit() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("synthera-stream-test-{}",std::process::id()));
+        fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let file = root.join("train.txt");
+            fs::write(&file,b"abcdwxyz")?;
+            let cfg = Config { groups: 1, active: 1, width: 4, chunk: 2, seed: 73 };
+            let mut model = Model::new(cfg)?;
+            let mut lanes = stream_lanes(&model,&file,8,2,2)?;
+            let mut starts = Vec::new();
+            let first = carried_window(&model,&mut lanes,2,&mut starts)?;
+            assert_eq!(starts,vec![0,2]);
+            assert_eq!(first.iter().map(|t|t.target).collect::<Vec<_>>(),b"abwx");
+            let mut work = Workspace::default();
+            work.independent_sequences = true;
+            work.sequence_starts = starts.clone();
+            update_objective::<true,{usize::MAX}>(&mut model,&first,0.04,None,&mut work).unwrap();
+            recycle_carried(&mut lanes,first);
+            let second = carried_window(&model,&mut lanes,2,&mut starts)?;
+            assert_eq!(starts,vec![0,2]);
+            assert_eq!(second.iter().map(|t|t.target).collect::<Vec<_>>(),b"cdyz");
+            assert_eq!(second[0].input,b'b' as u16);
+            assert_eq!(second[2].input,b'x' as u16);
+            let mut separate = (model.clone(),model.clone());
+            let (mut a,mut b) = (model.clone(),model.clone());
+            let l=update(&mut separate.0,&second[..2],0.04).unwrap();
+            let r=update(&mut separate.1,&second[2..],0.04).unwrap();
+            work.sequence_starts = starts;
+            let n=update_objective::<true,{usize::MAX}>(&mut a,&second,0.04,None,&mut work).unwrap();
+            assert!(l<=1.0 && r<=1.0 && n<=1.0);
+            for ((x,y),z) in a.groups[0].arrays().into_iter().zip(separate.0.groups[0].arrays()).zip(separate.1.groups[0].arrays()) {
+                assert!(x.iter().zip(y).zip(z).all(|((&u,&v),&w)| (u-0.5*(v+w)).abs()<2e-6));
+            }
+            let mut updates=0;
+            let fitted=train_observed_batch_options(&mut b,&file,1,0.04,
+                Learning { credit: 2, auxiliary: 0.0, momentum: false },false,TrainingBackend::Cpu,
+                BatchOptions { sequences: 2, context: SequenceContext::Carry, ..BatchOptions::default() },
+                |_,e| { if let TrainingEvent::EpochCompleted(s)=e { updates=s.optimizer_steps; } Ok(()) })?;
+            assert_eq!(fitted.bytes,8);
+            assert_eq!(updates,2);
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
     }
 }
