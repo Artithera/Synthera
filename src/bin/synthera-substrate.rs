@@ -3,7 +3,7 @@ use std::{
     env,
     fs::{self, File},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     time::Instant,
 };
