@@ -213,6 +213,8 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
 
 #[derive(Default)]
 struct Workspace {
+    rates: ComponentRates,
+    balance_slow: bool,
     groups: Vec<Group>,
     velocity: Vec<f32>,
     sparse_momentum: bool,
@@ -290,6 +292,13 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         for (k,p) in (if chunk_mode.is_some_and(crate::model::chunk::Mode::stable){t.event_rates()}else{t.probabilities()}).into_iter().enumerate(){if let Some(p)=p{chunk_means[k]+=p;chunk_counts[k]+=1;}}
     }}}
     for k in 0..2 {chunk_means[k]/=chunk_counts[k].max(1) as f32;}
+    if work.balance_slow {
+        for (back,counts) in [(&mut chunk,chunk_counts),(&mut wide,wide_counts)] {
+            if let Some(back)=back {
+                back.slow_scale=Some(window.len() as f32/counts[1].max(1) as f32);
+            }
+        }
+    }
     let mut hierarchy= (model.fabric.hierarchy() && chunk_mode.is_none()).then(crate::model::hierarchy::Backward::default);
     let mut means=[0.;2];
     if hierarchy.is_some(){for step in window {if let Some(t)=&step.hierarchy {
@@ -297,7 +306,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     }}}
     for (index, step) in window.iter().enumerate().rev() {
         let active=step.cells.len();
-        let scale=((active*width) as f32).sqrt().recip();
+        let scale=((active.max(1)*width) as f32).sqrt().recip();
         let detach = !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0)
             || (work.independent_sequences && (work.sequence_starts.binary_search(&(index + 1)).is_ok()
                 || (work.sequence_starts.is_empty() && window.get(index + 1).is_some_and(|next| next.input == START))));
@@ -538,7 +547,9 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let eta = learning_rate * clip / window.len() as f32;
     let beta = work.momentum_decay.unwrap_or(0.9);
     let mut offset = 0;
-    let mut apply = |weights: &mut [f32], grad: Option<&[f32]>| {
+    let rates=work.rates;
+    let mut apply = |weights: &mut [f32], grad: Option<&[f32]>, multiplier:f32| {
+        let eta=eta*multiplier;
         if work.velocity.is_empty() {
             if let Some(d) = grad {
                 for (w, g) in weights.iter_mut().zip(d) { *w -= eta * *g; }
@@ -552,11 +563,25 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             }
         }
     };
-    if let Some(path) = pathways { apply(&mut model.fabric.weights, Some(&path.grad)); }
+    if let Some(path) = pathways {
+        // Chunk layout: shared encoder/decoder, recurrent coupling, bank
+        // prototypes, optional second shared stream. Preserve velocity order.
+        if let Some(mode)=chunk_mode {
+            let shared=crate::model::chunk::PARAMS;
+            let drive=shared+if mode.integrated(){2*width}else{0};
+            let router=drive+if mode.semantic(){cfg.groups.div_ceil(64)*crate::model::chunk::D}else{0};
+            let end=path.grad.len();
+            for (r,rate) in [(0..shared,rates.shared),(shared..drive,rates.recurrent),
+                (drive..router,rates.router),(router..end,rates.shared)] {
+                apply(&mut model.fabric.weights[r.clone()],Some(&path.grad[r]),rate);
+            }
+        } else {apply(&mut model.fabric.weights, Some(&path.grad),rates.shared);}
+    }
     if let (Some(weights), Some(backward)) = (&mut model.memory, memory) {
-        apply(weights, Some(&backward.params));
+        apply(weights, Some(&backward.params),rates.shared);
     }
     if work.sparse_router {
+        let eta=eta*rates.router;
         for (i,d) in sparse_gr {
             if work.sparse_momentum {
                 let v=work.router_velocity.entry(i).or_default();
@@ -564,16 +589,17 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 model.router[i]-=*v;
             } else { model.router[i]-=eta*d; }
         }
-    } else { apply(&mut model.router, Some(&gr)); }
-    apply(&mut model.bias, Some(&gb));
+    } else { apply(&mut model.router, Some(&gr),rates.router); }
+    apply(&mut model.bias, Some(&gb),rates.head);
     for (g, gradient) in gg.into_iter().enumerate() {
         if let Some(mut gradient) = gradient {
             if work.sparse_momentum {
                 // Momentum advances on this group's optimizer events only.
                 // Inactive groups neither allocate velocity nor drift.
                 let velocity = work.group_velocity[g].get_or_insert_with(|| Group::zero(width));
-                for ((weights, dw), velocity) in model.groups[g].arrays_mut().into_iter()
-                    .zip(gradient.arrays_mut()).zip(velocity.arrays_mut()) {
+                for (k,((weights, dw), velocity)) in model.groups[g].arrays_mut().into_iter()
+                    .zip(gradient.arrays_mut()).zip(velocity.arrays_mut()).enumerate() {
+                    let eta=eta*rates.group(k);
                     for ((w, d), v) in weights.iter_mut().zip(dw.iter_mut()).zip(velocity) {
                         *v = beta * *v + eta * *d;
                         *w -= *v;
@@ -581,18 +607,18 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                     }
                 }
             } else {
-                for (weights, dw) in model.groups[g].arrays_mut().into_iter().zip(gradient.arrays_mut()) {
-                    apply(weights, Some(dw));
+                for (k,(weights, dw)) in model.groups[g].arrays_mut().into_iter().zip(gradient.arrays_mut()).enumerate() {
+                    apply(weights, Some(dw),rates.group(k));
                     dw.fill(0.);
                 }
             }
             work.groups.push(gradient);
         } else if !work.sparse_momentum {
-            for weights in model.groups[g].arrays_mut() { apply(weights, None); }
+            for (k,weights) in model.groups[g].arrays_mut().into_iter().enumerate() { apply(weights, None,rates.group(k)); }
         }
     }
     if let (Some(head), Some(grad)) = (auxiliary, auxiliary_grad) {
-        apply(&mut head.weights, Some(&grad));
+        apply(&mut head.weights, Some(&grad),rates.head);
     }
     debug_assert_eq!(offset, work.velocity.len());
     Some(norm)
@@ -709,6 +735,8 @@ pub enum MomentumScale { Fixed, Bytes }
 /// optionally sets the total byte budget per optimizer step.
 #[derive(Clone, Copy, Debug)]
 pub struct BatchOptions {
+    pub rates:ComponentRates,
+    pub balance_slow:bool,
     pub sequences: usize,
     pub context: SequenceContext,
     pub update_bytes: Option<usize>,
@@ -720,9 +748,23 @@ pub struct BatchOptions {
     pub resident_heads: bool,
     pub packed_gradients:bool,
 }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct ComponentRates {pub shared:f32,pub recurrent:f32,pub head:f32,pub router:f32}
+impl Default for ComponentRates {
+    fn default()->Self {Self{shared:1.,recurrent:1.,head:1.,router:1.}}
+}
+impl ComponentRates {
+    fn group(self,index:usize)->f32 {if index==1 {self.head}else{self.recurrent}}
+    pub fn validate(self)->Result<()> {
+        if [self.shared,self.recurrent,self.head,self.router].iter().all(|x|(0.0..=8.0).contains(x)){
+            Ok(())
+        }else{Err("component rate multipliers must be finite and in [0,8]".into())}
+    }
+}
 impl Default for BatchOptions {
     fn default() -> Self {
         Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
+            rates:ComponentRates::default(),balance_slow:false,
             rate_scale: RateScale::None, reference_bytes: 128,
             momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default(), resident_heads:false,packed_gradients:false }
     }
@@ -889,6 +931,15 @@ impl HeadBackend {
               auxiliary: Option<&mut future_word::Head>, work: &mut Workspace) -> Result<f64> {
         let start = Instant::now();
         let lr=self.rate.rate(lr,window)?;
+        if model.fabric.live_banks==Some(0) {
+            // No local predictions or head gradients during shared pretraining.
+            // Defer GPU calibration until both paths have real work.
+            let norm=update_objective::<true,{usize::MAX}>(model,window,lr,auxiliary,work)
+                .ok_or("invalid shared pretraining update")?;
+            self.rate.observe_norm(norm);
+            self.used[0]+=1;
+            return Ok(norm);
+        }
         let resident_calibration=self.kernel.as_ref().is_some_and(|k|k.resident_enabled());
         let mut gpu = self.selected.unwrap_or(if resident_calibration {self.windows>=4}else{self.windows%2==1});
         if gpu {
@@ -931,7 +982,7 @@ impl HeadBackend {
             if let Some(kernel)=&mut self.kernel {
                 let clip=if norm>1.0 {(1.0/norm) as f32}else{1.0};
                 let eta=lr*clip/window.len() as f32;
-                kernel.replay_resident(model.config.width,eta,work.momentum_decay.unwrap_or(0.9))?;
+                kernel.replay_resident(model.config.width,eta*work.rates.head,work.momentum_decay.unwrap_or(0.9))?;
             }
         }
         let index = usize::from(gpu);
@@ -1090,6 +1141,10 @@ fn train_observed_impl(
     }
     let supported = !model.has_memory() && credit_window * sequences <= 512
         && model.config.width <= 512 && model.config.active <= 4;
+    options.rates.validate()?;
+    if options.balance_slow && !model.fabric.chunk_mode().is_some_and(crate::model::chunk::Mode::stable){
+        return Err("slow balancing requires chunk-stable or chunk-wide".into());
+    }
     if options.resident_heads && (!momentum || !sparse_momentum || backend==TrainingBackend::Cpu) {
         return Err("resident GPU heads require GPU/auto and sparse momentum".into());
     }
@@ -1135,6 +1190,8 @@ fn train_observed_impl(
         let mut work = Workspace::default();
         if let Some(kernel)=&mut head_backend.kernel {kernel.invalidate_resident();}
         work.independent_sequences = sequences > 1;
+        work.rates=options.rates;
+        work.balance_slow=options.balance_slow;
         work.sparse_router = model.fabric.banked() && (!momentum || sparse_momentum);
         work.momentum_decay = Some(options.resolve_momentum(credit_window * sequences)?);
         if momentum {
@@ -1184,6 +1241,7 @@ fn train_observed_impl(
                     let norm = head_backend.update(model, &window, lr, None, &mut work)?;
                     optimizer.record(norm);
                     model.trained_bytes += count;
+                    model.advance_development();
                     epoch_done += count;
                     file_done += count;
                     model.fabric.rewire(&model.config, model.trained_bytes, &mut work.velocity);
@@ -1215,6 +1273,7 @@ fn train_observed_impl(
                     let norm = head_backend.update(model, &window, lr, None, &mut work)?;
                     optimizer.record(norm);
                     model.trained_bytes += count as u64;
+                    model.advance_development();
                     epoch_done += count as u64;
                     file_done += count as u64;
                     model.fabric.rewire(&model.config, model.trained_bytes, &mut work.velocity);
@@ -1247,6 +1306,7 @@ fn train_observed_impl(
                     }
                     input = target as u16;
                     model.trained_bytes += 1;
+                    if window.is_empty(){model.advance_development();}
                     epoch_done += 1;
                     file_done += 1;
                     if metrics.bytes % 1024 == 0 {
@@ -1259,6 +1319,7 @@ fn train_observed_impl(
             }
             if !window.is_empty() {
                 let norm = head_backend.update(model, &window, lr, auxiliary.as_mut(), &mut work)?;
+                model.advance_development();
                 optimizer.record(norm);
             }
         }
@@ -2069,13 +2130,14 @@ fn stable_wide_weights_receive_finite_gradients()->Result<()>{
 #[test]
 #[ignore="requires a physical Direct3D 11 GPU"]
 fn packed_resident_updates_track_fp32()->Result<()>{
-    let mut a=Model::new(Config{groups:4,active:1,width:13,chunk:8,seed:73})?;
+    for width in [13,14,128] {
+    let mut a=Model::new(Config{groups:4,active:1,width,chunk:8,seed:73})?;
     a.enable_pathways("electric")?;
     let mut b=a.clone();
     let mut exact=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
     let mut packed=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
-    exact.kernel.as_mut().unwrap().enable_resident(4,13)?;
-    packed.kernel.as_mut().unwrap().enable_resident(4,13)?;
+    exact.kernel.as_mut().unwrap().enable_resident(4,width)?;
+    packed.kernel.as_mut().unwrap().enable_resident(4,width)?;
     packed.kernel.as_mut().unwrap().enable_packed()?;
     let make=|m:&Model|{
         let mut w=Workspace::default();w.sparse_momentum=true;
@@ -2084,8 +2146,8 @@ fn packed_resident_updates_track_fp32()->Result<()>{
     };
     let(mut wa,mut wb)=(make(&a),make(&b));
     for _ in 0..8{
-        let ta=independent_window(&a,b"the cat and the dog",128)?;
-        let tb=independent_window(&b,b"the cat and the dog",128)?;
+        let ta=independent_window(&a,b"the cat and the dog and the cat and the dog",128)?;
+        let tb=independent_window(&b,b"the cat and the dog and the cat and the dog",128)?;
         exact.update(&mut a,&ta,0.04,None,&mut wa)?;
         packed.update(&mut b,&tb,0.04,None,&mut wb)?;
     }
@@ -2093,6 +2155,7 @@ fn packed_resident_updates_track_fp32()->Result<()>{
         for (x,y) in u.arrays().into_iter().zip(v.arrays()){
             assert!(x.iter().zip(y).all(|(a,b)|(a-b).abs()<0.001));
         }
+    }
     }
     Ok(())
 }

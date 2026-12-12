@@ -49,6 +49,7 @@ impl Mode {
     fn learned(self)->bool {self!=Self::Fixed && self!=Self::Local}
 }
 impl State {
+    pub(crate) fn reset_slow(&mut self) { self.stages[1]=Stage::default(); }
     pub(crate) fn context(&self)->V {
         std::array::from_fn(|j|self.x[j]+0.5*self.stages[0].smooth[j]+0.5*self.stages[1].smooth[j])
     }
@@ -191,8 +192,8 @@ pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
 #[derive(Clone,Copy,Default)]
 struct Adj {prev:V,sum:V,h:V,smooth:V}
 #[derive(Default)]
-pub(crate) struct Backward {x:V,stages:[Adj;2]}
-fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32,limit:usize)->V {
+pub(crate) struct Backward {x:V,stages:[Adj;2],pub slow_scale:Option<f32>}
+fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32,limit:usize,scale:Option<f32>)->V {
     let d=*adj;let mut old=Adj::default();
     let mut dx=[0.;D];let mut dp=0.;
     for j in 0..D {dx[j]=d.prev[j]+d.sum[lane(j,if e.event{0}else{e.old.count},mode)];}
@@ -213,13 +214,22 @@ fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32
     if e.eligible && mode.learned() {
         // Smoothing supplies the task gradient at actual boundaries. The
         // mean-rate objective supplies a gradient at every eligible input.
+        let mut calibration=0.;
         if mode.stable() {
             // Straight-through derivative of squared observed event-rate error.
             // Mandatory minimum/maximum events do not have a learnable choice.
-            if e.old.count>=2 && e.old.count<limit {dp+=2.*RATIO*(mean-TARGET);}
+            if e.old.count>=2 && e.old.count<limit {
+                let error=2.*RATIO*(mean-TARGET);
+                if let Some(scale)=scale {
+                    // Straight through logit correction. Normalize by actual
+                    // slow inputs instead of bytes. Only the rate term gets
+                    // the bounded surrogate slope, never the task gradient.
+                    calibration=error*scale*(e.p*(1.-e.p)).max(0.1);
+                }else{dp+=error;}
+            }
         }else{dp+=2.*RATIO*(mean-TARGET);}
         let (q,k,qn,kn,cos)=similarity(w,&e.input,&e.old.prev);
-        let dz=dp*e.p*(1.-e.p);
+        let dz=dp*e.p*(1.-e.p)+calibration;
         grad[0]+=dz;
         for j in 0..D {
             let dq=-4.*dz*(k[j]/(qn*kn)-cos*q[j]/(qn*qn));
@@ -236,7 +246,7 @@ impl Backward {
     }
     pub(crate) fn reverse(&mut self,w:&[f32],grad:&mut[f32],tr:&Trace,input:u16,
         error:&[f32;VOCAB],dbus:&mut[f32],detach:bool,mode:Mode,means:[f32;2]){
-        if detach {*self=Self::default();}
+        if detach {self.x=[0.;D];self.stages=[Adj::default();2];}
         let mut dx=self.x;
         let mut shared=[0.;D];
         // Contiguous output rows; accumulate a single shared adjoint.
@@ -248,12 +258,12 @@ impl Backward {
         if mode!=Mode::Local {for j in 0..D {self.stages[0].smooth[j]+=0.5*shared[j];self.stages[1].smooth[j]+=0.5*shared[j];}}
         if let Some(s)=&tr.slow {
             let ds=reverse_step(&w[EMB+STAGE..HEAD],&mut grad[EMB+STAGE..HEAD],
-                s,&mut self.stages[1],mode,means[1],8);
+                s,&mut self.stages[1],mode,means[1],8,self.slow_scale);
             for j in 0..D {self.stages[0].smooth[j]+=ds[j];}
         }
         if let Some(m)=&tr.medium {
             let dm=reverse_step(&w[EMB..EMB+STAGE],&mut grad[EMB..EMB+STAGE],
-                m,&mut self.stages[0],mode,means[0],12);
+                m,&mut self.stages[0],mode,means[0],12,None);
             for j in 0..D {dx[j]+=dm[j];}
         }
         let mut old=[0.;D];

@@ -12,6 +12,7 @@ const MAGIC_V3: &[u8; 8] = b"SYNTHR03";
 const MAGIC_V4: &[u8; 8] = b"SYNTHR04";
 const MAGIC_V5: &[u8; 8] = b"SYNTHR05";
 const MAGIC_V6: &[u8; 8] = b"SYNTHR06";
+const MAGIC_V7: &[u8; 8] = b"SYNTHR07";
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
@@ -85,7 +86,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     let version = reader.u32()?;
     let separate_routing = match (&magic, version) {
         (MAGIC_V3, 3) => false,
-        (MAGIC_V4, 4) | (MAGIC_V5, 5) | (MAGIC_V6, 6) => true,
+        (MAGIC_V4, 4) | (MAGIC_V5, 5) | (MAGIC_V6, 6) | (MAGIC_V7, 7) => true,
         _ => return Err("unsupported Synthera checkpoint version".into()),
     };
     let config = Config {
@@ -105,10 +106,15 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
         None
     };
     let mut bias = [0.0f32; VOCAB];
-    let flags = if version == 6 {reader.u32()?} else {0};
-    let mut fabric = if version == 6 {
+    let flags = if version >= 6 {reader.u32()?} else {0};
+    let mut fabric = if version >= 6 {
         fabric::Fabric::new(&config, flags & !fabric::RETRIEVAL)?
     } else {fabric::Fabric::default()};
+    if version==7 {
+        let spec=crate::model::Development{initial_banks:reader.u32()? as usize,
+            grow_bytes:reader.u64()?,shared_bytes:reader.u64()?};
+        fabric.configure(&config,spec,trained_bytes)?;
+    }
     if fabric.selective() && flags & fabric::RETRIEVAL == 0 {
         return Err("selective retrieval requires memory weights".into());
     }
@@ -217,7 +223,10 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         {
             let mut writer = HashedWriter::new(BufWriter::new(&mut file));
-            if model.fabric.flags != 0 {
+            if model.development().is_some() {
+                writer.put(MAGIC_V7)?;
+                writer.u32(7)?;
+            } else if model.fabric.flags != 0 {
                 writer.put(MAGIC_V6)?;
                 writer.u32(6)?;
             } else if model.memory.is_some() {
@@ -244,6 +253,11 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
             if model.fabric.flags != 0 {
                 let retrieval = if model.has_memory() { fabric::RETRIEVAL } else { 0 };
                 writer.u32(model.fabric.flags | retrieval)?;
+                if let Some(d)=model.development() {
+                    writer.u32(d.initial_banks as u32)?;
+                    writer.u64(d.grow_bytes)?;
+                    writer.u64(d.shared_bytes)?;
+                }
                 writer.floats(&model.fabric.weights)?;
             }
             if let Some(weights) = &model.memory { writer.floats(weights)?; }
