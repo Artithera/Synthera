@@ -1,13 +1,15 @@
 use super::*;
-use crate::substrate::{Config as Settings, Network};
+use crate::substrate::{Architecture, Config as Settings, Fabric};
 const MAGIC: &[u8; 8] = b"SYNTHR08";
 
-impl Network {
+impl<const W:usize> Fabric<W> {
     pub fn save(&self, path: &Path) -> Result<()> {
         let c = self.config;
         publish(path, |w| {
-            w.put(MAGIC)?;
-            w.u32(8)?;
+            let legacy=W==16 && self.architecture==Architecture::default();
+            w.put(if legacy{MAGIC}else{b"SYNTHR09"})?;
+            w.u32(if legacy{8}else{9})?;
+            if !legacy{w.u32(W as u32)?;w.u32(self.architecture.bits())?;}
             w.u64(c.seed)?;
             w.u32(c.populations as u32)?;
             w.u32(c.initial as u32)?;
@@ -25,9 +27,12 @@ impl Network {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
         let mut r = HashedReader::new(&mut file);
-        if &r.take::<8>()? != MAGIC || r.u32()? != 8 {
-            return Err("expected continuous Synthera version 8".into());
-        }
+        let magic=r.take::<8>()?;let version=r.u32()?;
+        let architecture=match (&magic,version){
+            (MAGIC,8) if W==16=>Architecture::default(),
+            (b"SYNTHR09",9)=>{if r.u32()? as usize!=W{return Err("substrate checkpoint width mismatch".into());}Architecture::from_bits(r.u32()?)?},
+            _=>return Err("expected compatible continuous Synthera checkpoint".into()),
+        };
         let seed = r.u64()?;
         let populations = r.u32()? as usize;
         let initial = r.u32()? as usize;
@@ -57,8 +62,8 @@ impl Network {
         {
             return Err("invalid development state".into());
         }
-        let mut model = Self::new(config)?;
-        if size != 80 + 4 * model.weights.len() as u64 {
+        let mut model = Self::with_architecture(config,architecture)?;
+        if size != (if version==8{80}else{88}) + 4 * model.weights.len() as u64 {
             return Err("invalid substrate checkpoint length".into());
         }
         for x in &mut model.weights {

@@ -9,21 +9,52 @@ mod learning;
 mod tests;
 #[cfg(windows)]
 pub use crate::train::DeviceNetwork;
-pub use learning::{Credit, Learner, Loss, Rates};
+pub use learning::{Credit, Trainer, Loss, Rates};
 pub const D: usize = 16;
 pub type Frame = [f32; D];
-const M: usize = D * D;
-// The adapter tables are shared by all populations. No per group vocabulary.
-const ENCODE: usize = 0;
-const DECODE: usize = 257 * D;
-const BIAS: usize = DECODE + 256 * D;
-const VECTOR: usize = BIAS + 256;
-const FORECAST: usize = VECTOR + M;
-pub(crate) const BASE: usize = FORECAST + M;
-// Population layout: local projection, context projection, route key,
-// two learned retention gates and a multiplicative feedback coefficient.
-const KEY: usize = 2 * M;
-pub(crate) const LOCAL: usize = KEY + 7 * D;
+// Width 16 aliases keep the existing public API and GPU layout unchanged.
+pub type Network = Fabric<D>;
+pub type State = FabricState<D>;
+pub type Learner = Trainer<D>;
+
+struct Layout<const W: usize>;
+impl<const W: usize> Layout<W> {
+    const M: usize = W * W;
+    const ENCODE: usize = 0;
+    const DECODE: usize = 257 * W;
+    const BIAS: usize = Self::DECODE + 256 * W;
+    const VECTOR: usize = Self::BIAS + 256;
+    const FORECAST: usize = Self::VECTOR + W * W;
+    const BASE: usize = Self::FORECAST + W * W;
+    const KEY: usize = 2 * W * W;
+    const LOCAL: usize = Self::KEY + 7 * W;
+}
+pub(crate) const BASE:usize=Layout::<D>::BASE;
+pub(crate) const LOCAL:usize=Layout::<D>::LOCAL;
+#[cfg(test)] const DECODE:usize=Layout::<D>::DECODE;
+#[cfg(test)] const BIAS:usize=Layout::<D>::BIAS;
+#[cfg(test)] const VECTOR:usize=Layout::<D>::VECTOR;
+#[cfg(test)] const FORECAST:usize=Layout::<D>::FORECAST;
+#[cfg(test)] const KEY:usize=Layout::<D>::KEY;
+#[cfg(test)] const M:usize=Layout::<D>::M;
+#[cfg(test)] fn local(g:usize)->usize{local_at::<D>(g)}
+
+/// Experimental architecture options persisted in version 9 checkpoints.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Architecture {
+    pub relational:bool,
+    pub hierarchical:bool,
+    pub gradual_growth:bool,
+}
+impl Architecture {
+    pub(crate) fn bits(self)->u32{
+        u32::from(self.relational)|u32::from(self.hierarchical)<<1|u32::from(self.gradual_growth)<<2
+    }
+    pub(crate) fn from_bits(bits:u32)->Result<Self>{
+        if bits>7{return Err("unknown substrate architecture flags".into());}
+        Ok(Self{relational:bits&1!=0,hierarchical:bits&2!=0,gradual_growth:bits&4!=0})
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Signal {
@@ -87,25 +118,28 @@ impl Config {
         Ok(())
     }
 }
-#[derive(Clone, Copy, Default)]
-struct Traces {
-    chemical: Frame,
-    protein: Frame,
+#[derive(Clone, Copy)]
+struct Traces<const W:usize> {
+    chemical: [f32; W],
+    protein: [f32; W],
 }
+impl<const W:usize> Default for Traces<W>{fn default()->Self{Self{chemical:[0.;W],protein:[0.;W]}}}
 #[derive(Clone)]
-pub struct State {
-    traces: Vec<Traces>,
+pub struct FabricState<const W:usize> {
+    traces: Vec<Traces::<W>>,
     dirty:Vec<bool>,
     touched:Vec<usize>,
-    representation: Frame,
-    prediction: Frame,
+    representation: [f32; W],
+    prediction: [f32; W],
     selected: Option<usize>,
+    previous:[f32;W],
+    has_previous:bool,
 }
-impl State {
-    pub fn representation(&self) -> &Frame {
+impl<const W:usize> FabricState<W> {
+    pub fn representation(&self) -> &[f32; W] {
         &self.representation
     }
-    pub fn predicted_latent(&self) -> &Frame {
+    pub fn predicted_latent(&self) -> &[f32; W] {
         &self.prediction
     }
     pub fn selected(&self) -> Option<usize> {
@@ -113,16 +147,18 @@ impl State {
     }
     /// Forget shared context and its prediction without discarding local memory.
     pub fn reset_shared(&mut self) {
-        self.representation = [0.; D];
-        self.prediction = [0.; D];
+        self.representation = [0.; W];
+        self.prediction = [0.; W];
         self.selected = None;
+        self.previous=[0.;W];
+        self.has_previous=false;
     }
     pub fn reset(&mut self) {
         if self.dirty.is_empty(){
-            self.traces.fill(Traces::default());
+            self.traces.fill(Traces::<W>::default());
         }else{
             for g in self.touched.drain(..){
-                self.traces[g]=Traces::default();
+                self.traces[g]=Traces::<W>::default();
                 self.dirty[g]=false;
             }
         }
@@ -130,8 +166,9 @@ impl State {
     }
 }
 #[derive(Clone)]
-pub struct Network {
+pub struct Fabric<const W:usize> {
     pub(crate) config: Config,
+    pub(crate) architecture:Architecture,
     pub(crate) weights: Vec<f32>,
     pub(crate) live: usize,
     pub(crate) steps: u64,
@@ -140,52 +177,61 @@ pub struct Network {
     pub(crate) recent: f32,
 }
 
-fn dot(a: &[f32], b: &Frame) -> f32 {
+fn dot<const W:usize>(a: &[f32], b: &[f32; W]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
-fn project(w: &[f32], x: &Frame) -> Frame {
-    std::array::from_fn(|j| dot(&w[j * D..][..D], x).tanh())
+fn project<const W:usize>(w: &[f32], x: &[f32; W]) -> [f32; W] {
+    std::array::from_fn(|j| dot(&w[j * W..][..W], x).tanh())
 }
-fn local(group: usize) -> usize {
-    BASE + group * LOCAL
+fn local_at<const W:usize>(group: usize) -> usize {
+    Layout::<W>::BASE + group * Layout::<W>::LOCAL
 }
 
-struct Step {
+struct Step<const W:usize> {
     input: Signal,
     group: usize,
-    prior: Frame,
-    old: Traces,
-    new: Traces,
-    x: Frame,
-    encoded:Frame,
-    error: Frame,
-    v: Frame,
-    fast: Frame,
-    slow: Frame,
+    coarse:Option<usize>,
+    context:[f32;W],
+    previous:[f32;W],
+    related:bool,
+    prior: [f32; W],
+    old: Traces::<W>,
+    new: Traces::<W>,
+    x: [f32; W],
+    encoded:[f32; W],
+    error: [f32; W],
+    v: [f32; W],
+    fast: [f32; W],
+    slow: [f32; W],
     gain: f32,
-    h: Frame,
-    forecast: Frame,
+    h: [f32; W],
+    forecast: [f32; W],
 }
 
-impl Network {
+impl<const W:usize> Fabric<W> {
     pub fn new(config: Config) -> Result<Self> {
+        Self::with_architecture(config,Architecture::default())
+    }
+    pub fn with_architecture(config:Config,architecture:Architecture)->Result<Self>{
         config.validate()?;
+        if !matches!(W,16|32|64|128){return Err("substrate width must be 16, 32, 64 or 128".into());}
         let mut rng = Rng::new(config.seed);
-        let mut weights = vec![0.; local(config.populations)];
+        let mut weights = vec![0.; local_at::<W>(config.populations)];
         for w in &mut weights {
             *w = (rng.float() - 0.5) * 0.5;
         }
-        weights[BIAS..VECTOR].fill(0.);
-        for block in weights[BASE..].chunks_exact_mut(LOCAL) {
-            for j in 0..D {
-                block[j * D + j] += 0.5;
-                block[KEY + D + j] = -1.0;
-                block[KEY + 3 * D + j] = 0.4;
-                block[KEY + 4 * D + j] = -3.0;
+        weights[Layout::<W>::BIAS..Layout::<W>::VECTOR].fill(0.);
+        for block in weights[Layout::<W>::BASE..].chunks_exact_mut(Layout::<W>::LOCAL) {
+            for j in 0..W {
+                block[j * W + j] += 0.5;
+                block[Layout::<W>::KEY + W + j] = -1.0;
+                block[Layout::<W>::KEY + 3 * W + j] = 0.4;
+                block[Layout::<W>::KEY + 4 * W + j] = -3.0;
             }
         }
         Ok(Self {
             config,
+            architecture,
             weights,
             live: config.initial,
             steps: 0,
@@ -194,6 +240,9 @@ impl Network {
             recent: 0.,
         })
     }
+    pub fn width(&self)->usize{W}
+    pub fn architecture(&self)->Architecture{self.architecture}
+    pub fn routing_keys(&self)->usize{if self.architecture.hierarchical && self.live>32 {(self.live+31)/32+32}else{self.live}}
     pub fn config(&self) -> Config {
         self.config
     }
@@ -206,44 +255,46 @@ impl Network {
     pub fn parameter_count(&self) -> usize {
         self.weights.len()
     }
-    pub fn state(&self) -> State {
-        State {
-            traces: vec![Traces::default(); self.config.populations],
+    pub fn state(&self) -> FabricState<W> {
+        FabricState {
+            traces: vec![Traces::<W>::default(); self.config.populations],
             dirty:if self.config.populations>64{vec![false;self.config.populations]}else{Vec::new()},
             touched:Vec::new(),
-            representation: [0.; D],
-            prediction: [0.; D],
+            representation: [0.; W],
+            prediction: [0.; W],
             selected: None,
+            previous:[0.;W],
+            has_previous:false,
         }
     }
-    fn encode(&self, s: Signal) -> Frame {
+    fn encode(&self, s: Signal) -> [f32; W] {
         match s {
-            Signal::Channels(v) => v,
+            Signal::Channels(v) => std::array::from_fn(|j|v.get(j).copied().unwrap_or(0.)),
             _ => {
-                let start = ENCODE + s.row().unwrap() * D;
+                let start = Layout::<W>::ENCODE + s.row().unwrap() * W;
                 std::array::from_fn(|j| self.weights[start + j].tanh())
             }
         }
     }
-    fn check(&self, state: &State) -> Result<()> {
+    fn check(&self, state: &FabricState<W>) -> Result<()> {
         if state.traces.len() != self.config.populations {
             return Err("state size mismatch".into());
         }
         Ok(())
     }
     /// Causal inference. Neither this call nor a readout changes any weights.
-    pub fn observe(&self, state: &mut State, input: Signal) -> Result<()> {
+    pub fn observe(&self, state: &mut FabricState<W>, input: Signal) -> Result<()> {
         self.check(state)?;
         input.validate()?;
         self.forward(state, input);
         Ok(())
     }
-    pub fn channels(&self, state: &State) -> Frame {
-        project(&self.weights[VECTOR..FORECAST], &state.representation)
+    pub fn channels(&self, state: &FabricState<W>) -> Frame {
+        std::array::from_fn(|j|dot(&self.weights[Layout::<W>::VECTOR+j*W..][..W],&state.representation).tanh())
     }
     /// Roll the same latent map forward without observing future inputs or
     /// changing session state. Only the first step is used during inference.
-    pub fn predict_latent(&self, state: &State, horizon: usize) -> Result<Frame> {
+    pub fn predict_latent(&self, state: &FabricState<W>, horizon: usize) -> Result<[f32; W]> {
         self.check(state)?;
         if self.config.latent_weight == 0.
             || !(1..=4).contains(&horizon)
@@ -256,16 +307,16 @@ impl Network {
         }
         let mut z = state.prediction;
         for _ in 1..horizon {
-            z = project(&self.weights[FORECAST..BASE], &z);
+            z = project(&self.weights[Layout::<W>::FORECAST..Layout::<W>::BASE], &z);
         }
         Ok(z)
     }
-    pub fn symbols(&self, state: &State) -> [f32; 256] {
+    pub fn symbols(&self, state: &FabricState<W>) -> [f32; 256] {
         self.distribution(&state.representation)
     }
-    fn distribution(&self, h: &Frame) -> [f32; 256] {
+    fn distribution(&self, h: &[f32; W]) -> [f32; 256] {
         let mut y: [f32; 256] = std::array::from_fn(|j| {
-            self.weights[BIAS + j] + dot(&self.weights[DECODE + j * D..][..D], h)
+            self.weights[Layout::<W>::BIAS + j] + dot(&self.weights[Layout::<W>::DECODE + j * W..][..W], h)
         });
         let max = y.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut z = 0.;
@@ -278,50 +329,65 @@ impl Network {
         }
         y
     }
-    fn forward(&self, state: &mut State, input: Signal) -> Step {
+    fn forward(&self, state: &mut FabricState<W>, input: Signal) -> Step<W> {
         let prior = state.representation;
         let u = self.encode(input);
         // The forecast comes exclusively from the previous observation.
-        let error: Frame = std::array::from_fn(|j| u[j] - state.prediction[j]);
-        let x: Frame = std::array::from_fn(|j| {
-            (u[j] + 0.25 * error[j] + 0.4 * prior[j] + 0.15 * u[j] * prior[j]).tanh()
+        let error: [f32; W] = std::array::from_fn(|j| u[j] - state.prediction[j]);
+        let related=self.architecture.relational && state.has_previous && input!=Signal::Start;
+        let previous=state.previous;
+        // Causal difference and product features; the learned local/context
+        // projections combine them with retained neural activity.
+        let context=if related{std::array::from_fn(|j|prior[j]+0.5*(u[j]-previous[j]))}else{prior};
+        let x: [f32; W] = std::array::from_fn(|j| {
+            let z=u[j]+0.25*error[j]+0.4*prior[j]+0.15*u[j]*prior[j];
+            if related{(z+0.25*(u[j]-previous[j])+0.25*u[j]*previous[j]).tanh()}else{z.tanh()}
         });
         let mut group = 0;
         let mut best = f32::NEG_INFINITY;
-        for g in 0..self.live {
-            let score = dot(&self.weights[local(g) + KEY..][..D], &x);
+        let (begin,end,coarse,coarse_score)=if self.architecture.hierarchical && self.live>32{
+            let mut leader=0;
+            let mut value=f32::NEG_INFINITY;
+            for g in (0..self.live).step_by(32){
+                let score=dot(&self.weights[local_at::<W>(g)+Layout::<W>::KEY..][..W],&x);
+                if score>value{leader=g;value=score;}
+            }
+            (leader,(leader+32).min(self.live),Some(leader),0.5*value)
+        }else{(0,self.live,None,0.)};
+        for g in begin..end {
+            let score = dot(&self.weights[local_at::<W>(g) + Layout::<W>::KEY..][..W], &x);
             if score > best {
                 best = score;
                 group = g;
             }
         }
-        let w = &self.weights[local(group)..][..LOCAL];
+        let w = &self.weights[local_at::<W>(group)..][..Layout::<W>::LOCAL];
         let old = state.traces[group];
-        let gain = sigmoid(best);
-        let mut v = [0.; D];
-        let mut fast = [0.; D];
-        let mut slow = [0.; D];
-        let mut new = Traces::default();
-        let mut h = [0.; D];
-        for j in 0..D {
-            let k = KEY + j;
-            v[j] = (dot(&w[j * D..][..D], &x)
-                + dot(&w[M + j * D..][..D], &prior)
-                + w[k + 6 * D] * x[j] * old.chemical[j]
+        let gain = sigmoid(if coarse.is_some(){best+coarse_score}else{best});
+        let mut v = [0.; W];
+        let mut fast = [0.; W];
+        let mut slow = [0.; W];
+        let mut new = Traces::<W>::default();
+        let mut h = [0.; W];
+        for j in 0..W {
+            let k = Layout::<W>::KEY + j;
+            v[j] = (dot(&w[j * W..][..W], &x)
+                + dot(&w[Layout::<W>::M + j * W..][..W], &context)
+                + w[k + 6 * W] * x[j] * old.chemical[j]
                 + 0.2 * old.protein[j])
                 .tanh();
             if self.config.retention {
-                fast[j] = sigmoid(w[k + D] + w[k + 2 * D] * v[j] + w[k + 3 * D] * error[j].abs());
-                slow[j] = sigmoid(w[k + 4 * D] + w[k + 5 * D] * fast[j]);
+                fast[j] = sigmoid(w[k + W] + w[k + 2 * W] * v[j] + w[k + 3 * W] * error[j].abs());
+                slow[j] = sigmoid(w[k + 4 * W] + w[k + 5 * W] * fast[j]);
                 new.chemical[j] = old.chemical[j] + fast[j] * (v[j] - old.chemical[j]);
                 new.protein[j] = old.protein[j] + slow[j] * (new.chemical[j] - old.protein[j]);
             }
             h[j] = (x[j] + gain * (v[j] + 0.6 * new.chemical[j] + 0.4 * new.protein[j])).tanh();
         }
         let forecast = if self.config.latent_weight > 0. {
-            project(&self.weights[FORECAST..BASE], &h)
+            project(&self.weights[Layout::<W>::FORECAST..Layout::<W>::BASE], &h)
         } else {
-            [0.; D]
+            [0.; W]
         };
         state.traces[group] = new;
         if !state.dirty.is_empty()&&!state.dirty[group]{
@@ -331,9 +397,14 @@ impl Network {
         state.selected = Some(group);
         state.representation = h;
         state.prediction = forecast;
+        if self.architecture.relational{state.previous=u;state.has_previous=input!=Signal::Start;}
         Step {
             input,
             group,
+            coarse,
+            context,
+            previous,
+            related,
             prior,
             old,
             new,

@@ -12,6 +12,7 @@ pub struct DeviceNetwork<'a> {
 
 impl<'a> DeviceNetwork<'a> {
     pub fn new(net: &'a Network) -> Result<Self> {
+        if net.architecture()!=crate::substrate::Architecture::default(){return Err("GPU inference currently supports the original width 16 architecture only".into());}
         if net.eligible() > 64 {
             return Err("GPU substrate supports up to 64 eligible populations".into());
         }
