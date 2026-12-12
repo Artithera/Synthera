@@ -1,5 +1,7 @@
 # First usable language milestone
 
+Language is one evaluation domain for the [continuous substrate](SUBSTRATE.md). These generation and retention requirements still apply to language improvements.
+
 The objective is coherent, original continuations on unseen prompts with less training and inference work. Compare time to a given quality level and quality at a fixed CPU and RAM budget. Follow the [efficiency protocol](RESEARCH.md#how-to-compare-changes) alongside the capability checks below. Statistical probes provide supporting evidence.
 
 ## Windows quick start

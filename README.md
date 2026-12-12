@@ -1,12 +1,24 @@
 # Synthera
 
-**Synthera is a language model research project with one goal. Learn more useful behavior in less time, then deliver it with less compute and memory.**
+**Synthera is a general purpose recurrent learning project. Its goal is to learn reusable behavior with less training time, computation and memory.**
 
-The model is the **Sparse Electrochemical State Fabric (SESF)**. It predicts the next byte using a small set of active recurrent groups. The engine runs on CPU and uses only the Rust standard library. Synthera Studio adds a native Windows interface through Win32 and GDI.
+The **Sparse Electrochemical State Fabric (SESF)** uses sparse populations and persistent neural state. The experimental [continuous substrate](docs/SUBSTRATE.md) accepts numerical observations and discrete symbols through shared interfaces. Each population receives continuous activity and prior context. No neuron is assigned a subject or modality. The original byte engine remains the language baseline and powers Synthera Studio.
 
-**Current result.** On TinyStories, SESF reached **2.6715 bits per byte** on validation against **3.3296** for a frozen bigram. That same checkpoint solved **0 of 8** paired context reversals. The model learned to predict text more accurately. Consistently tracking facts and generating coherent, original text remain open problems.
+**Current evidence.** At 125 ms of measured training CPU time, the adaptive substrate averaged **4.404 bits per byte** on held out mixed prose against **4.722** for the matched electric SESF control. It predicted motion more accurately but struggled with unseen symbolic transformations. Transfer depended on the seed and metric. Greedy text repeated phrases. These short experiments do not establish general intelligence or justify replacing the existing engine.
 
-[Research results](#research-results) · [Run Synthera](#run-synthera) · [Compare models](#compare-models) · [Research library](#research-library)
+[Continuous substrate](docs/SUBSTRATE.md) · [Development and GPU results](docs/DEVELOPMENT.md) · [Language results](#research-results) · [Run Synthera](#run-synthera) · [Research library](#research-library)
+
+## Work with a shared neural state
+
+Use the Rust library or the experimental command line interface. Streams can alternate symbols with normalized vectors. Blank lines separate episodes. A checkpoint contains the adapters, recurrent weights and development state.
+
+```bash
+cargo build --release --locked --bin synthera-substrate
+./target/release/synthera-substrate.exe train-stream train.txt validation.txt experiment.synthera
+./target/release/synthera-substrate.exe predict-stream experiment.synthera observations.txt
+```
+
+The [stream specification and study commands](docs/SUBSTRATE.md) cover training, resume, mixed observations, frozen evaluation and optional Windows GPU batches. The [development study](docs/DEVELOPMENT.md) also covers bank recruitment, component learning rates, slow boundary calibration and the seed 199 failure.
 
 ## What counts as progress
 
@@ -14,7 +26,7 @@ The model is the **Sparse Electrochemical State Fabric (SESF)**. It predicts the
 | --- | --- |
 | Train faster | Wall time and CPU seconds to reach a fixed validation target |
 | Learn more from training | Validation loss and accuracy at equal training bytes and again at equal compute |
-| Train with fewer resources | CPU time, peak RAM and, for a future GPU implementation, GPU time and peak VRAM |
+| Train with fewer resources | CPU time, peak RAM, GPU time, transfer volume and measured device memory |
 | Respond faster | Cold startup, time to first output and sustained generation throughput |
 | Produce better answers | Relevance, coherence, originality, valid text and factual consistency on unseen prompts |
 | Show more intelligence per resource | Correctly use changed facts, retain context and transfer to new tasks under the same latency and memory limits |
@@ -104,7 +116,7 @@ A model can activate two groups per byte yet benefit from keeping more than two 
 | 6 | 97.7 KiB | 1.40 to 1.45× | 1.13 to 1.37× |
 | 8 | 130.3 KiB | 2.07 to 2.18× | 2.10 to 2.15× |
 
-Six slots were the smallest tested cache that consistently beat the control on both inputs. Loss and accuracy stayed the same across cache sizes. The weight figures exclude the router, session, allocator and other process memory. They cannot establish peak RAM usage. Training currently loads all weights. GPU training, GPU inference and comparisons with modern external neural baselines remain open work.
+Six slots were the smallest tested cache that consistently beat the control on both inputs. Loss and accuracy stayed the same across cache sizes. The weight figures exclude the router, session, allocator and other process memory. They cannot establish peak RAM usage. Training currently loads all weights. GPU results are specific to the [training configuration](docs/DEVELOPMENT.md) and [inference workload](docs/SUBSTRATE.md).
 
 ## How SESF works
 
@@ -113,7 +125,7 @@ Six slots were the smallest tested cache that consistently beat the control on b
 3. **Predict.** Active groups contribute to a distribution over 256 possible bytes. Optional associative memory compares relay states against up to 256 earlier positions in the session and blends their observed continuations into the prediction.
 4. **Learn.** The trainer propagates errors through a bounded window. The memory variant also trains the vocabulary head directly so it keeps learning when retrieval supplies the correct byte.
 
-The core uses portable Rust with **zero external crates**. The desktop interface uses handwritten Win32 and GDI bindings. Checkpoints store the model in one versioned `.synthera` file. Existing checkpoints are never overwritten. The engine reads versions 3 through 6. Associative memory alone uses version 5. The optional SESF pathways use version 6. Ordinary models keep their earlier formats.
+The core uses portable Rust with **zero external crates**. The desktop interface uses handwritten Win32 and GDI bindings. Checkpoints store the model in one versioned `.synthera` file. Existing checkpoints are never overwritten. The byte engine reads versions 3 through 7. Development schedules use version 7. The continuous substrate has its own version 8 reader and writer. Studio continues to use the byte engine.
 
 ## Run Synthera
 

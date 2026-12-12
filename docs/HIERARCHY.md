@@ -1,5 +1,7 @@
 # Shared hierarchy research
 
+See [Developmental populations](DEVELOPMENT.md) for the subsequent matched trials, slow boundary calibration and shared state interventions on the original checkpoints.
+
 ## Motivation
 
 The owner's 250M, ten epoch run (1 MiB unique, 10 MiB exposure) improved validation from 2.636130 to 2.144862 BPB, but all epochs solved 0/8 semantic pairs. All five final samples were valid UTF-8 but incoherent. At epoch ten the intact remote context beat donor context by only 0.01543937 BPB at gap 32 and 0.00442682 at gap 96, winning 18/32 blocks at each distance. Reordering was slightly beneficial at gap 32. These measurements motivate a shared temporal representation, not a claim that bank routing alone caused the failure.

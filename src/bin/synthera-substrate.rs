@@ -518,7 +518,7 @@ fn run() -> Result<()> {
             println!("{:?}", String::from_utf8_lossy(&result));
             Ok(())
         }
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

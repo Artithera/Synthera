@@ -1,5 +1,7 @@
 # Sparse Electrochemical State Fabric (SESF) v0.1
 
+This page describes the original byte engine. See the [continuous substrate](SUBSTRATE.md) for shared observation interfaces, latent prediction and learned retention, and [development experiments](DEVELOPMENT.md) for population recruitment in the byte engine.
+
 ## Motivation and invariants
 
 Synthera was redesigned from a narrow symbolic/cognitive application into a **trainable reusable sequence model**. SESF is a single computational substrate, not a controller composed of fixed planner, language or memory modules. Its biological terminology is analogy only. No physical electrical chemistry, protein synthesis, biological claim of equivalence or frontier-scale result is asserted.
@@ -29,7 +31,7 @@ logit[y] = bias[y] + sum(g selected) gain[g,x] * dot(H[g,y,:],v'[g,:]) / sqrt(k*
 P(y|history) = softmax(logit)[y]
 ```
 
-Each group has its own learned embedding `E`, output head `H`, recurrent couplings and retention/gate parameters. Inference has **O(sequence length)** recurrent state space and time for fixed `G,d,k`, but computes all 256 byte logits each step. It cannot yet exploit matmul batching or accelerator throughput.
+Each group in this version has its own learned embedding `E`, output head `H`, recurrent couplings and retention parameters. For fixed `G,d,k`, inference uses constant recurrent state space and time linear in sequence length. It computes all 256 byte logits each step. Later versions support [GPU acceleration](GPU_TRAINING.md) for selected configurations.
 
 At the start of a chunk, score each group with `router[previous_input,g] + 0.08*mean(abs(electrical_state[g]))`. Select the highest `k` scores, with deterministic tie breaking. The router is input conditioned, and its contribution to selected group output is trained through differentiable `gain`, while hard selection itself uses a stop gradient. The mild selected score penalty discourages permanent monopoly but does not guarantee load balance. This is **a heuristic hard routing policy**, not an unbiased policy gradient or soft mixture of experts.
 
