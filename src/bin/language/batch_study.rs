@@ -333,7 +333,7 @@ pub(super) fn gpu_study(args:&[String])->Result<()> {
     let exe=env::current_exe()?;
     let mut csv=File::create(out.join("gpu-study.csv"))?;
     writeln!(csv,"arm,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,total_wall_seconds")?;
-    for (name,backend,resident) in [("cpu","cpu","off"),("hybrid","gpu","off"),("resident","gpu","on")]{
+    for (name,backend,resident) in [("cpu","cpu","off"),("hybrid","gpu","off"),("resident","gpu","on"),("packed","gpu","packed")]{
         console::heading(&format!("250M GPU STUDY | {name}"));
         let dir=out.join(name);let clock=Instant::now();
         let status=Command::new(&exe).arg("--train").arg(&t).arg("--valid").arg(&v).arg("--out").arg(&dir)

@@ -19,6 +19,8 @@ impl Kernel {
     }
     pub fn enable_resident(&mut self,_:usize,_:usize)->Result<()> {Err("resident GPU heads require Windows".into())}
     pub fn resident_enabled(&self)->bool {false}
+    pub fn enable_packed(&mut self)->Result<()> {Err("packed GPU gradients require Windows".into())}
+    fn packed_enabled(&self)->bool {false}
     pub fn invalidate_resident(&mut self) {}
     fn invalidate_cpu_groups(&mut self,_:&[usize],_:&[usize]) {}
     fn prepare_head(&mut self,_:usize,_:&[usize],_:&[f32],_:Option<&[f32]>)->Result<usize> {Err("resident GPU heads require Windows".into())}
@@ -39,7 +41,7 @@ pub(super) struct Batch {
 // Rank by reuse, then fit the exact staging and resident-cache bounds.
 // Large banked models frequently touch many one-record heads: keep these
 // on CPU rather than transfer a full matrix for a single outer product.
-fn choose_groups(counts:&[usize],width:usize,hybrid:bool,resident:bool)->Vec<usize>{
+fn choose_groups(counts:&[usize],width:usize,hybrid:bool,resident:bool,packed:bool)->Vec<usize>{
     let mut order:Vec<_>=counts.iter().enumerate().filter_map(|(g,&n)|
         (n>=if hybrid{4}else{1}).then_some(g)).collect();
     order.sort_unstable_by_key(|&g|(std::cmp::Reverse(counts[g]),g));
@@ -48,7 +50,8 @@ fn choose_groups(counts:&[usize],width:usize,hybrid:bool,resident:bool)->Vec<usi
     let mut used=1;let mut chosen=Vec::new();
     for g in order {
         let n=counts[g];
-        let cost=HEADER+head*(if resident{1}else{2})+n*(2+width+VOCAB+width+width.div_ceil(8));
+        let state=n*(width+width.div_ceil(8));
+        let cost=HEADER+head*(if resident{1}else{2})+n*(2+width+VOCAB)+state+if packed{head/2+state}else{0};
         if chosen.len()==cap || used+cost>MAX_FLOATS {continue;}
         used+=cost;chosen.push(g);
     }
@@ -127,7 +130,7 @@ impl Batch {
         let mut counts=vec![0usize;model.config.groups];
         for step in window {for cell in &step.cells {counts[cell.index]+=1;}}
         let touched:Vec<_>=counts.iter().enumerate().filter_map(|(g,&n)|(n>0).then_some(g)).collect();
-        let selected=choose_groups(&counts,model.config.width,model.config.groups>256,kernel.resident_enabled());
+        let selected=choose_groups(&counts,model.config.width,model.config.groups>256,kernel.resident_enabled(),kernel.packed_enabled());
         if selected.is_empty(){return Ok(None);}
         let offsets=if kernel.resident_enabled() {
             let mut offsets=vec![None;model.config.groups];
@@ -283,13 +286,13 @@ fn selective_gpu_packing_keeps_cold_records_on_cpu()->Result<()>{
     for (g,n) in [(0,1),(1,6),(2,3)] {
         for _ in 0..n {window.push(model.trace_on_group(&mut s,START,b'a',g));}
     }
-    let selected=choose_groups(&[1,6,3],8,true,false);
+    let selected=choose_groups(&[1,6,3],8,true,false,false);
     assert_eq!(selected,vec![1]);
     let (batch,groups,records,_)=Batch::pack_mode(&model,&window,None,Some(&selected))?;
     assert_eq!((groups,records),(1,6));
     for (i,t) in window.iter().enumerate(){assert_eq!(batch.has_state(i,0),t.cells[0].index==1);}
     assert!(batch.heads[0].is_none()&&batch.heads[2].is_none());
-    let chosen=choose_groups(&vec![4;1024],128,true,true);
+    let chosen=choose_groups(&vec![4;1024],128,true,true,false);
     assert!(chosen.len()<=256);
     Ok(())
 }

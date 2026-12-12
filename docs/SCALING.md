@@ -69,3 +69,7 @@ A short opt-in hardware comparison uses fresh 250M chunk models, identical seed 
 ```bash
 ./target/release/synthera-language.exe gpu-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/gpu-study 32
 ```
+
+## Compact resident gradient transfers
+
+`--gpu-resident-heads packed` is an opt-in approximation of the existing resident FP32 path. The device accumulates FP32 gradients, packs pairs of scaled binary16 head gradients into a separate buffer, and writes back the same rounded FP32 values for the device optimizer replay. State adjoints remain FP32. The host expands the packed data before its global norm and authoritative optimizer step; nonfinite gradients reject the update, and automatic mode can fall back to CPU. Staging selection includes the extra compact region. Head-gradient readback bytes are halved, but total transfer savings and speed require measurement. Binary16 rounding can affect convergence; this is not exact FP32 parity. The host still needs current FP32 output heads for per-byte recurrence, so completely eliminating gradient readback requires a new device-side forward path, not just a different optimizer. The four-arm GPU study now includes this packed candidate with existing FP32 resident control. No full-device training or measured speedup claimed.

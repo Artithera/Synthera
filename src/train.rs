@@ -718,12 +718,13 @@ pub struct BatchOptions {
     pub momentum_scale: MomentumScale,
     pub schedule: RateSchedule,
     pub resident_heads: bool,
+    pub packed_gradients:bool,
 }
 impl Default for BatchOptions {
     fn default() -> Self {
         Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
             rate_scale: RateScale::None, reference_bytes: 128,
-            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default(), resident_heads:false }
+            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default(), resident_heads:false,packed_gradients:false }
     }
 }
 impl BatchOptions {
@@ -1092,12 +1093,18 @@ fn train_observed_impl(
     if options.resident_heads && (!momentum || !sparse_momentum || backend==TrainingBackend::Cpu) {
         return Err("resident GPU heads require GPU/auto and sparse momentum".into());
     }
+    if options.packed_gradients && !options.resident_heads{return Err("packed gradients require resident heads".into());}
     let mut head_backend = HeadBackend::new(backend, supported, options.schedule, model.trained_bytes)?;
     if options.resident_heads {
         if let Some(kernel)=&mut head_backend.kernel {
             if let Err(error)=kernel.enable_resident(model.config.groups,model.config.width) {
                 if backend==TrainingBackend::Gpu {return Err(error);}
                 eprintln!("  [Backend] Resident cache unavailable: {error}; using ordinary selection");
+            }else if options.packed_gradients {
+                if let Err(error)=kernel.enable_packed(){
+                    if backend==TrainingBackend::Gpu{return Err(error);}
+                    eprintln!("  [Backend] Packed gradients unavailable: {error}; using FP32 readback");
+                }
             }
         }
     }

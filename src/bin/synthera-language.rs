@@ -158,7 +158,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
-        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off|validation --gpu-resident-heads on|off --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off|validation --gpu-resident-heads on|off|packed --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed hierarchy-hard chunk chunk-fixed chunk-local chunk-ordered chunk-integrated chunk-semantic chunk-stable chunk-wide");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
@@ -247,8 +247,10 @@ fn run(args: &[String]) -> Result<()> {
     let mut schedule=train::RateSchedule {warmup_bytes:get("--warmup-bytes","0").parse()?,
         decay_bytes:get("--decay-bytes","0").parse()?, floor:get("--lr-floor","0.1").parse()?,
         adaptive:match adaptive_mode.as_str(){"on"=>true,"off"|"validation"=>false,_=>return Err("invalid adaptive-lr mode".into())},initial_multiplier:1.0};
-    let resident_heads=match get("--gpu-resident-heads","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid resident-head mode".into())};
-    let mut options=train::BatchOptions { sequences, context, rate_scale, schedule, resident_heads,
+    let resident_mode=get("--gpu-resident-heads","off");
+    let packed_gradients=resident_mode=="packed";
+    let resident_heads=match resident_mode.as_str(){"on"|"packed"=>true,"off"=>false,_=>return Err("invalid resident-head mode".into())};
+    let mut options=train::BatchOptions { sequences, context, rate_scale, schedule, resident_heads,packed_gradients,
         momentum_beta, momentum_scale:momentum_mode,
         update_bytes:flags.get("--update-bytes").map(|s|s.parse::<usize>()).transpose()?,
         reference_bytes:get("--lr-reference-bytes","128").parse()? };
@@ -386,7 +388,7 @@ fn run(args: &[String]) -> Result<()> {
     writeln!(report,"base_trained_bytes={base_trained_bytes}")?;
     if let Some((path,epoch,checksum))=init_source {writeln!(report,"init_source={:?} init_epoch={epoch} prior_train_sha256={checksum}",path)?;}
     writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences} sequence_context={sequence_context} lr_scale={lr_scale} lr_reference_bytes={} effective_credit={effective_credit} update_bytes={} effective_lr={effective_lr} momentum_beta={momentum_beta} momentum_scale={momentum_scale} effective_momentum_beta={effective_beta}",model.pathways(),options.reference_bytes,effective_credit*sequences)?;
-    writeln!(report,"warmup_bytes={} decay_bytes={} lr_floor={} adaptive_lr={} gpu_resident_heads={resident_heads}",schedule.warmup_bytes,schedule.decay_bytes,schedule.floor,schedule.adaptive)?;
+    writeln!(report,"warmup_bytes={} decay_bytes={} lr_floor={} adaptive_lr={} gpu_resident_heads={resident_heads} gpu_packed_gradients={packed_gradients}",schedule.warmup_bytes,schedule.decay_bytes,schedule.floor,schedule.adaptive)?;
     let baseline = bigram(&train, &valid);
     if reasoning_enabled {reasoning::audit(&train,&valid)?;}
     if references {

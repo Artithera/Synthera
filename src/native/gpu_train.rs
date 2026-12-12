@@ -149,6 +149,25 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
     }
 }
 
+// Pack pairs of head gradients as scaled binary16. State adjoints remain
+// FP32. Round the original device gradient too, for consistent replay.
+[numthreads(64,1,1)]
+void pack_gradients(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
+    uint w=(uint)v[0], h=1+5*group.z, n=(uint)v[h];
+    uint size=256*w, head=(uint)v[h+3], state=(uint)v[h+4];
+    uint count=n*(w+(w+7)/8), i=id.x;
+    uint dst=padding+(head-padding2.x)-group.z*(size/2);
+    if(i<size/2) {
+        float a=v[head+2*i], b=v[head+2*i+1];
+        uint x=f32tof16(a*256.0)&65535, y=f32tof16(b*256.0)&65535;
+        v[dst+i]=asfloat(x|(y<<16));
+        v[head+2*i]=f16tof32(x)/256.0;
+        v[head+2*i+1]=f16tof32(y)/256.0;
+    } else if(i<size/2+count) {
+        v[dst+i]=v[state+i-size/2];
+    }
+}
+
 // Replay the CPU's clipped sparse momentum update using device-resident gradients.
 [numthreads(64,1,1)]
 void resident_step(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
@@ -197,6 +216,7 @@ fn tiled_shaders_compile_without_gpu() -> Result<()> {
     compile(c"small_head_main")?;
     compile(c"state_main")?;
     compile(c"resident_step")?;
+    compile(c"pack_gradients")?;
     Ok(())
 }
 
@@ -217,6 +237,9 @@ pub(crate) struct Kernel {
     head_shader: Com,
     small_head_shader: Com,
     state_shader: Com,
+    pack_shader:Option<Com>,
+    packed_layout:Vec<(usize,usize)>,
+    pending_full:usize,
     bounds: Com,
     storage: Com,
     staging: Com,
@@ -248,7 +271,7 @@ impl Kernel {
         let head_shader = create_shader(&device, c"head_main")?;
         let small_head_shader = create_shader(&device, c"small_head_main")?;
         let state_shader = create_shader(&device, c"state_main")?;
-        Ok(Self { device, context, head_shader, small_head_shader, state_shader, bounds, storage: Com::default(), staging: Com::default(),
+        Ok(Self { device, context, head_shader, small_head_shader, state_shader, pack_shader:None,packed_layout:Vec::new(),pending_full:0,bounds, storage: Com::default(), staging: Com::default(),
             view: Com::default(), capacity: 0, pending: 0, peak_local: None,
             upload_bytes: 0, readback_bytes: 0, dispatches: 0, resident:None,
             last_groups:0,cache_hits:0,cache_misses:0,resident_steps:0 })
@@ -277,6 +300,11 @@ impl Kernel {
         Ok(())
     }
     pub fn resident_enabled(&self)->bool {self.resident.is_some()}
+    pub fn enable_packed(&mut self)->Result<()> {
+        if self.resident.is_none()||self.pending!=0{return Err("packed gradients require resident heads".into());}
+        self.pack_shader=Some(create_shader(&self.device,c"pack_gradients")?);Ok(())
+    }
+    pub fn packed_enabled(&self)->bool {self.pack_shader.is_some()}
     pub fn invalidate_resident(&mut self) {
         if let Some(cache)=&mut self.resident {cache.valid.fill(false);}
     }
@@ -383,7 +411,15 @@ impl Kernel {
             || counts.iter().any(|&n|n==0 || n>512) {
             return Err("invalid GPU group record order".into());
         }
-        self.reserve(data.len())?;
+        let full=data.len()-inputs;
+        let size=256*width;
+        self.packed_layout.clear();
+        let packed=if self.packed_enabled(){
+            for &n in &counts {self.packed_layout.push((size,n*(width+width.div_ceil(8))));}
+            full-groups*size/2
+        }else{full};
+        let output_start=if self.packed_enabled(){data.len()}else{inputs};
+        self.reserve(output_start+packed)?;
         // SAFETY: buffer region is in bytes and within capacity; the dispatch
         // bounds are checked above. Mapped contents are copied before Unmap.
         unsafe {
@@ -407,33 +443,58 @@ impl Kernel {
                 set_shader(self.context.0, self.state_shader.0, null_mut(), 0);
                 dispatch(self.context.0, width.div_ceil(8) as u32, max_records.div_ceil(8) as u32, count as u32);
             }
+            if let Some(shader)=&self.pack_shader {
+                let constants=[0,0,1,data.len() as u32,0,0,inputs as u32,0];
+                method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
+                    self.context.0,self.bounds.0,0,null(),constants.as_ptr().cast(),0,0);
+                set_shader(self.context.0,shader.0,null_mut(),0);
+                dispatch(self.context.0,(size/2+records*(width+width.div_ceil(8))).div_ceil(64) as u32,1,groups as u32);
+            }
             let empty=[null_mut(),null_mut()];
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
                 self.context.0, 0, 2, empty.as_ptr(), null());
-            let output = Region { left: (inputs*4) as u32, top: 0, front: 0,
-                right: (data.len()*4) as u32, bottom: 1, back: 1 };
+            let output = Region { left: (output_start*4) as u32, top: 0, front: 0,
+                right: ((output_start+packed)*4) as u32, bottom: 1, back: 1 };
             // Copy only the output range to staging offset zero.
             method!(self.context,46,(Raw,u32,u32,u32,u32,Raw,u32,*const Region)->())(
                 self.context.0, self.staging.0, 0, 0, 0, 0, self.storage.0, 0, &output);
         }
-        self.pending = data.len()-inputs;
+        self.pending=packed;
+        self.pending_full=full;
         self.last_groups=groups;
-        self.upload_bytes += (inputs*4 + buckets.len()*32) as u64;
+        self.upload_bytes += (inputs*4 + (buckets.len()+usize::from(self.packed_enabled()))*32) as u64;
         self.readback_bytes += (self.pending*4) as u64;
-        self.dispatches += (2*buckets.len()) as u64;
+        self.dispatches += (2*buckets.len()+usize::from(self.packed_enabled())) as u64;
         Ok(())
     }
 
     pub fn finish(&mut self, output: &mut [f32]) -> Result<()> {
-        if self.pending == 0 || output.len() != self.pending {
+        if self.pending == 0 || output.len() != self.pending_full {
             return Err("invalid pending GPU training readback".into());
         }
+        let pending=self.pending;
         self.pending = 0;
+        self.pending_full=0;
         unsafe {
             let mut mapped = Data { data: null_mut(), row: 0, depth: 0 };
             check(method!(self.context,14,(Raw,u32,u32,u32,*mut Data)->Status)(
                 self.context.0, self.staging.0, 0, 1, 0, &mut mapped), "GPU training map")?;
-            output.copy_from_slice(std::slice::from_raw_parts(mapped.data.cast::<f32>(), output.len()));
+            let mapped_values=std::slice::from_raw_parts(mapped.data.cast::<f32>(),pending);
+            if self.packed_layout.is_empty(){output.copy_from_slice(mapped_values);}
+            else {
+                let(mut src,mut dst)=(0,0);
+                for &(head,state) in &self.packed_layout {
+                    for i in 0..head/2 {
+                        let bits=mapped_values[src+i].to_bits();
+                        output[dst+2*i]=half(bits as u16)/256.;
+                        output[dst+2*i+1]=half((bits>>16) as u16)/256.;
+                    }
+                    src+=head/2;dst+=head;
+                    output[dst..dst+state].copy_from_slice(&mapped_values[src..src+state]);
+                    src+=state;dst+=state;
+                }
+                debug_assert_eq!(src,pending);debug_assert_eq!(dst,output.len());
+            }
             method!(self.context,15,(Raw,u32)->())(self.context.0, self.staging.0, 0);
         }
         Ok(())
@@ -459,6 +520,29 @@ impl Drop for Kernel {
                 hit_rate,self.cache_hits,self.cache_misses,self.resident_steps);
         }
     }
+}
+
+// Exact IEEE binary16 expansion (including subnormal and nonfinite values).
+fn half(x:u16)->f32{
+    let sign=(u32::from(x&0x8000))<<16;
+    let e=(x>>10)&31;let m=u32::from(x&1023);
+    let bits=match e {
+        0 if m==0=>sign,
+        0=>{let shift=m.leading_zeros()-21;sign|((113-shift)<<23)|(((m<<shift)&1023)<<13)},
+        31=>sign|0x7f800000|(m<<13),
+        _=>sign|((u32::from(e)+112)<<23)|(m<<13),
+    };
+    f32::from_bits(bits)
+}
+#[cfg(test)]
+#[test]
+fn packed_half_expansion(){
+    assert_eq!(half(0x3c00),1.);
+    assert_eq!(half(0xc000),-2.);
+    assert_eq!(half(1),2f32.powi(-24));
+    assert_eq!(half(0x03ff),1023.*2f32.powi(-24));
+    assert!(half(0x7c00).is_infinite());
+    assert!(half(0x7e00).is_nan());
 }
 
 // Same adapter query and SDK interface IDs as the existing projection example.
