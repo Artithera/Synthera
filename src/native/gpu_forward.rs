@@ -13,6 +13,10 @@ pub(crate) struct Forward {
     scratch: Vec<f32>,
     output: Vec<f32>,
     dirty: Vec<bool>,
+    // A sparse momentum step can change any previously visited row of
+    // the active group, even if this window did not contain that input.
+    embeddings: Vec<[bool; 257]>,
+    initialized: bool,
     previous: Vec<u16>,
 }
 
@@ -103,6 +107,8 @@ impl Forward {
             scratch: Vec::new(),
             output: vec![0.; count],
             dirty: vec![true; g],
+            embeddings: vec![[false; 257]; g],
+            initialized: false,
             previous: vec![START; lanes],
         };
         let mut zero = vec![0.; input - state];
@@ -137,6 +143,79 @@ impl Forward {
         }
         k.upload_bytes += (4 * data.len()) as u64;
     }
+    pub(crate) fn carry_optimizer(&mut self, velocity: &[Option<Group>], width: usize) {
+        for (rows, v) in self.embeddings.iter_mut().zip(velocity) {
+            if let Some(v) = v {
+                for (seen, row) in rows.iter_mut().zip(v.embed.chunks_exact(width)) {
+                    *seen = row.iter().any(|&x| x != 0.);
+                }
+            }
+        }
+    }
+
+    fn refresh_group(&mut self, k: &mut Kernel, g: usize, group: &Group, at: usize, width: usize) {
+        let rows = &self.embeddings[g];
+        let mut i = 0;
+        while i < rows.len() {
+            if !rows[i] {
+                i += 1;
+                continue;
+            }
+            let begin = i;
+            while i < rows.len() && rows[i] {
+                i += 1;
+            }
+            self.upload(
+                k,
+                at + begin * width,
+                &group.embed[begin * width..i * width],
+            );
+        }
+        let head = at + group.embed.len();
+        let slot = k.resident.as_ref().and_then(|cache| {
+            cache
+                .slots
+                .iter()
+                .position(|&entry| entry == Some(g))
+                .filter(|&slot| cache.valid[slot] && cache.head_size == group.head.len())
+                .map(|slot| (cache, slot))
+        });
+        if let Some((cache, slot)) = slot {
+            let start = slot * 2 * cache.head_size;
+            let region = Region {
+                left: (4 * start) as u32,
+                top: 0,
+                front: 0,
+                right: (4 * (start + cache.head_size)) as u32,
+                bottom: 1,
+                back: 1,
+            };
+            // SAFETY: both resources are unbound buffers on the same device.
+            // The slot contains the updated head followed by its velocity.
+            // Copy only its head to the corresponding model block.
+            unsafe {
+                method!(k.context,46,(Raw,u32,u32,u32,u32,Raw,u32,*const Region)->())(
+                    k.context.0,
+                    self.storage.0,
+                    0,
+                    (4 * head) as u32,
+                    0,
+                    0,
+                    cache.storage.0,
+                    0,
+                    &region,
+                );
+            }
+        } else {
+            self.upload(k, head, &group.head);
+        }
+        self.scratch.clear();
+        for lane in &group.arrays()[2..] {
+            self.scratch.extend_from_slice(lane);
+        }
+        self.upload(k, head + group.head.len(), &self.scratch);
+    }
+
     pub(crate) fn window(
         &mut self,
         k: &mut Kernel,
@@ -163,17 +242,19 @@ impl Forward {
             if !self.dirty[g] {
                 continue;
             }
-            self.scratch.clear();
-            for a in group.arrays() {
-                self.scratch.extend_from_slice(a);
+            let at = VOCAB + m.router.len() + g * Group::floats(width);
+            if self.initialized {
+                self.refresh_group(k, g, group, at, width);
+            } else {
+                self.scratch.clear();
+                for a in group.arrays() {
+                    self.scratch.extend_from_slice(a);
+                }
+                self.upload(k, at, &self.scratch);
             }
-            self.upload(
-                k,
-                VOCAB + m.router.len() + g * Group::floats(width),
-                &self.scratch,
-            );
             self.dirty[g] = false;
         }
+        self.initialized = true;
         self.scratch.clear();
         self.scratch.resize(self.lanes * credit, 0.);
         for (slot, seq) in self.scratch.chunks_exact_mut(credit).zip(bytes) {
@@ -268,6 +349,7 @@ impl Forward {
                 self.dirty[index] = true;
                 let vector = |j: usize| row[258 + j * width..][..width].to_vec();
                 let input = std::mem::replace(&mut self.previous[lane], u16::from(target));
+                self.embeddings[index][input as usize] = true;
                 let cell = CellTrace {
                     index,
                     gain: row[1],

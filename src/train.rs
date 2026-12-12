@@ -1249,8 +1249,10 @@ fn train_observed_impl(
                 let mut lanes = stream_lanes(model, file, sizes[index], sequences, credit_window)?;
                 #[cfg(windows)]
                 let mut forward=if options.resident_forward {
-                    Some(gpu_head::Forward::new(head_backend.kernel.as_mut().ok_or("GPU unavailable")?,
-                        model,lanes.len(),credit_window)?)
+                    let mut f=gpu_head::Forward::new(head_backend.kernel.as_mut().ok_or("GPU unavailable")?,
+                        model,lanes.len(),credit_window)?;
+                    if index>0 {f.carry_optimizer(&work.group_velocity,model.config.width);}
+                    Some(f)
                 } else {None};
                 let mut file_done = 0u64;
                 while lanes.iter().any(|lane| lane.remaining > 0) {
@@ -2245,6 +2247,37 @@ fn resident_forward_matches_carried_cpu()->Result<()>{
                 assert!(x.iter().zip(y).all(|(p,q)|(p-q).abs()<0.0001));
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore="requires a physical Direct3D 11 GPU"]
+fn resident_forward_reads_replayed_heads()->Result<()>{
+    let mut model=Model::new(Config{groups:8,active:1,width:32,chunk:1,seed:101})?;
+    model.enable_pathways("electric,banked")?;
+    let mut backend=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
+    let kernel=backend.kernel.as_mut().unwrap();
+    kernel.enable_resident(8,32)?;
+    kernel.enable_packed()?;
+    let mut forward=gpu_head::Forward::new(kernel,&model,1,32)?;
+    let mut work=Workspace{sparse_router:true,sparse_momentum:true,..Workspace::default()};
+    work.rates.head=0.4;
+    work.group_velocity.resize_with(8,||None);
+    work.velocity.resize(VOCAB,0.);
+    let mut cpu=model.session();
+    let mut input=START;
+    for bytes in [b"blue blue blue".as_slice(),b"the bright sky",b"blue sky",b"bright blue sky"] {
+        let traces=forward.window(backend.kernel.as_mut().unwrap(),&model,&[bytes],&mut Vec::new())?;
+        for t in &traces {
+            let p=model.predict(&mut cpu,input);
+            assert_eq!(cpu.active_groups(),&[t.cells[0].index]);
+            assert!(p.iter().zip(t.probabilities).all(|(x,y)|(x-y).abs()<1e-5));
+            cpu.observe(&p,t.target);
+            input=t.target.into();
+        }
+        backend.update(&mut model,&traces,0.2,None,&mut work)?;
     }
     Ok(())
 }
