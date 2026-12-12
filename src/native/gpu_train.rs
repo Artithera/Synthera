@@ -201,10 +201,15 @@ void resident_step(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
     resident[offset]=weight;
 }";
 
+#[path="gpu_forward.rs"]
+mod forward;
+pub(crate) use forward::Forward;
+
 fn compile(entry: &std::ffi::CStr) -> Result<Com> {
+    let source=if entry==c"forward_main"{&include_bytes!("forward.hlsl")[..]}else{HLSL};
     let (mut blob, mut errors) = (Com::default(), Com::default());
     unsafe {
-        let status = D3DCompile(HLSL.as_ptr(), HLSL.len(), null(), null_mut(), null_mut(),
+        let status = D3DCompile(source.as_ptr(), source.len(), null(), null_mut(), null_mut(),
             entry.as_ptr().cast(), c"cs_5_0".as_ptr().cast(), 0, 0, &mut blob.0, &mut errors.0);
         if status < 0 && !errors.0.is_null() {
             let bytes = std::slice::from_raw_parts(method!(errors,3,()->Raw)(errors.0).cast::<u8>(),
@@ -232,6 +237,7 @@ fn create_shader(device: &Com, entry: &std::ffi::CStr) -> Result<Com> {
 #[cfg(test)]
 #[test]
 fn tiled_shaders_compile_without_gpu() -> Result<()> {
+    compile(c"forward_main")?;
     compile(c"head_main")?;
     compile(c"small_head_main")?;
     compile(c"state_main")?;

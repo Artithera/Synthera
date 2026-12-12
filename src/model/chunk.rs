@@ -11,6 +11,35 @@ const SCALE:f32=0.176776695;
 const TARGET:f32=0.25;
 const RATIO:f32=0.03;
 pub(crate) type V=[f32;D];
+
+/// Optional controller for a stage pinned at its forced maximum length.
+/// Only optional decisions can move across the threshold. Forced events
+/// consume part of the target event budget. Use the previous window only.
+pub(crate) fn calibrate_slow<'a>(weights:&mut [f32], traces:impl Iterator<Item=&'a Trace>, lr:f32) {
+    let mut logits=Vec::new();
+    let (mut inputs,mut forced,mut actual)=(0usize,0usize,0usize);
+    for e in traces.filter_map(|trace|trace.slow.as_ref()) {
+        inputs+=1;
+        actual+=usize::from(e.event);
+        if e.old.count>=8 {forced+=1;}
+        else if e.old.count>=2 {
+            let p=e.p.clamp(1e-6,1.-1e-6);
+            logits.push((p/(1.-p)).ln());
+        }
+    }
+    if logits.is_empty() || inputs<8 || lr==0. {return;}
+    let target=(inputs as f32*TARGET).round() as usize;
+    if target==actual {return;}
+    logits.sort_unstable_by(|a,b|b.total_cmp(a));
+    let wanted=target.saturating_sub(forced).min(logits.len());
+    let offset=if actual<target {
+        (-logits[wanted.saturating_sub(1)]+0.01).max(0.)
+    }else{
+        (-logits[wanted.min(logits.len()-1)]-0.01).min(0.)
+    };
+    // Bound the direct bias step separately from gradient momentum.
+    weights[EMB+STAGE]+=offset.clamp(-0.25,0.25)*lr.min(1.);
+}
 #[derive(Clone,Copy,Default,Debug)]
 struct Stage {
     prev:V,sum:V,h:V,smooth:V,count:usize,
@@ -279,6 +308,23 @@ impl Backward {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_calibration_moves_only_bias_and_ignores_forced_events() {
+        let mut weights=initialize(73);
+        let old=weights.clone();
+        let mut state=State::default();
+        let steps:Vec<_>=(0..512).map(|_|forward(&weights,&mut state,65,&[0.;8],
+            &mut [0.;VOCAB],Mode::Stable,true).unwrap()).collect();
+        let traces=||steps.iter().map(Box::as_ref);
+        calibrate_slow(&mut weights,traces().filter(|t|t.slow.as_ref().is_some_and(|e|e.old.count==8)),1.);
+        assert_eq!(weights,old);
+        calibrate_slow(&mut weights,traces(),0.);
+        assert_eq!(weights,old);
+        calibrate_slow(&mut weights,traces(),1.);
+        let change=weights[EMB+STAGE]-old[EMB+STAGE];
+        assert!(change>0. && change<=0.25);
+        assert_eq!(weights.iter().zip(old).filter(|(x,y)|**x!=*y).count(),1);
+    }
     #[test]
     fn coarse_transforms_execute_only_on_events_and_trace_matches(){
         let mut w=initialize(73);w[HEAD..].fill(0.01);

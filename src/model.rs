@@ -236,7 +236,7 @@ pub(crate) struct CellTrace {
     pub features: Vec<f32>,
     pub new_c: Vec<f32>,
     pub activation: Vec<f32>,
-    activation_slope: Option<Vec<f32>>,
+    pub(crate) activation_slope: Option<Vec<f32>>,
     pub gate: Vec<f32>,
     pub rc: Vec<f32>,
     pub rp: Vec<f32>,
@@ -351,12 +351,13 @@ impl Model {
 
     /// Attach independently testable SESF pathways. Existing weights are never reset.
     pub fn enable_pathways(&mut self, spec: &str) -> Result<()> {
-        let f = fabric::Fabric::parse(&self.config, spec)?;
+        let mut f = fabric::Fabric::parse(&self.config, spec)?;
         if self.fabric.flags == f.flags { return Ok(()); }
         if self.fabric.flags != 0 {
             if !f.hierarchy_extension_of(&self.fabric) {return Err("cannot replace learned SESF pathways".into());}
         }
         if f.selective() { self.enable_memory(); }
+        if let Some(spec)=self.development(){f.configure(&self.config,spec,self.trained_bytes)?;}
         self.fabric = f;
         Ok(())
     }

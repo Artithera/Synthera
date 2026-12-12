@@ -215,6 +215,7 @@ fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
 struct Workspace {
     rates: ComponentRates,
     balance_slow: bool,
+    calibrate_slow: bool,
     groups: Vec<Group>,
     velocity: Vec<f32>,
     sparse_momentum: bool,
@@ -575,6 +576,13 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 (drive..router,rates.router),(router..end,rates.shared)] {
                 apply(&mut model.fabric.weights[r.clone()],Some(&path.grad[r]),rate);
             }
+            if work.calibrate_slow {
+                let step_size=learning_rate*rates.shared;
+                crate::model::chunk::calibrate_slow(&mut model.fabric.weights,window.iter().filter_map(|t|t.chunk.as_deref()),step_size);
+                if mode.wide(){
+                    crate::model::chunk::calibrate_slow(&mut model.fabric.weights[router..],window.iter().filter_map(|t|t.wide_chunk.as_deref()),step_size);
+                }
+            }
         } else {apply(&mut model.fabric.weights, Some(&path.grad),rates.shared);}
     }
     if let (Some(weights), Some(backward)) = (&mut model.memory, memory) {
@@ -735,8 +743,10 @@ pub enum MomentumScale { Fixed, Bytes }
 /// optionally sets the total byte budget per optimizer step.
 #[derive(Clone, Copy, Debug)]
 pub struct BatchOptions {
+    pub resident_forward:bool,
     pub rates:ComponentRates,
     pub balance_slow:bool,
+    pub calibrate_slow:bool,
     pub sequences: usize,
     pub context: SequenceContext,
     pub update_bytes: Option<usize>,
@@ -764,7 +774,7 @@ impl ComponentRates {
 impl Default for BatchOptions {
     fn default() -> Self {
         Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
-            rates:ComponentRates::default(),balance_slow:false,
+            rates:ComponentRates::default(),balance_slow:false,calibrate_slow:false,resident_forward:false,
             rate_scale: RateScale::None, reference_bytes: 128,
             momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default(), resident_heads:false,packed_gradients:false }
     }
@@ -1142,7 +1152,13 @@ fn train_observed_impl(
     let supported = !model.has_memory() && credit_window * sequences <= 512
         && model.config.width <= 512 && model.config.active <= 4;
     options.rates.validate()?;
-    if options.balance_slow && !model.fabric.chunk_mode().is_some_and(crate::model::chunk::Mode::stable){
+    if options.resident_forward && (!cfg!(windows) || backend!=TrainingBackend::Gpu ||
+        sequences<2 || options.context!=SequenceContext::Carry || (momentum && !sparse_momentum) ||
+        model.pathways()!="electric,banked" || model.config.active!=1 || model.routing_interval()!=1 ||
+        model.config.width>256 || model.development().is_some()) {
+        return Err("resident forward requires Windows, GPU, 2 to 8 carried sequences, electric,banked, width <=256, one group per byte, no development and SGD or sparse momentum".into());
+    }
+    if (options.balance_slow || options.calibrate_slow) && !model.fabric.chunk_mode().is_some_and(crate::model::chunk::Mode::stable){
         return Err("slow balancing requires chunk-stable or chunk-wide".into());
     }
     if options.resident_heads && (!momentum || !sparse_momentum || backend==TrainingBackend::Cpu) {
@@ -1192,6 +1208,7 @@ fn train_observed_impl(
         work.independent_sequences = sequences > 1;
         work.rates=options.rates;
         work.balance_slow=options.balance_slow;
+        work.calibrate_slow=options.calibrate_slow;
         work.sparse_router = model.fabric.banked() && (!momentum || sparse_momentum);
         work.momentum_decay = Some(options.resolve_momentum(credit_window * sequences)?);
         if momentum {
@@ -1230,9 +1247,26 @@ fn train_observed_impl(
         for (index, file) in files.iter().enumerate() {
             if sequences > 1 && options.context == SequenceContext::Carry {
                 let mut lanes = stream_lanes(model, file, sizes[index], sequences, credit_window)?;
+                #[cfg(windows)]
+                let mut forward=if options.resident_forward {
+                    Some(gpu_head::Forward::new(head_backend.kernel.as_mut().ok_or("GPU unavailable")?,
+                        model,lanes.len(),credit_window)?)
+                } else {None};
                 let mut file_done = 0u64;
                 while lanes.iter().any(|lane| lane.remaining > 0) {
-                    let window = carried_window(model, &mut lanes, credit_window, &mut work.sequence_starts)?;
+                    #[cfg(windows)]
+                    let window=if let Some(f)=&mut forward {
+                        for lane in &mut lanes {
+                            let count=lane.remaining.min(credit_window as u64) as usize;
+                            lane.bytes.resize(count,0);
+                            lane.reader.read_exact(&mut lane.bytes)?;
+                            lane.remaining-=count as u64;
+                        }
+                        let slices:Vec<_>=lanes.iter().map(|lane|lane.bytes.as_slice()).collect();
+                        f.window(head_backend.kernel.as_mut().ok_or("GPU unavailable")?,model,&slices,&mut work.sequence_starts)?
+                    }else{carried_window(model,&mut lanes,credit_window,&mut work.sequence_starts)?};
+                    #[cfg(not(windows))]
+                    let window=carried_window(model,&mut lanes,credit_window,&mut work.sequence_starts)?;
                     let count = window.len() as u64;
                     for trace in &window {
                         metrics.record(&trace.probabilities, trace.target);
@@ -1245,7 +1279,7 @@ fn train_observed_impl(
                     epoch_done += count;
                     file_done += count;
                     model.fabric.rewire(&model.config, model.trained_bytes, &mut work.velocity);
-                    recycle_carried(&mut lanes, window);
+                    if !options.resident_forward {recycle_carried(&mut lanes,window);}
                     on_event(model, TrainingEvent::Progress(snapshot(
                         index + 1, file, file_done, sizes[index], epoch_done,
                         &metrics, &epoch_metrics, &optimizer, model.trained_bytes, &head_backend.rate,
@@ -2156,6 +2190,61 @@ fn packed_resident_updates_track_fp32()->Result<()>{
             assert!(x.iter().zip(y).all(|(a,b)|(a-b).abs()<0.001));
         }
     }
+    }
+    Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore="requires a physical Direct3D 11 GPU"]
+fn resident_forward_matches_carried_cpu()->Result<()>{
+    let mut kernel=gpu_head::Kernel::new()?;
+    for (groups,width) in [(7,13),(129,32),(256,128)]{
+        let mut cpu=Model::new(Config{groups,active:1,width,chunk:16,seed:199})?;
+        cpu.enable_pathways("electric,banked")?;
+        cpu.set_routing_interval(1)?;
+        let mut gpu=cpu.clone();
+        let mut forward=gpu_head::Forward::new(&mut kernel,&gpu,2,24)?;
+        let mut lanes=[cpu.session(),cpu.session()];
+        let mut inputs=[START;2];
+        let mut a=Workspace{independent_sequences:true,sparse_router:true,..Workspace::default()};
+        let mut b=Workspace{independent_sequences:true,sparse_router:true,..Workspace::default()};
+        let mut max=0f32;
+        for round in 0..4{
+            let text:[&[u8];2]=if round==3{[b"hi",b"f"]}else{[b"Once there was a blue ox",b"The box is still yellow."]};
+            let mut expected=Vec::new();
+            a.sequence_starts.clear();
+            for (i,bytes) in text.iter().enumerate(){
+                a.sequence_starts.push(expected.len());
+                for &target in *bytes {
+                    let t=cpu.trace(&mut lanes[i],inputs[i],target);
+                    lanes[i].observe(&t.probabilities,target);
+                    inputs[i]=target.into();
+                    expected.push(t);
+                }
+            }
+            let actual=forward.window(&mut kernel,&gpu,&text,&mut b.sequence_starts)?;
+            assert_eq!(a.sequence_starts,b.sequence_starts);
+            assert_eq!(actual.len(),expected.len());
+            for (i,(x,y)) in expected.iter().zip(&actual).enumerate(){
+                assert_eq!((x.input,x.target,x.cells[0].index),(y.input,y.target,y.cells[0].index),"groups={groups}, round={round}, byte={i}");
+                for (p,q) in x.probabilities.iter().zip(&y.probabilities){
+                    max=max.max((p-q).abs());
+                }
+                for (p,q) in x.cells[0].new_v.iter().zip(&y.cells[0].new_v){
+                    assert!((p-q).abs()<0.0001,"{p} vs {q}");
+                }
+            }
+            update_objective::<true,{usize::MAX}>(&mut cpu,&expected,0.1,None,&mut a).unwrap();
+            update_objective::<true,{usize::MAX}>(&mut gpu,&actual,0.1,None,&mut b).unwrap();
+        }
+        eprintln!("resident forward groups={groups} width={width} max_probability_error={max}");
+        assert!(max<1e-5);
+        for (a,b) in cpu.groups.iter().zip(&gpu.groups) {
+            for (x,y) in a.arrays().into_iter().zip(b.arrays()) {
+                assert!(x.iter().zip(y).all(|(p,q)|(p-q).abs()<0.0001));
+            }
+        }
     }
     Ok(())
 }
