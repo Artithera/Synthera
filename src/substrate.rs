@@ -7,9 +7,9 @@ use crate::{
 mod learning;
 #[cfg(test)]
 mod tests;
-pub use learning::{Learner, Loss};
 #[cfg(windows)]
 pub use crate::train::DeviceNetwork;
+pub use learning::{Credit, Learner, Loss};
 pub const D: usize = 16;
 pub type Frame = [f32; D];
 const M: usize = D * D;
@@ -224,6 +224,25 @@ impl Network {
     }
     pub fn channels(&self, state: &State) -> Frame {
         project(&self.weights[VECTOR..FORECAST], &state.representation)
+    }
+    /// Roll the same latent map forward without observing future inputs or
+    /// changing session state. Only the first step is used during inference.
+    pub fn predict_latent(&self, state: &State, horizon: usize) -> Result<Frame> {
+        self.check(state)?;
+        if self.config.latent_weight == 0.
+            || !(1..=4).contains(&horizon)
+            || state.selected.is_none()
+        {
+            return Err(
+                "latent prediction requires an observation, prediction enabled and horizon 1..=4"
+                    .into(),
+            );
+        }
+        let mut z = state.prediction;
+        for _ in 1..horizon {
+            z = project(&self.weights[FORECAST..BASE], &z);
+        }
+        Ok(z)
     }
     pub fn symbols(&self, state: &State) -> [f32; 256] {
         self.distribution(&state.representation)

@@ -61,17 +61,41 @@ fn episode() -> Vec<(Signal, Signal)> {
 }
 #[test]
 fn unrolled_gates_and_prediction_error_match_numeric_gradient() {
+    for horizon in [1, 2, 4] {
+        check_gradient(horizon);
+    }
+}
+fn check_gradient(horizon: usize) {
     let mut net = fixture();
     let pairs = episode();
-    let mut trainer = Learner::default();
-    trainer
+    let mut trainer = Learner::with_policy(Credit::Full, horizon).unwrap();
+    let loss = trainer
         .train(&mut net.clone(), &mut net.state(), &pairs, 0.01)
         .unwrap();
+    assert_eq!(
+        loss.auxiliary_targets,
+        match horizon {
+            1 => 0,
+            2 => 13,
+            _ => 24,
+        }
+    );
     let score = |net: &Network| {
         let mut state = net.state();
         let mut sum = 0f64;
-        for &(a, b) in &pairs {
+        for (i, &(a, b)) in pairs.iter().enumerate() {
             net.observe(&mut state, a).unwrap();
+            for k in [2, 4] {
+                if k <= horizon && i + k <= pairs.len() {
+                    let p = net.predict_latent(&state, k).unwrap();
+                    let target = net.encode(pairs[i + k - 1].1);
+                    for j in 0..D {
+                        sum += 0.25
+                            * f64::from(net.config.latent_weight)
+                            * f64::from(p[j] - target[j]).powi(2);
+                    }
+                }
+            }
             let y = net.encode(b);
             for j in 0..D {
                 sum += 0.5
@@ -142,6 +166,31 @@ fn learns_both_ports_and_leaves_dormant_weights_untouched() {
     assert_eq!(original.weights[local(1)..], net.weights[local(1)..]);
 }
 
+#[test]
+fn sparse_scratch_and_selective_credit_are_bounded() -> Result<()> {
+    let mut net = Network::new(Config {
+        populations: 1024,
+        initial: 1024,
+        ..Default::default()
+    })?;
+    let mut state = net.state();
+    assert!(net.predict_latent(&state, 1).is_err());
+    assert!(Learner::with_policy(Credit::Full, 3).is_err());
+    let mut learner = Learner::with_policy(Credit::Selective, 4)?;
+    let pair = [(Signal::Start, Signal::Symbol(0))];
+    let first = learner.train(&mut net, &mut state, &pair, 0.1)?;
+    assert_eq!(first.population_updates, 1);
+    assert_eq!(learner.grad.len(), local(1));
+    assert_eq!(net.predict_latent(&state, 1)?, *state.predicted_latent());
+    assert!(net.predict_latent(&state, 5).is_err());
+    let old = net.weights.clone();
+    net.recent = 4.;
+    let result = learner.train(&mut net, &mut state, &pair, 0.1)?;
+    assert_eq!(result.population_updates, 0);
+    assert_eq!(old[BASE..], net.weights[BASE..]);
+    assert_ne!(old[DECODE..VECTOR], net.weights[DECODE..VECTOR]);
+    Ok(())
+}
 #[test]
 fn growth_needs_both_exposure_and_progress() {
     let mut n = fixture();

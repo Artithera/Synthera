@@ -14,8 +14,12 @@ use synthera::{
 };
 #[path = "../benchmark_passages.rs"]
 mod benchmark_passages;
+#[path = "substrate/compare.rs"]
+mod compare;
 #[path = "substrate/stream.rs"]
 mod stream;
+#[path = "substrate/transformer.rs"]
+mod transformer;
 #[path = "substrate/worlds.rs"]
 mod worlds;
 use worlds::*;
@@ -163,7 +167,12 @@ fn study(args: &[String], budget: bool) -> Result<()> {
     if !(4..=64).contains(&kib) {
         return Err("study expects 4 to 64 KiB per condition".into());
     }
-    let train = prefix(&args[0], kib * 1024)?;
+    let out = prepare(args, kib * 1024)?;
+    run_study(out, kib, budget)
+}
+
+fn prepare(args: &[String], size: usize) -> Result<&Path> {
+    let train = prefix(&args[0], size)?;
     let valid = prefix(&args[1], VALID)?;
     if fs::canonicalize(&args[0])? == fs::canonicalize(&args[1])? {
         return Err("duplicate paths".into());
@@ -184,6 +193,10 @@ fn study(args: &[String], budget: bool) -> Result<()> {
         &out.join("language.train"),
         &out.join("language.valid"),
     )?;
+    Ok(out)
+}
+
+fn run_study(out: &Path, kib: usize, budget: bool) -> Result<()> {
     let mut result = File::create(out.join("results.csv"))?;
     writeln!(result,"seed,arm,task,examples,stored,eligible,visited,bpb,rmse,accuracy,bigram_accuracy,copy_accuracy,source_before,source_after,train_s,cpu_s,eval_s,peak_bytes")?;
     let start = Instant::now();
@@ -488,6 +501,8 @@ fn device_check(model: &str, file: &str, task: &str) -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("compare") => compare::study(&args[1..]),
+        Some("compare-worker") => compare::worker(&args[1..]),
         Some("study") => study(&args[1..],false),
         Some("budget") => study(&args[1..],true),
         Some("train-stream") => stream::train_stream(&args[1..]),
@@ -518,7 +533,7 @@ fn run() -> Result<()> {
             println!("{:?}", String::from_utf8_lossy(&result));
             Ok(())
         }
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

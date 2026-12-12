@@ -7,19 +7,37 @@ pub struct Loss {
     pub vectors: usize,
     pub squared_error: f64,
     pub latent_error: f64,
+    pub auxiliary_targets: usize,
+    pub population_updates: usize,
+}
+
+/// Credit affects training only. All policies use the same causal forward pass.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Credit {
+    #[default]
+    Full,
+    /// Differentiate each transition with its previous state held fixed.
+    Local,
+    /// Stop temporal credit and skip local updates on familiar transitions.
+    Selective,
 }
 
 /// Scratch belongs to one trainer. No activation history lives in a checkpoint.
 #[derive(Default)]
 pub struct Learner {
+    credit: Credit,
+    horizon: usize,
     steps: Vec<Step>,
     pub(super) grad: Vec<f32>,
     adj: Vec<Traces>,
     touched: Vec<usize>,
-    seen: Vec<bool>,
+    slots: Vec<usize>,
+    rows: Vec<usize>,
 }
 
 fn outer(grad: &mut [f32], w: &[f32], x: &Frame, up: f32, dx: &mut Frame) {
+    let grad = &mut grad[..D];
+    let w = &w[..D];
     for j in 0..D {
         grad[j] += up * x[j];
         dx[j] += up * w[j];
@@ -27,6 +45,19 @@ fn outer(grad: &mut [f32], w: &[f32], x: &Frame, up: f32, dx: &mut Frame) {
 }
 
 impl Learner {
+    /// Optional training policy, independent of model storage. Horizon 4
+    /// supervises offsets 1, 2 and 4. Horizon 1 preserves ordinary training.
+    pub fn with_policy(credit: Credit, horizon: usize) -> Result<Self> {
+        if !matches!(horizon, 1 | 2 | 4) {
+            return Err("expected prediction horizon 1, 2 or 4".into());
+        }
+        Ok(Self {
+            credit,
+            horizon,
+            ..Self::default()
+        })
+    }
+
     /// Each pair is an observation and its desired next observation. Outputs
     /// may have a different interface from inputs. Reset State between episodes.
     pub fn train(
@@ -37,6 +68,9 @@ impl Learner {
         lr: f32,
     ) -> Result<Loss> {
         net.check(state)?;
+        if self.horizon > 1 && net.config.latent_weight == 0. {
+            return Err("longer horizons require latent prediction".into());
+        }
         if !(1..=256).contains(&pairs.len()) || !(0.0..=1.0).contains(&lr) || lr == 0. {
             return Err("expected 1 to 256 steps and a learning rate in (0,1]".into());
         }
@@ -53,29 +87,68 @@ impl Learner {
         }
         self.steps.clear();
         self.touched.clear();
-        self.grad.resize(net.weights.len(), 0.);
-        self.seen.resize(net.config.populations, false);
-        self.adj.resize(net.config.populations, Traces::default());
-        self.grad[..BASE].fill(0.);
-        for &(a, _) in pairs {
+        self.grad.truncate(BASE);
+        self.grad.resize(BASE, 0.);
+        self.slots.resize(net.live, usize::MAX);
+        self.adj.clear();
+        // Clear and scan only the adapters used in this window. Continuous
+        // episodes previously paid for both 256 symbol tables at every update.
+        self.rows.clear();
+        let mut used = [false; 257];
+        let (mut symbols, mut vectors) = (false, false);
+        for &(a, b) in pairs {
+            if let Some(i) = a.row() {
+                if !used[i] {
+                    used[i] = true;
+                    self.rows.push(i);
+                    self.grad[i * D..(i + 1) * D].fill(0.);
+                }
+            }
+            symbols |= matches!(b, Signal::Symbol(_));
+            vectors |= matches!(b, Signal::Channels(_));
             let step = net.forward(state, a);
             let g = step.group;
-            if !self.seen[g] {
-                self.seen[g] = true;
+            if self.slots[g] == usize::MAX {
+                self.slots[g] = self.touched.len();
                 self.touched.push(g);
-                self.grad[local(g)..local(g + 1)].fill(0.);
-                self.adj[g] = Traces::default();
+                self.grad.resize(local(self.touched.len()), 0.);
+                self.adj.push(Traces::default());
             }
             self.steps.push(step);
         }
-        for &g in &self.touched {
-            self.seen[g] = false;
+        let adapters = [
+            symbols.then_some(DECODE..VECTOR),
+            vectors.then_some(VECTOR..FORECAST),
+            (net.config.latent_weight > 0.).then_some(FORECAST..BASE),
+        ];
+        for r in adapters.iter().flatten() {
+            self.grad[r.clone()].fill(0.);
         }
         let loss = self.reverse(net, pairs);
-        let ranges =
-            || std::iter::once(0..BASE).chain(self.touched.iter().map(|&g| local(g)..local(g + 1)));
-        let norm = ranges()
-            .map(|r| self.grad[r].iter().map(|x| x * x).sum::<f32>())
+        for &g in &self.touched {
+            self.slots[g] = usize::MAX;
+        }
+        // Preserve the original flat reduction order for clipping. Skipping
+        // unused rows must not change the scale of the gradient.
+        self.rows.sort_unstable();
+        let shared = || {
+            self.rows
+                .iter()
+                .map(|&i| i * D..(i + 1) * D)
+                .chain(adapters.iter().flatten().cloned())
+        };
+        let blocks = || {
+            self.touched
+                .iter()
+                .enumerate()
+                .map(|(s, &g)| (local(g), local(s)..local(s + 1)))
+        };
+        let shared_norm = shared()
+            .flat_map(|r| &self.grad[r])
+            .map(|x| x * x)
+            .sum::<f32>();
+        let norm = std::iter::once(shared_norm)
+            .chain(blocks().map(|(_, r)| self.grad[r].iter().map(|x| x * x).sum::<f32>()))
             .sum::<f32>()
             .sqrt();
         if !norm.is_finite() {
@@ -92,8 +165,11 @@ impl Learner {
             1.
         };
         let eta = lr * factor / (n as f32).max(norm);
-        for r in ranges() {
-            for (w, d) in net.weights[r.clone()].iter_mut().zip(&self.grad[r]) {
+        for (start, r) in shared().map(|r| (r.start, r)).chain(blocks()) {
+            for (w, d) in net.weights[start..start + r.len()]
+                .iter_mut()
+                .zip(&self.grad[r])
+            {
                 *w = (*w - eta * d).clamp(-8., 8.);
             }
         }
@@ -107,7 +183,7 @@ impl Learner {
         let mut next_prediction = [0.; D];
         let w = &net.weights;
         let grad = &mut self.grad;
-        for (t, &(_, target)) in self.steps.iter().zip(pairs).rev() {
+        for (index, (t, &(_, target))) in self.steps.iter().zip(pairs).enumerate().rev() {
             let mut dh = next_h;
             match target {
                 Signal::Symbol(b) => {
@@ -142,8 +218,47 @@ impl Learner {
             // Stop the target gradient. A prediction also affects the next
             // residual, whose derivative is carried through this window.
             let expected = net.encode(target);
+            // Reuse the one step map for a closed latent rollout. The future
+            // observations enter only the loss, never routing or state.
+            if self.horizon > 1 {
+                let k = match self.horizon.min(pairs.len() - index) {
+                    3 => 2,
+                    n => n,
+                };
+                let mut z = [t.forecast; 4];
+                for i in 1..k {
+                    z[i] = project(&w[FORECAST..], &z[i - 1]);
+                }
+                let mut dz = [0.; D];
+                for i in (1..k).rev() {
+                    if (i + 1).is_power_of_two() {
+                        let y = net.encode(pairs[index + i].1);
+                        loss.auxiliary_targets += 1;
+                        for j in 0..D {
+                            dz[j] += 0.5 * net.config.latent_weight * (z[i][j] - y[j]);
+                        }
+                    }
+                    let mut prev = [0.; D];
+                    for j in 0..D {
+                        let at = FORECAST + j * D;
+                        outer(
+                            &mut grad[at..],
+                            &w[at..],
+                            &z[i - 1],
+                            dz[j] * (1. - z[i][j].powi(2)),
+                            &mut prev,
+                        );
+                    }
+                    dz = prev;
+                }
+                for j in 0..D {
+                    next_prediction[j] += dz[j];
+                }
+            }
+            let mut error = 0.;
             for j in 0..D {
                 let d = t.forecast[j] - expected[j];
+                error += d * d;
                 loss.latent_error += f64::from(d * d) / D as f64;
                 if net.config.latent_weight > 0. {
                     let delta = (net.config.latent_weight * d + next_prediction[j])
@@ -153,11 +268,22 @@ impl Learner {
                 }
             }
             let at = local(t.group);
+            let slot = self.slots[t.group];
+            if self.credit == Credit::Selective && net.steps > 0 && error < net.recent * D as f32 {
+                // Hold this population and embedding fixed. Cut the path
+                // through its state, but keep direct readout supervision.
+                next_h = [0.; D];
+                next_prediction = [0.; D];
+                self.adj[slot] = Traces::default();
+                continue;
+            }
+            loss.population_updates += 1;
             let mut dx = [0.; D];
             let mut de = [0.; D];
             let mut prior = [0.; D];
             let mut gain = 0.;
-            let adj = &mut self.adj[t.group];
+            let adj = &mut self.adj[slot];
+            let block = &mut grad[local(slot)..local(slot + 1)];
             for j in 0..D {
                 let k = at + KEY + j;
                 let dz = dh[j] * (1. - t.h[j] * t.h[j]);
@@ -171,11 +297,11 @@ impl Learner {
                     let db = dp * (t.new.chemical[j] - t.old.protein[j]) * b * (1. - b);
                     let dc = adj.chemical[j] + 0.6 * dv + b * dp;
                     let da = (dc * (t.v[j] - t.old.chemical[j]) + db * w[k + 5 * D]) * a * (1. - a);
-                    grad[k + 4 * D] += db;
-                    grad[k + 5 * D] += db * a;
-                    grad[k + D] += da;
-                    grad[k + 2 * D] += da * t.v[j];
-                    grad[k + 3 * D] += da * t.error[j].abs();
+                    block[KEY + j + 4 * D] += db;
+                    block[KEY + j + 5 * D] += db * a;
+                    block[KEY + j + D] += da;
+                    block[KEY + j + 2 * D] += da * t.v[j];
+                    block[KEY + j + 3 * D] += da * t.error[j].abs();
                     de[j] = da * w[k + 3 * D] * t.error[j].signum();
                     signal += dc * a + da * w[k + 2 * D];
                     adj.protein[j] = dp * (1. - b);
@@ -183,10 +309,16 @@ impl Learner {
                 }
                 let drive = signal * (1. - t.v[j] * t.v[j]);
                 let i = at + j * D;
-                outer(&mut grad[i..], &w[i..], &t.x, drive, &mut dx);
-                outer(&mut grad[i + M..], &w[i + M..], &t.prior, drive, &mut prior);
+                outer(&mut block[j * D..], &w[i..], &t.x, drive, &mut dx);
+                outer(
+                    &mut block[j * D + M..],
+                    &w[i + M..],
+                    &t.prior,
+                    drive,
+                    &mut prior,
+                );
                 if net.config.retention {
-                    grad[k + 6 * D] += drive * t.x[j] * t.old.chemical[j];
+                    block[KEY + j + 6 * D] += drive * t.x[j] * t.old.chemical[j];
                     dx[j] += drive * w[k + 6 * D] * t.old.chemical[j];
                     adj.chemical[j] += drive * w[k + 6 * D] * t.x[j];
                     adj.protein[j] += 0.2 * drive;
@@ -194,7 +326,7 @@ impl Learner {
             }
             // The winning key learns through gain. Discrete selection is detached.
             outer(
-                &mut grad[at + KEY..],
+                &mut block[KEY..],
                 &w[at + KEY..],
                 &t.x,
                 gain * t.gain * (1. - t.gain),
@@ -209,6 +341,11 @@ impl Learner {
                     grad[row * D + j] +=
                         (d * (1.25 + 0.15 * t.prior[j]) + de[j]) * (1. - u[j] * u[j]);
                 }
+            }
+            if self.credit == Credit::Local {
+                next_h = [0.; D];
+                next_prediction = [0.; D];
+                *adj = Traces::default();
             }
         }
         loss
