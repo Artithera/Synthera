@@ -3,10 +3,10 @@ use super::*;
 
 pub(super) fn run(args:&[String])->Result<()> {
     if !(args.len()==3 || args.len()==6) {
-        return Err("scale-check TRAIN VALID NEW_DIRECTORY [banked67m|banked1b cpu|gpu|auto train_KiB]".into());
+        return Err("scale-check TRAIN VALID NEW_DIRECTORY [banked67m|banked250m|banked1b cpu|gpu|auto train_KiB]".into());
     }
     let preset=args.get(3).map(String::as_str).unwrap_or("banked67m");
-    let groups=match preset{"banked67m"=>1024,"banked1b"=>15000,_=>return Err("invalid scale-check preset".into())};
+    let groups=match preset{"banked67m"=>1024,"banked250m"=>3734,"banked1b"=>15000,_=>return Err("invalid scale-check preset".into())};
     let backend=args.get(4).map(String::as_str).unwrap_or("cpu");
     let device=match backend{"cpu"=>train::TrainingBackend::Cpu,"gpu"=>train::TrainingBackend::Gpu,
         "auto"=>train::TrainingBackend::Auto,_=>return Err("invalid scale-check backend".into())};

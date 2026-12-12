@@ -10,6 +10,7 @@ The owner's matched optimizer study (seed 73, 32 KiB, sparse17m) reported fixed 
 |---|---:|---:|---:|---:|
 | sparse17m | 256 | 128 | 1 | 17,138,176 |
 | banked67m | 1,024 | 128 | 1 | 68,551,936 |
+| banked250m | 3,734 | 128 | 1 | 249,972,886 |
 | banked1b | 15,000 | 128 | 1 | 1,004,175,256 |
 
 The banked pathway uses a fixed two-byte contextual hash to choose one balanced bank of at most 64 populations, then learned router scores plus recurrent energy within that bank. This is a fixed first level, not a learned hierarchical router. It changes the routing hypothesis and may fragment training. Each group has 66,688 stored weights; the active group count is one. Training allocates adjoints for touched groups, updates only observed router entries using sparse event momentum, and allocates group momentum lazily. Full FP32 weights still reside in RAM: approximately 3.74 GiB for the billion parameter shape, plus up to another 3.73 GiB for group momentum as populations are visited, trace/gradient buffers, routing and recurrent state. No actual peak measurement yet. No reduced precision or training-time disk paging implemented. Existing lazy inference supports bounded group caches. Larger training requires banked standard/electric without retrieval/auxiliary, SGD or sparse momentum; new checkpoint flag is backward-readable by the new engine, not old readers. Large presets use the existing single-file format and bounded sequential resume (one full model at a time); sample generation defaults off to avoid a large checksum scan on every improvement.
@@ -54,3 +55,7 @@ done
 ```
 
 Compare displayed GPU upload/readback bytes, cache hits/misses, wall time, validation BPB and parity. No measured speedup yet. Full device-resident recurrence, embeddings, router and optimizer, training-time paging and reduced precision remain separate work.
+
+### Intermediate 250M language model
+
+The banked250m preset uses 3,734 groups of width 128 with one active group. It stores 249,972,886 FP32 parameters (~0.93 GiB). The same preset is available in scale-check. The 17M optimizer results are a starting hypothesis, not validated hyperparameters for this routing shape. Begin with a short local language run and inspect validation BPB, memory and throughput before scaling exposure. No default changes.
