@@ -29,3 +29,24 @@ done
 ```
 
 Use new output directories. Compare wall time, CPU time, throughput, validation BPB and process RAM in metrics.csv. GPU utilization and VRAM can be observed in Windows Task Manager; peak VRAM reporting is not yet integrated. Wall time, not CPU time alone, determines whether GPU acceleration helps. The sparse17m preset can be tested later, with the same short data and time budget. No cloud training workflow was added.
+
+## Tiled backend and independent sequence batching
+
+The original 32 KiB sparse4m pilot reported CPU 48,326 bytes/s and GPU 32,590 bytes/s, with identical displayed validation BPB 4.437415. The new kernel tiles both adjoint matrices into 8 by 8 workgroups, reuses shared memory, uploads input ranges only and reads back output ranges only. Buffers are reused within a training call. This removes redundant bytes but does not eliminate synchronization or make weights and optimizer state GPU resident.
+
+`--backend auto` alternates CPU and GPU for the first eight optimizer windows (one warmup each, then three timed updates each), selects GPU only if its mean wall time is at least 10 percent better, and falls back to CPU if GPU setup or an adjoint batch fails before weight mutation. Explicit GPU mode still fails on errors. Auto reports selection and update counts to stderr; comparisons include setup and forward work in total training time, but the selection samples only optimizer windows. Selection is noisy and workload dependent; the language runner recalibrates each epoch.
+
+`--sequences 1` is unchanged continuous recurrence. `--sequences 2..8` uses independent contiguous blocks of credit-window length, with a new session at each block, CPU scoped workers for parallel forward traces and a single shared optimizer update over the merged traces. Reverse credit is detached across block boundaries. This changes update frequency and context, so compare CPU/GPU with the same sequence count and do not attribute quality differences to the GPU. Thread creation overhead can hurt small workloads. No retrieval or future-word auxiliary loss in this mode. The GPU total credit limit is 512 across all sequences.
+
+### Short matched trial
+
+```bash
+cargo build --release --locked --bins
+for seq in 1 4; do
+  for backend in cpu gpu auto; do
+    ./target/release/synthera-language.exe --train data/train/tinystories-v2.txt --valid data/validation/tinystories-v2.txt --out "experiments/gpu-tiled-$seq-$backend" --preset sparse17m --train-kib 32 --valid-kib 4 --epochs 1 --credit-window 128 --sequences "$seq" --pathways electric --optimizer sparse-momentum --memory off --backend "$backend" --budget-seconds 90 || exit 1
+  done
+done
+```
+
+Use a fresh output directory. Compare identical sequence counts; the larger batch changes learning, not only throughput. Full GPU resident forward, optimizer, recurrent BPTT, asynchronous execution across independent optimizer windows and peak VRAM reporting remain future work. No GPU speedup is claimed without hardware measurements.

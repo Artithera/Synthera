@@ -215,6 +215,7 @@ struct Workspace {
     sparse_momentum: bool,
     group_velocity: Vec<Option<Group>>,
     gpu_adjoints: Option<gpu_head::Batch>,
+    independent_sequences: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -255,7 +256,8 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     for (index, step) in window.iter().enumerate().rev() {
         let active=step.cells.len();
         let scale=((active*width) as f32).sqrt().recip();
-        let detach = !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0);
+        let detach = !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0)
+            || (work.independent_sequences && window.get(index + 1).is_some_and(|next| next.input == START));
         if detach {
             // Detach incoming state gradients, not forward state, local
             // derivatives, loss normalization, or optimizer updates.
@@ -429,9 +431,11 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
 
     // Mild router score balancing prevents permanently monopolized groups.
     // This is an explicit regularizer, not an end-to-end gradient of hard top-k.
-    if let Some(first) = window.first() {
-        for cell in &first.cells {
-            gr[first.input as usize * cfg.groups + cell.index] += 0.01;
+    for (i, first) in window.iter().enumerate() {
+        if i == 0 || (work.independent_sequences && first.input == START) {
+            for cell in &first.cells {
+                gr[first.input as usize * cfg.groups + cell.index] += 0.01;
+            }
         }
     }
 
@@ -563,7 +567,7 @@ pub fn train_observed(
     learning: Learning,
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
-    train_observed_impl(model, path, epochs, lr, learning, false, false, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, false, TrainingBackend::Cpu, 1, on_event)
 }
 
 /// Experimental event based group momentum. Shared parameters retain ordinary
@@ -575,7 +579,7 @@ pub fn train_observed_sparse_momentum(
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if !learning.momentum { return Err("sparse momentum requires momentum".into()); }
-    train_observed_impl(model, path, epochs, lr, learning, true, false, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, true, TrainingBackend::Cpu, 1, on_event)
 }
 
 /// Optional Windows hardware GPU training. Batches vocabulary head gradients
@@ -587,12 +591,130 @@ pub fn train_observed_gpu(
     on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     if sparse_momentum && !learning.momentum { return Err("sparse momentum requires momentum".into()); }
-    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, true, on_event)
+    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, TrainingBackend::Gpu, 1, on_event)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainingBackend { Cpu, Gpu, Auto }
+
+/// Independent contiguous blocks share one optimizer update, but never
+/// recurrent state or temporal gradients. This changes the training objective.
+pub fn train_observed_batched(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning, sparse_momentum: bool, backend: TrainingBackend, sequences: usize,
+    on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    if sparse_momentum && !learning.momentum { return Err("sparse momentum requires momentum".into()); }
+    train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, backend, sequences, on_event)
+}
+
+struct HeadBackend {
+    kernel: Option<gpu_head::Kernel>,
+    mode: TrainingBackend,
+    selected: Option<bool>,
+    windows: usize,
+    samples: [usize; 2],
+    elapsed: [Duration; 2],
+    used: [usize; 2],
+}
+impl HeadBackend {
+    fn new(mode: TrainingBackend, supported: bool) -> Result<Self> {
+        let mut selected = match mode { TrainingBackend::Cpu => Some(false), TrainingBackend::Gpu => Some(true), TrainingBackend::Auto => None };
+        let kernel = if mode == TrainingBackend::Cpu { None }
+        else if !supported {
+            if mode == TrainingBackend::Gpu { return Err("GPU head training requires no retrieval, total credit <= 512, width <= 512 and active <= 4".into()); }
+            eprintln!("backend auto: unsupported GPU shape; using CPU");
+            selected = Some(false); None
+        } else {
+            match gpu_head::Kernel::new() {
+                Ok(kernel) => Some(kernel),
+                Err(error) if mode == TrainingBackend::Auto => {
+                    eprintln!("backend auto: GPU unavailable ({error}); using CPU");
+                    selected = Some(false); None
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(Self { kernel, mode, selected, windows: 0, samples: [0;2], elapsed: [Duration::ZERO;2], used: [0;2] })
+    }
+    fn update(&mut self, model: &mut Model, window: &[Trace], lr: f32,
+              auxiliary: Option<&mut future_word::Head>, work: &mut Workspace) -> Result<f64> {
+        let start = Instant::now();
+        let mut gpu = self.selected.unwrap_or(self.windows % 2 == 1);
+        if gpu {
+            let result = gpu_head::Batch::compute(self.kernel.as_mut().expect("GPU selected without kernel"), model, window);
+            match result {
+                Ok(batch) => work.gpu_adjoints = Some(batch),
+                Err(error) if self.mode == TrainingBackend::Auto => {
+                    // The batch has not mutated model weights or optimizer state.
+                    eprintln!("backend auto: GPU batch failed ({error}); using CPU");
+                    self.selected = Some(false);
+                    self.kernel = None;
+                    gpu = false;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let norm = update_objective::<true, {usize::MAX}>(model, window, lr, auxiliary, work)
+            .ok_or("empty optimizer window")?;
+        let index = usize::from(gpu);
+        self.used[index] += 1;
+        if self.selected.is_none() {
+            // First CPU and GPU windows warm up; then measure three each.
+            if self.windows >= 2 {
+                self.samples[index] += 1;
+                self.elapsed[index] += start.elapsed();
+            }
+            if self.windows == 7 {
+                let cpu = self.elapsed[0].as_secs_f64() / self.samples[0] as f64;
+                let gpu = self.elapsed[1].as_secs_f64() / self.samples[1] as f64;
+                // Require a margin to offset noise and device overhead.
+                let choose_gpu = gpu < cpu * 0.9;
+                self.selected = Some(choose_gpu);
+                eprintln!("backend auto: CPU {:.3} ms, GPU {:.3} ms per update; selected {}",
+                    cpu*1000.0, gpu*1000.0, if choose_gpu {"GPU"} else {"CPU"});
+                if !choose_gpu { self.kernel = None; }
+            }
+        }
+        self.windows += 1;
+        Ok(norm)
+    }
+}
+impl Drop for HeadBackend {
+    fn drop(&mut self) {
+        if self.mode != TrainingBackend::Cpu {
+            eprintln!("training backend updates: cpu={} gpu={}", self.used[0], self.used[1]);
+        }
+    }
+}
+
+fn independent_window(model: &Model, bytes: &[u8], credit: usize) -> Result<Vec<Trace>> {
+    // Each task reads immutable weights. Merge in corpus order, regardless
+    // of completion order, for reproducible gradient accumulation.
+    std::thread::scope(|scope| -> Result<Vec<Trace>> {
+        let tasks: Vec<_> = bytes.chunks(credit).map(|chunk| scope.spawn(move || {
+            let mut session = model.session();
+            let mut input = START;
+            let mut traces = Vec::with_capacity(chunk.len());
+            for &target in chunk {
+                let trace = model.trace(&mut session, input, target);
+                session.observe(&trace.probabilities, target);
+                traces.push(trace);
+                input = u16::from(target);
+            }
+            traces
+        })).collect();
+        let mut window = Vec::with_capacity(bytes.len());
+        for task in tasks {
+            window.extend(task.join().map_err(|_| "independent training worker panicked")?);
+        }
+        Ok(window)
+    })
 }
 
 fn train_observed_impl(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
-    learning: Learning, sparse_momentum: bool, use_gpu: bool,
+    learning: Learning, sparse_momentum: bool, backend: TrainingBackend, sequences: usize,
     mut on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
     let Learning{credit:credit_window,auxiliary:future_word_weight,momentum}=learning;
@@ -603,13 +725,15 @@ fn train_observed_impl(
     if epochs == 0 || epochs > 100_000 || !(lr.is_finite() && lr > 0.0 && lr <= 1.0) {
         return Err("epochs must be positive and lr must be in (0, 1]".into());
     }
-    let mut gpu_kernel = if use_gpu {
-        if model.has_memory() { return Err("GPU head training does not yet support associative retrieval".into()); }
-        if credit_window > 512 || model.config.width > 512 || model.config.active > 4 {
-            return Err("GPU head training requires credit <= 512, width <= 512 and active <= 4".into());
-        }
-        Some(gpu_head::Kernel::new()?)
-    } else { None };
+    if !(1..=8).contains(&sequences) || credit_window.saturating_mul(sequences) > 4096 {
+        return Err("sequences must be 1 to 8 with total credit <= 4096".into());
+    }
+    if sequences > 1 && (model.has_memory() || future_word_weight != 0.0) {
+        return Err("independent sequences require retrieval and future-word auxiliary loss off".into());
+    }
+    let supported = !model.has_memory() && credit_window * sequences <= 512
+        && model.config.width <= 512 && model.config.active <= 4;
+    let mut head_backend = HeadBackend::new(backend, supported)?;
     let files = corpus_files(path)?;
     let sizes = files.iter().map(|f| f.metadata().map(|m| m.len()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -635,6 +759,7 @@ fn train_observed_impl(
         let mut auxiliary = (future_word_weight > 0.0).then(|| future_word::Head::new(
             model.config.groups, model.config.width, model.config.seed, future_word_weight));
         let mut work = Workspace::default();
+        work.independent_sequences = sequences > 1;
         if momentum {
             work.sparse_momentum = sparse_momentum;
             let mut count = model.parameter_count();
@@ -668,6 +793,35 @@ fn train_observed_impl(
 
         for (index, file) in files.iter().enumerate() {
             let mut reader = BufReader::new(File::open(file)?);
+            if sequences > 1 {
+                let mut bytes = vec![0u8; credit_window * sequences];
+                let mut file_done = 0u64;
+                loop {
+                    let mut count = 0;
+                    while count < bytes.len() {
+                        let n = reader.read(&mut bytes[count..])?;
+                        if n == 0 { break; }
+                        count += n;
+                    }
+                    if count == 0 { break; }
+                    let window = independent_window(model, &bytes[..count], credit_window)?;
+                    for trace in &window {
+                        metrics.record(&trace.probabilities, trace.target);
+                        epoch_metrics.record(&trace.probabilities, trace.target);
+                    }
+                    let norm = head_backend.update(model, &window, lr, None, &mut work)?;
+                    optimizer.record(norm);
+                    model.trained_bytes += count as u64;
+                    epoch_done += count as u64;
+                    file_done += count as u64;
+                    model.fabric.rewire(&model.config, model.trained_bytes, &mut work.velocity);
+                    on_event(model, TrainingEvent::Progress(snapshot(
+                        index + 1, file, file_done, sizes[index], epoch_done,
+                        &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+                    )))?;
+                }
+                continue;
+            }
             let mut session = model.session();
             let mut input = START;
             let mut window = Vec::with_capacity(credit_window);
@@ -683,12 +837,8 @@ fn train_observed_impl(
                     session.observe(&trace.probabilities, target);
                     window.push(trace);
                     if window.len() == credit_window {
-                        if let Some(kernel) = &mut gpu_kernel {
-                            work.gpu_adjoints = Some(gpu_head::Batch::compute(kernel, model, &window)?);
-                        }
-                        if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
-                            optimizer.record(norm);
-                        }
+                        let norm = head_backend.update(model, &window, lr, auxiliary.as_mut(), &mut work)?;
+                        optimizer.record(norm);
                         model.fabric.rewire(&model.config, model.trained_bytes + 1, &mut work.velocity);
                         for step in window.drain(..) {session.recycle(step);}
                     }
@@ -705,12 +855,8 @@ fn train_observed_impl(
                 }
             }
             if !window.is_empty() {
-                if let Some(kernel) = &mut gpu_kernel {
-                    work.gpu_adjoints = Some(gpu_head::Batch::compute(kernel, model, &window)?);
-                }
-                if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
-                    optimizer.record(norm);
-                }
+                let norm = head_backend.update(model, &window, lr, auxiliary.as_mut(), &mut work)?;
+                optimizer.record(norm);
             }
         }
         let index = files.len() - 1;
@@ -1185,6 +1331,38 @@ mod gpu_training_tests {
             }
             assert!(cpu.router.iter().zip(&gpu.router).all(|(x,y)| (x-y).abs() < 2e-5));
             assert!(cpu.fabric.weights.iter().zip(&gpu.fabric.weights).all(|(x,y)| (x-y).abs() < 2e-5));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod independent_batch_tests {
+    use super::*;
+    #[test]
+    fn independent_sequences_reset_state_and_reverse_credit() -> Result<()> {
+        let cfg = Config { groups: 1, active: 1, width: 4, chunk: 4, seed: 73 };
+        let model = Model::new(cfg)?;
+        let combined = independent_window(&model, b"abaccaba", 4)?;
+        assert_eq!(combined.len(), 8);
+        assert_eq!(combined[0].input, START);
+        assert_eq!(combined[4].input, START);
+        let left = independent_window(&model, b"abac", 4)?;
+        let right = independent_window(&model, b"caba", 4)?;
+        for (a,b) in combined.iter().zip(left.iter().chain(&right)) {
+            assert_eq!(a.probabilities, b.probabilities);
+        }
+        let (mut a,mut b,mut c) = (model.clone(),model.clone(),model.clone());
+        let mut work = Workspace::default();
+        work.independent_sequences = true;
+        let n = update_objective::<true,{usize::MAX}>(&mut a,&combined,0.04,None,&mut work).unwrap();
+        let l = update(&mut b,&left,0.04).unwrap();
+        let r = update(&mut c,&right,0.04).unwrap();
+        assert!(n<=1.0 && l<=1.0 && r<=1.0);
+        for ((a,b),c) in a.groups[0].arrays().into_iter().zip(b.groups[0].arrays()).zip(c.groups[0].arrays()) {
+            for ((x,y),z) in a.iter().zip(b).zip(c) {
+                assert!((*x-(*y+*z)*0.5).abs()<2e-6);
+            }
         }
         Ok(())
     }

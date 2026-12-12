@@ -162,7 +162,7 @@ Use `--pathways consolidate,recruit --optimizer momentum --memory off` to train 
 
 ## Compare models
 
-Optional [Windows GPU training](docs/GPU_TRAINING.md) uses batched vocabulary head gradients and state adjoints. Select `--backend gpu` explicitly; CPU remains the default. The `sparse4m` and `sparse17m` presets pair larger stored capacity with one active group.
+Optional [Windows GPU training](docs/GPU_TRAINING.md) uses batched vocabulary head gradients and state adjoints. Select `--backend gpu` explicitly or `--backend auto` to calibrate at runtime; CPU remains the default. The experimental `--sequences` option batches independent blocks with parallel CPU forward processing. The `sparse4m` and `sparse17m` presets pair larger stored capacity with one active group.
 
 The [capacity study](docs/SESF_CAPACITY.md) tests larger stored models at a short training time target rather than restricting total parameter count. It also compares ordinary momentum with event based sparse group momentum.
 
