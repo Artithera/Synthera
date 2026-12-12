@@ -78,14 +78,15 @@ pub(crate) fn bounded_bank_score(w:&[f32],width:usize,bank:usize,input:u16,conte
 }
 pub(crate) fn bounded_drive(w:&[f32],width:usize,j:usize,input:u16,context:&V,mode:Mode)->f32 {
     if !mode.stable(){return drive(w,width,j,input,context);}
-    0.25*(w[PARAMS+j].tanh()*embedding(w,input)[j%D]+w[PARAMS+width+j].tanh()*context[j%D])
+    0.25*(w[PARAMS+j].tanh()*embedding(w,input)[j%D].tanh()+w[PARAMS+width+j].tanh()*context[j%D])
 }
 pub(crate) fn bounded_drive_reverse(w:&[f32],grad:&mut[f32],width:usize,j:usize,input:u16,context:&V,delta:f32,prior:&mut V,mode:Mode){
     if !mode.stable(){drive_reverse(w,grad,width,j,input,context,delta,prior);return;}
     let lane=j%D;let e=input as usize*D+lane;
     let a=w[PARAMS+j].tanh();let b=w[PARAMS+width+j].tanh();let d=0.25*delta;
-    grad[PARAMS+j]+=d*(1.-a*a)*w[e];grad[PARAMS+width+j]+=d*(1.-b*b)*context[lane];
-    grad[e]+=d*a;prior[lane]+=d*b;
+    let x=w[e].tanh();
+    grad[PARAMS+j]+=d*(1.-a*a)*x;grad[PARAMS+width+j]+=d*(1.-b*b)*context[lane];
+    grad[e]+=d*a*(1.-x*x);prior[lane]+=d*b;
 }
 pub(crate) fn drive(w:&[f32],width:usize,j:usize,input:u16,context:&V)->f32 {
     w[PARAMS+j]*embedding(w,input)[j%D]+w[PARAMS+width+j]*context[j%D]
@@ -342,4 +343,21 @@ fn integrated_drive_and_bank_gradients_match_numeric(){
     }
     let mut c=context;c[2]+=0.001;let a=loss(&w,&c);c[2]-=0.002;let b=loss(&w,&c);
     assert!(((a-b)/0.002-prior[2]).abs()<2e-5);
+}
+
+#[cfg(test)]
+#[test]
+fn stable_coupling_is_bounded_and_gradient_matches(){
+    let mut w=initialize(73);extend(&mut w,8,3,Mode::Stable,73);
+    w[PARAMS+2]=0.3;w[PARAMS+8+2]=-0.2;
+    let context=[0.15;D];let mut grad=vec![0.;w.len()];let mut prior=[0.;D];
+    bounded_drive_reverse(&w,&mut grad,8,2,65,&context,0.7,&mut prior,Mode::Stable);
+    let loss=|w:&[f32],c:&V|0.7*bounded_drive(w,8,2,65,c,Mode::Stable);
+    for i in [65*D+2,PARAMS+2,PARAMS+8+2]{
+        let old=w[i];w[i]=old+0.001;let a=loss(&w,&context);
+        w[i]=old-0.001;let b=loss(&w,&context);w[i]=old;
+        assert!(((a-b)/0.002-grad[i]).abs()<2e-5);
+    }
+    w[65*D+2]=1000.;w[PARAMS+2]=1000.;w[PARAMS+8+2]=1000.;
+    assert!(bounded_drive(&w,8,2,65,&[2.;D],Mode::Stable)<=0.75);
 }

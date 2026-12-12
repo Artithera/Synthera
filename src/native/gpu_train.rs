@@ -159,10 +159,10 @@ void pack_gradients(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
     uint dst=padding+(head-padding2.x)-group.z*(size/2);
     if(i<size/2) {
         float a=v[head+2*i], b=v[head+2*i+1];
-        uint x=f32tof16(a*256.0)&65535, y=f32tof16(b*256.0)&65535;
+        uint x=f32tof16(a*32.0)&65535, y=f32tof16(b*32.0)&65535;
         v[dst+i]=asfloat(x|(y<<16));
-        v[head+2*i]=f16tof32(x)/256.0;
-        v[head+2*i+1]=f16tof32(y)/256.0;
+        v[head+2*i]=f16tof32(x)/32.0;
+        v[head+2*i+1]=f16tof32(y)/32.0;
     } else if(i<size/2+count) {
         v[dst+i]=v[state+i-size/2];
     }
@@ -486,8 +486,8 @@ impl Kernel {
                 for &(head,state) in &self.packed_layout {
                     for i in 0..head/2 {
                         let bits=mapped_values[src+i].to_bits();
-                        output[dst+2*i]=half(bits as u16)/256.;
-                        output[dst+2*i+1]=half((bits>>16) as u16)/256.;
+                        output[dst+2*i]=half(bits as u16)/32.;
+                        output[dst+2*i+1]=half((bits>>16) as u16)/32.;
                     }
                     src+=head/2;dst+=head;
                     output[dst..dst+state].copy_from_slice(&mapped_values[src..src+state]);

@@ -423,6 +423,7 @@ fn run(args: &[String]) -> Result<()> {
     let mut plateau=ValidationPlateau{anchor:initial.bits_per_byte(),bad:0,multiplier:1.,floor:schedule.floor};
     if validation_guided {if let Some(dir)=flags.get("--resume-dir") {
         let prior_report=fs::read_to_string(Path::new(dir).join("report.txt"))?;
+        if prior_report.lines().any(|line|fields(line).get("adaptive_mode").copied()==Some("validation")) {
         if let Some(line)=prior_report.lines().rev().find(|line|fields(line).contains_key("validation_anchor")) {
             let values=fields(line);
             plateau.anchor=values.get("validation_anchor").ok_or("missing validation anchor")?.parse()?;
@@ -430,7 +431,7 @@ fn run(args: &[String]) -> Result<()> {
             plateau.multiplier=values.get("validation_multiplier").ok_or("missing validation multiplier")?.parse()?;
             if !plateau.anchor.is_finite() || plateau.bad>1 || !(schedule.floor..=1.).contains(&plateau.multiplier){return Err("invalid validation schedule state".into());}
         }
-    }}
+    }}}
     writeln!(report,"adaptive_mode={adaptive_mode} validation_anchor={} validation_bad={} validation_multiplier={}",plateau.anchor,plateau.bad,plateau.multiplier)?;
     let mut schedule_csv=File::create(out.join("schedule.csv"))?;
     writeln!(schedule_csv,"epoch,trained_bytes,final_lr,adaptive_multiplier,adaptive_reductions,next_validation_multiplier")?;
@@ -611,6 +612,9 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
     let mut summary=fs::OpenOptions::new().create(true).append(true).open(out.join("routing.csv"))?;
     if summary.metadata()?.len()==0{writeln!(summary,"epoch,group_updates,active_groups,total_groups,active_banks,total_banks,effective_banks,max_bank_share")?;}
     writeln!(summary,"{epoch},{total},{active},{},{},{banks},{:.6},{largest:.8}",model.config.groups,bank_counts.iter().filter(|&&n|n>0).count(),entropy.exp())?;
+    let mut group_detail=File::create(out.join(format!("group-usage-{epoch}.csv")))?;
+    writeln!(group_detail,"group,bank,group_updates,share")?;
+    for (g,n) in group_counts.into_iter().enumerate(){writeln!(group_detail,"{g},{},{n},{:.8}",((g+1)*banks-1)/model.config.groups,n as f64/total as f64)?;}
     let mut detail=File::create(out.join(format!("bank-usage-{epoch}.csv")))?;
     writeln!(detail,"bank,group_updates,share")?;
     for (bank,n) in bank_counts.into_iter().enumerate(){writeln!(detail,"{bank},{n},{:.8}",n as f64/total as f64)?;}

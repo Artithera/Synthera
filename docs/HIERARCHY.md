@@ -79,3 +79,5 @@ The 256 KiB fabric study gave semantic routing the highest mean training through
 ```
 
 Four configurations across three seeds. Same exposure, one epoch, CPU. No training jobs started automatically.
+
+Stable shared input values are also tanh bounded; with bounded hierarchy state the additional drive is at most 0.75 in magnitude per lane. Group and bank usage reports are validation routing observations, not direct measurements of optimizer updates. The original controls remain unchanged. GPU packed mode remains a separate approximate numerical experiment.

@@ -1787,3 +1787,28 @@ fn integrated_chunk_neutral_and_semantic_routes_bounded()->Result<()>{
     assert!(banks.into_iter().all(|b|b));
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn stable_and_wide_checkpoints_match_lazy_predictions()->Result<()>{
+    let dir=std::env::temp_dir().join(format!("synthera-stable-wide-{}",std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let result=(||->Result<()>{
+        for spec in ["electric,banked,chunk-stable","electric,banked,chunk-wide"]{
+            let mut model=Model::new(Config{groups:129,active:1,width:8,chunk:1,seed:73})?;
+            model.enable_pathways(spec)?;
+            *model.fabric.weights.last_mut().unwrap()=0.15;
+            let path=dir.join(format!("{spec}.synthera"));model.save(&path)?;
+            let full=Model::load(&path)?;let mut lazy=LazyModel::load(&path,2)?;
+            let(mut a,mut b)=(full.session(),lazy.session());
+            let mut input=START;
+            for &byte in b"a shared representation of a branch beside the river"{
+                let p=full.predict(&mut a,input);let q=lazy.predict(&mut b,input)?;
+                assert_eq!(p,q);a.observe(&p,byte);b.observe(&q,byte);input=u16::from(byte);
+            }
+            if spec.ends_with("wide"){assert!(a.wide_chunk_statistics().0>0);}
+        }
+        Ok(())
+    })();
+    std::fs::remove_dir_all(dir)?;result
+}

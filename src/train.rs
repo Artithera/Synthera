@@ -2041,3 +2041,58 @@ fn hybrid_gpu_and_cpu_updates_agree()->Result<()>{
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn stable_wide_weights_receive_finite_gradients()->Result<()>{
+    for spec in ["electric,banked,chunk-stable","electric,banked,chunk-wide"]{
+        let mut model=Model::new(Config{groups:129,active:1,width:8,chunk:1,seed:73})?;
+        model.enable_pathways(spec)?;
+        let before=model.fabric.weights.clone();
+        let mut work=Workspace::default();work.sparse_router=true;
+        for _ in 0..3 {
+            let traces=independent_window(&model,b"a branch and a leaf beside the river",128)?;
+            let norm=update_objective::<true,{usize::MAX}>(&mut model,&traces,0.1,None,&mut work).unwrap();
+            assert!(norm.is_finite());
+        }
+        assert_ne!(before,model.fabric.weights);
+        assert!(model.fabric.weights.iter().all(|x|x.is_finite()));
+        if spec.ends_with("wide"){
+            let at=crate::model::chunk::wide_offset(8,3);
+            assert_ne!(before[at..],model.fabric.weights[at..]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore="requires a physical Direct3D 11 GPU"]
+fn packed_resident_updates_track_fp32()->Result<()>{
+    let mut a=Model::new(Config{groups:4,active:1,width:13,chunk:8,seed:73})?;
+    a.enable_pathways("electric")?;
+    let mut b=a.clone();
+    let mut exact=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
+    let mut packed=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
+    exact.kernel.as_mut().unwrap().enable_resident(4,13)?;
+    packed.kernel.as_mut().unwrap().enable_resident(4,13)?;
+    packed.kernel.as_mut().unwrap().enable_packed()?;
+    let make=|m:&Model|{
+        let mut w=Workspace::default();w.sparse_momentum=true;
+        w.group_velocity.resize_with(m.config.groups,||None);
+        w.velocity.resize(m.parameter_count()-m.config.groups*Group::floats(m.config.width),0.);w
+    };
+    let(mut wa,mut wb)=(make(&a),make(&b));
+    for _ in 0..8{
+        let ta=independent_window(&a,b"the cat and the dog",128)?;
+        let tb=independent_window(&b,b"the cat and the dog",128)?;
+        exact.update(&mut a,&ta,0.04,None,&mut wa)?;
+        packed.update(&mut b,&tb,0.04,None,&mut wb)?;
+    }
+    for (u,v) in a.groups.iter().zip(&b.groups){
+        for (x,y) in u.arrays().into_iter().zip(v.arrays()){
+            assert!(x.iter().zip(y).all(|(a,b)|(a-b).abs()<0.001));
+        }
+    }
+    Ok(())
+}

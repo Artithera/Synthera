@@ -288,7 +288,7 @@ pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
         for i in 0..arms.len(){
             if start.elapsed()>=Duration::from_secs(if large{1800}else{300}){break 'seeds;}
             let (name,pathways,seq,credit)=arms[(i+index)%arms.len()];
-            console::heading(&format!("{} STUDY {} / {} | {name} | SEED {seed}",if large{"FABRIC"}else if chunks {"CHUNK"}else{"HIERARCHY"},index*arms.len()+i+1,3*arms.len()));
+            console::heading(&format!("{} STUDY {} / {} | {name} | SEED {seed}",if stable{"STABILITY"}else if large{"FABRIC"}else if chunks {"CHUNK"}else{"HIERARCHY"},index*arms.len()+i+1,3*arms.len()));
             let dir=out.join(format!("{name}-{seed}"));
             let clock=Instant::now();
             let status=Command::new(&exe).arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
