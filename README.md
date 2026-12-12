@@ -27,6 +27,23 @@ For an optimization that preserves predictions, verify the outputs and measure t
 
 Bits per byte (BPB) measures how much probability the model assigns to the actual next byte. Lower is better. Accuracy counts how often the most likely byte is correct. Neither score establishes that a continuation makes sense.
 
+### Can the model reuse familiar patterns without retrieval?
+
+The [SESF 2.0 study](docs/SESF2.md) keeps every input and prediction at byte resolution. A learned cascade combines electrical, chemical and protein traces. A separate option adjusts the number of active groups using the surprise of the last observed byte. Neither needs a history search or a tokenizer.
+
+On the 256 KiB TinyStories study, adaptive consolidation used **1.48 groups per byte** for familiar contexts and **1.62** for unfamiliar ones. It spent less work on familiar patterns, but the extra trace updates cost more than they saved. On new combinations of familiar parts the simpler voltage control scored **3.959 BPB**, ahead of consolidation at **4.006**.
+
+| Configuration | BPB at 3.5 CPU seconds | BPB at 256 KiB | Training bytes/s | Generation bytes/s |
+| --- | ---: | ---: | ---: | ---: |
+| Standard SESF | 5.6963 | 5.1333 | 36,286 | 85,623 |
+| Standard with momentum | 4.3367 | 3.9418 | 37,416 | 65,216 |
+| Voltage with momentum, one group | 3.7209 | 3.6579 | 60,952 | 111,725 |
+| Adaptive voltage with momentum | 3.8271 | 3.6409 | 41,149 | 82,930 |
+| Adaptive consolidation with momentum | 3.9704 | 3.7172 | 31,084 | 61,795 |
+| Associative memory with SGD | 3.6617 | 3.5541 | 21,652 | 55,969 |
+
+Means use seeds 73, 101 and 199 with a separate 4 KiB validation prefix. Throughput uses full exposure. The frozen bigram scored **3.3063 BPB**. The fastest configuration solved **0 of 120** new paired questions at full exposure. Retrieval averaged **42.3 of 120**, but 58.6% of generated eight byte windows repeated. Samples remained malformed. **The default stays unchanged.** These exploratory runs have different data budgets from the historical results below.
+
 ### How far did the recurrent model learn?
 
 The Windows Language Milestone runs below used the smoke model and the same 1 MiB TinyStories training prefix. Epoch numbers count cumulative passes. The frozen bigram scored **3.329602 BPB**. These are validation results from one training history with a branch at epoch 36. The associative memory experiment came later.
@@ -48,7 +65,7 @@ The Windows Language Milestone runs below used the smoke model and the same 1 Mi
 
 ### Does earlier context help?
 
-The local associative memory pilot tested a different question. Each arm trained for **one pass** over 256 KiB of TinyStories and used the same 16 KiB validation prefix. Values are means across seeds 73, 101 and 199 on Windows. The much smaller training budget makes these numbers unsuitable for direct ranking against the long run above. The experimental engine is separate from this documentation branch.
+The earlier associative memory pilot tested a different question. Each arm trained for **one pass** over 256 KiB of TinyStories and used the same 16 KiB validation prefix. Values are means across seeds 73, 101 and 199 on Windows. The much smaller training budget makes these numbers unsuitable for direct ranking against the long run above.
 
 | Model | Validation BPB ↓ | Accuracy ↑ | Training bytes/s ↑ | Validation bytes/s ↑ |
 | --- | ---: | ---: | ---: | ---: |
@@ -96,7 +113,7 @@ Six slots were the smallest tested cache that consistently beat the control on b
 3. **Predict.** Active groups contribute to a distribution over 256 possible bytes. Optional associative memory compares relay states against up to 256 earlier positions in the session and blends their observed continuations into the prediction.
 4. **Learn.** The trainer propagates errors through a bounded window. The memory variant also trains the vocabulary head directly so it keeps learning when retrieval supplies the correct byte.
 
-The core uses portable Rust with **zero external crates**. The desktop interface uses handwritten Win32 and GDI bindings. Checkpoints store the model in one versioned `.synthera` file. Existing checkpoints are never overwritten. This branch reads versions 3 and 4. The local memory experiment adds version 5.
+The core uses portable Rust with **zero external crates**. The desktop interface uses handwritten Win32 and GDI bindings. Checkpoints store the model in one versioned `.synthera` file. Existing checkpoints are never overwritten. The engine reads versions 3 through 6. Associative memory alone uses version 5. The optional SESF pathways use version 6. Ordinary models keep their earlier formats.
 
 ## Run Synthera
 
@@ -141,7 +158,7 @@ done
 
 Read `report.txt` for the selected data hashes, baseline and best checkpoint. Compare `metrics.csv` for loss, accuracy and throughput and `semantic.csv` for fact reversals. Read the generated `samples-*.txt` before drawing conclusions. The [language guide](docs/LANGUAGE_MILESTONE.md) explains resume checks, credit windows, sampling and the manual workflow.
 
-The local experimental build adds `--memory on` and `context.csv` for passage changes. Its comparison used the same baseline settings and fresh output directories for the memory runs.
+Use `--pathways consolidate,recruit --optimizer momentum --memory off` to train the intrinsic experiment. Try `--pathways electric` for the voltage control, `--curriculum mixed` to vary the training data, or `--memory on` for the associative baseline. The language harness writes `context.csv` for passage changes. Use fresh output directories. The [comparison guide](docs/SESF2.md) gives the exact commands, controls and resource measurements.
 
 ## Compare models
 

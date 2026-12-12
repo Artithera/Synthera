@@ -25,6 +25,16 @@ Start with smoke; do not assume that larger models improve quality or fit the ti
 
 The harness saves exact selected corpus hashes, a frozen add-one bigram comparison, untrained validation loss, per-epoch heldout metrics, immutable improving checkpoints and five fixed prompt continuations per improvement. It reports invalid UTF8 and exact 32-byte training overlap, without hiding malformed outputs. The checkpoint selection uses validation only; these numbers are not an independent test. Prompts that appear verbatim in either selected corpus are skipped. The exact passage audit does not exclude all shorter or approximate overlaps. Never publish selected corpus snapshots as model artifacts.
 
+## Intrinsic learning and matched budgets
+
+The [SESF 2.0 study](SESF2.md) compares internal state updates with
+retrieval disabled, fixed population controls, and associative baselines.
+Run `synthera-language compare TRAIN VALID NEW_DIRECTORY 32 300` for
+the pilot or append `intrinsic` after `256 3500` for the larger study.
+These commands evaluate the eight historical pairs and 120 additional
+pairs. Selection still requires generation quality, generalization and
+repeatable improvements at comparable cost.
+
 ## Contextual memory
 
 The optional memory learns to match a sequence of relay states to earlier states in the same session. It contributes to the actual next byte distribution during training, validation, sampling and generation. It can exploit repetition, including names and spelling. That alone cannot establish that the model understands who did what.

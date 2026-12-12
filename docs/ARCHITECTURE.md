@@ -65,7 +65,16 @@ the training window, still writes the byte-compatible v3 layout.
 This build also reads and writes `SYNTHR05` for the optional associative
 memory. It stores the routing interval, four FP32 similarity coefficients
 and one FP32 gate logit before the bias. Older builds cannot open v5.
-Without memory the v3 and v4 layouts are unchanged.
+With all extensions off the v3 and v4 layouts are unchanged.
+
+`SYNTHR06` stores the routing interval, a u32 pathway mask and the FP32
+parameters required by the enabled [SESF experiments](SESF2.md). The mask
+persists inference behavior even for options with no additional weights.
+The order is shared scales, contextual routing, compressed relay, local
+composition, optional associative weights, then the ordinary bias, router
+and group blocks. Missing sections consume no space. Unknown bits and
+conflicting readouts are rejected. Neither session traces nor training
+buffers are serialized. No extension is enabled on older files by loading.
 
 Saving stages a new file and atomically publishes it through a hard link on the same filesystem, refusing to overwrite any existing destination. The user must choose a new file for continued training. Checkpoints store no hidden session state or optimizer moments, and are resumable at document boundaries. Exact continuation through a partially read file is not supported.
 
