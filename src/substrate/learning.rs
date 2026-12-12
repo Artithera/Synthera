@@ -313,11 +313,15 @@ impl<const W:usize> Trainer<W> {
                 Signal::Start => unreachable!(),
             }
             let stride=self.forecast_stride.max(1);
-            let mut hash=net.steps.wrapping_add(index as u64)^net.config.seed;
-            hash=(hash^(hash>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            hash=(hash^(hash>>27)).wrapping_mul(0x94d049bb133111eb);
-            hash^=hash>>31;
-            if self.forecast_decode > 0. && (stride==1||hash%stride as u64==0) {
+            let sample=||{
+                if stride==1{return true;}
+                let mut hash=net.steps.wrapping_add(index as u64)^net.config.seed;
+                hash=(hash^(hash>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                hash=(hash^(hash>>27)).wrapping_mul(0x94d049bb133111eb);
+                hash^=hash>>31;
+                hash%stride as u64==0
+            };
+            if self.forecast_decode > 0. && sample() {
                 if let Signal::Symbol(b) = target {
                     loss.forecast_updates+=1;
                     let mut p = net.distribution(&t.forecast);

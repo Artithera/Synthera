@@ -22,6 +22,11 @@ mod stream;
 mod transformer;
 #[path = "substrate/worlds.rs"]
 mod worlds;
+#[path = "substrate/transfer.rs"]
+mod transfer;
+#[cfg(windows)]
+#[path = "substrate/readout.rs"]
+mod readout;
 use worlds::*;
 
 const SEEDS: [u64; 3] = [73, 101, 199];
@@ -540,6 +545,9 @@ fn run() -> Result<()> {
         Some("relational-study")=>compare::study_variant(&args[1..],"relation"),
         Some("width-study")=>compare::study_variant(&args[1..],"width"),
         Some("routing-study")=>compare::study_variant(&args[1..],"routing"),
+        Some("transfer-study")=>transfer::study(&args[1..]),
+        #[cfg(windows)]
+        Some("readout-study")=>readout::study(&args[1..]),
         Some("compare-worker") => compare::worker(&args[1..]),
         Some("study") => study(&args[1..],false),
         Some("budget") => study(&args[1..],true),
@@ -549,29 +557,8 @@ fn run() -> Result<()> {
         Some("gpu-check") if args.len() == 4 => device_check(&args[1], &args[2], &args[3]),
         Some("worker") => worker(&args[1..],false),
         Some("budget-worker") => worker(&args[1..],true),
-        Some("generate") if args.len() == 3 => {
-            let net = Network::load(&PathBuf::from(&args[1]))?;
-            let mut s = net.state();
-            net.observe(&mut s, Signal::Start)?;
-            for b in args[2].bytes() {
-                net.observe(&mut s, Signal::Symbol(b))?;
-            }
-            let mut result = Vec::new();
-            for _ in 0..256 {
-                let p = net.symbols(&s);
-                let byte = p
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0 as u8;
-                result.push(byte);
-                net.observe(&mut s, Signal::Symbol(byte))?;
-            }
-            println!("{:?}", String::from_utf8_lossy(&result));
-            Ok(())
-        }
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study TRAIN VALID NEW_DIRECTORY, generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
+        Some("generate") if args.len()==3=>stream::generate(&args[1],&args[2]),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study TRAIN VALID NEW_DIRECTORY, transfer-study NEW_DIRECTORY, generate MODEL PROMPT, readout-study TRAIN VALID NEW_DIRECTORY [MODEL] or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

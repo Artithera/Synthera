@@ -248,3 +248,25 @@ fn predict_width<const W:usize>(args:&[String])->Result<()>{
     }
     Ok(())
 }
+
+
+pub(super) fn generate(path:&str,prompt:&str)->Result<()>{
+    match checkpoint_width(Path::new(path))?{
+        16=>generate_width::<16>(path,prompt),32=>generate_width::<32>(path,prompt),
+        64=>generate_width::<64>(path,prompt),128=>generate_width::<128>(path,prompt),
+        _=>Err("unsupported width".into())
+    }
+}
+fn generate_width<const W:usize>(path:&str,prompt:&str)->Result<()>{
+    let net=Fabric::<W>::load(Path::new(path))?;
+    let mut s=net.state();
+    net.observe(&mut s,Signal::Start)?;
+    for b in prompt.bytes(){net.observe(&mut s,Signal::Symbol(b))?;}
+    let mut result=Vec::new();
+    for _ in 0..256{
+        let p=net.symbols(&s);
+        let byte=p.iter().enumerate().max_by(|a,b|a.1.total_cmp(b.1)).unwrap().0 as u8;
+        result.push(byte);net.observe(&mut s,Signal::Symbol(byte))?;
+    }
+    println!("{:?}",String::from_utf8_lossy(&result));Ok(())
+}

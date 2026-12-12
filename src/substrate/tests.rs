@@ -340,3 +340,113 @@ fn sparse_session_reset_matches_fresh_state()->Result<()>{
     }
     Ok(())
 }
+
+
+#[test]
+fn wide_relational_checkpoint_and_gradient()->Result<()>{
+    let mut net=Fabric::<32>::with_architecture(Config{populations:1,initial:1,growth_window:0,..Config::default()},
+        Architecture{relational:true,..Architecture::default()})?;
+    let pairs=episode();
+    let mut learner=Trainer::<32>::default();
+    let mut copy=net.clone();
+    learner.train(&mut copy,&mut net.state(),&pairs,0.01)?;
+    let score=|n:&Fabric<32>|->Result<f64>{
+        let mut state=n.state();let mut value=0.;
+        for &(a,b) in &pairs{
+            n.observe(&mut state,a)?;
+            let target=n.encode(b);
+            for j in 0..D{value+=0.5*f64::from(n.channels(&state)[j]-target[j]).powi(2);}
+            for j in 0..32{value+=0.5*f64::from(n.config.latent_weight)*f64::from(state.prediction[j]-target[j]).powi(2);}
+        }
+        Ok(value)
+    };
+    for k in [32+3,Layout::<32>::VECTOR+3,Layout::<32>::FORECAST+2,Layout::<32>::BASE+7,Layout::<32>::BASE+Layout::<32>::M+3]{
+        let old=net.weights[k];let eps=0.003;
+        net.weights[k]=old+eps;let plus=score(&net)?;
+        net.weights[k]=old-eps;let minus=score(&net)?;
+        net.weights[k]=old;
+        let numeric=(plus-minus)/f64::from(2.*eps);
+        let exact=f64::from(learner.grad[k]);
+        assert!((numeric-exact).abs()<0.004+0.004*exact.abs(),"{k}: {numeric} vs {exact}");
+    }
+    let root=std::env::temp_dir().join(format!("synthera-wide-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+    std::fs::create_dir(&root)?;
+    let path=root.join("wide.synthera");copy.save(&path)?;
+    assert_eq!(checkpoint_width(&path)?,32);
+    assert!(Network::load(&path).is_err());
+    let mut loaded=Fabric::<32>::load(&path)?;
+    assert_eq!(loaded.architecture(),copy.architecture());
+    let mut a=copy.state();let mut b=loaded.state();
+    Trainer::<32>::default().train(&mut copy,&mut a,&pairs,0.01)?;
+    Trainer::<32>::default().train(&mut loaded,&mut b,&pairs,0.01)?;
+    assert_eq!(copy.weights,loaded.weights);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn hierarchical_routing_and_gradual_growth_are_bounded()->Result<()>{
+    let mut net=Network::with_architecture(Config{populations:1024,initial:1024,growth_window:0,..Config::default()},
+        Architecture{hierarchical:true,..Architecture::default()})?;
+    assert_eq!(net.routing_keys(),64);
+    let mut state=net.state();
+    let trace=net.forward(&mut state,Signal::Symbol(12));
+    let coarse=trace.coarse.unwrap();
+    assert_eq!(coarse%32,0);
+    assert!((coarse..coarse+32).contains(&trace.group));
+    let mut trainer=Learner::default();state.reset();
+    trainer.train(&mut net,&mut state,&[(Signal::Symbol(12),Signal::Symbol(14))],0.1)?;
+    assert!(trainer.grad.len()<=local(2));
+    let mut growth=Network::with_architecture(Config{populations:16,initial:2,growth_window:2,..Config::default()},
+        Architecture{gradual_growth:true,..Architecture::default()})?;
+    growth.progress(1,1.);growth.progress(1,0.);
+    assert_eq!(growth.eligible(),3);
+    Ok(())
+}
+
+#[test]
+fn smoothing_and_sampled_forecast_are_deterministic()->Result<()>{
+    let mut a=fixture();let mut b=a.clone();
+    let pairs=[(Signal::Symbol(3),Signal::Symbol(4));32];
+    let make=||Learner::default().with_forecast_decode(0.25)?.with_forecast_stride(2)?.with_smoothing(0.05);
+    let mut sa=a.state();let mut sb=b.state();
+    let la=make()?.train(&mut a,&mut sa,&pairs,0.1)?;
+    let lb=make()?.train(&mut b,&mut sb,&pairs,0.1)?;
+    assert_eq!(a.weights,b.weights);
+    assert_eq!(la.forecast_updates,lb.forecast_updates);
+    assert!((1..32).contains(&la.forecast_updates));
+    assert!(Learner::default().with_smoothing(0.5).is_err());
+    Ok(())
+}
+
+#[test]
+fn frozen_readout_preserves_recurrence()->Result<()>{
+    let mut n=fixture();let old=n.weights.clone();
+    let inputs=[Signal::Start,Signal::Symbol(7),Signal::Symbol(8),Signal::Symbol(7)];
+    n.fit_symbol_readout(&inputs,&[7,8,7,8],4,0.4)?;
+    assert_eq!(&old[..DECODE],&n.weights[..DECODE]);
+    assert_eq!(&old[VECTOR..],&n.weights[VECTOR..]);
+    assert_ne!(&old[DECODE..VECTOR],&n.weights[DECODE..VECTOR]);
+    assert_eq!(n.trained_steps(),4);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a physical Direct3D 11 GPU"]
+fn resident_readout_matches_cpu()->Result<()>{
+    let mut cpu=fixture();let mut gpu=DeviceReadout::new(cpu.clone())?;
+    let inputs=[Signal::Start,Signal::Symbol(7),Signal::Channels([0.2;D]),Signal::Symbol(8)].repeat(8);
+    let targets=[7,8,9,10].repeat(8);
+    for _ in 0..4{
+        cpu.fit_symbol_readout(&inputs,&targets,4,0.1)?;
+        gpu.train(&inputs,&targets,4,0.1)?;
+    }
+    let (device,_,readback,dispatches)=gpu.finish()?;
+    assert_eq!(device.trained_steps(),cpu.trained_steps());
+    assert_eq!(readback,((VECTOR-DECODE)*4) as u64);
+    assert_eq!(dispatches,8);
+    for(&a,&b)in cpu.weights.iter().zip(&device.weights){assert!((a-b).abs()<0.0002,"{a} vs {b}");}
+    Ok(())
+}
