@@ -103,36 +103,37 @@ fn epoch_entry(report: &str, key: &str) -> Result<u64> {
     }).ok_or_else(|| format!("resume report missing {key}"))?.map_err(Into::into)
 }
 
-fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, valid: &Path)
-    -> Result<(Model, u64, Model, u64, f64)> {
-    let report = fs::read_to_string(dir.join("report.txt"))?;
-    for (key, path) in [("train_sha256", train), ("validation_sha256", valid)] {
-        if report_value(&report, key)? != hash::file(path)? {
-            return Err(format!("resume {key} mismatch; select original corpus or restart").into());
-        }
+fn restore(dir:&Path,lr:f32,train:&Path,valid:&Path)->Result<(PathBuf,u64,PathBuf,u64,f64,f32)> {
+    let report=fs::read_to_string(dir.join("report.txt"))?;
+    for (key,path) in [("train_sha256",train),("validation_sha256",valid)] {
+        if report_value(&report,key)?!=hash::file(path)? {return Err(format!("resume {key} mismatch; select original corpus or restart").into());}
     }
-    if report_value(&report, "lr")?.parse::<f32>()? != lr {
-        return Err("resume learning rate mismatch".into());
-    }
-    let best_epoch = epoch_entry(&report, "best_epoch")?;
-    let latest_epoch = if report.lines().any(|line| fields(line).contains_key("latest_epoch")) {
-        epoch_entry(&report, "latest_epoch")?
-    } else { best_epoch };
-    if best_epoch == 0 || best_epoch > latest_epoch { return Err("invalid resume epochs".into()); }
-    let bytes = train.metadata()?.len();
-    let load = |epoch: u64| -> Result<Model> {
-        let model = Model::load(&dir.join(format!("epoch-{epoch}.synthera")))?;
-        if &model.config != config || model.routing_interval() != route ||
-            model.trained_bytes != epoch.checked_mul(bytes).ok_or("resume byte count overflow")? {
-            return Err("resume checkpoint configuration or trained byte count mismatch".into());
-        }
-        Ok(model)
+    if report_value(&report,"lr")?.parse::<f32>()?!=lr {return Err("resume learning rate mismatch".into());}
+    let best_epoch=epoch_entry(&report,"best_epoch")?;
+    let latest_epoch=if report.lines().any(|line|fields(line).contains_key("latest_epoch")) {epoch_entry(&report,"latest_epoch")?}else{best_epoch};
+    if best_epoch==0 || best_epoch>latest_epoch {return Err("invalid resume epochs".into());}
+    let best_line=report.lines().rev().find(|line|fields(line).contains_key("best_epoch")).ok_or("missing best report entry")?;
+    let loss:f64=fields(best_line).get("best_bpb").ok_or("missing best loss")?.parse()?;
+    if !loss.is_finite() || loss<0.0 {return Err("invalid best validation loss".into());}
+    let last_line=report.lines().rev().find(|line|fields(line).contains_key("latest_epoch"));
+    let multiplier=match last_line.and_then(|line|fields(line).get("adaptive_multiplier").copied()) {
+        Some(value)=>value.parse::<f32>()?,None=>1.0
     };
-    let best_line = report.lines().rev().find(|line| fields(line).contains_key("best_epoch"))
-        .ok_or("missing best report entry")?;
-    let loss: f64 = fields(best_line).get("best_bpb").ok_or("missing best loss")?.parse()?;
-    if !loss.is_finite() || loss < 0.0 { return Err("invalid best validation loss".into()); }
-    Ok((load(latest_epoch)?, latest_epoch, load(best_epoch)?, best_epoch, loss))
+    if !multiplier.is_finite() || !(0.01..=1.0).contains(&multiplier){return Err("invalid resume adaptive multiplier".into());}
+    Ok((dir.join(format!("epoch-{latest_epoch}.synthera")),latest_epoch,
+        dir.join(format!("epoch-{best_epoch}.synthera")),best_epoch,loss,multiplier))
+}
+fn load_resume(path:&Path,config:&Config,route:usize,epoch:u64,bytes:u64)->Result<Model>{
+    let model=Model::load(path)?;
+    if &model.config!=config || model.routing_interval()!=route ||
+        model.trained_bytes!=epoch.checked_mul(bytes).ok_or("resume byte count overflow")? {
+        return Err("resume checkpoint configuration or trained byte count mismatch".into());
+    }
+    Ok(model)
+}
+fn publish_prior(model:&Model,source:&Path,destination:&Path,upgraded:bool)->Result<()> {
+    if !upgraded && fs::hard_link(source,destination).is_ok(){return Ok(());}
+    model.save(destination)
 }
 
 fn run(args: &[String]) -> Result<()> {
@@ -217,11 +218,11 @@ fn run(args: &[String]) -> Result<()> {
         _=>return Err("invalid momentum scale".into()),
     };
     let momentum_beta: f32=get("--momentum-beta","0.9").parse()?;
-    let schedule=train::RateSchedule {warmup_bytes:get("--warmup-bytes","0").parse()?,
+    let mut schedule=train::RateSchedule {warmup_bytes:get("--warmup-bytes","0").parse()?,
         decay_bytes:get("--decay-bytes","0").parse()?, floor:get("--lr-floor","0.1").parse()?,
-        adaptive:match get("--adaptive-lr","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid adaptive-lr mode".into())}};
+        adaptive:match get("--adaptive-lr","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid adaptive-lr mode".into())},initial_multiplier:1.0};
     let resident_heads=match get("--gpu-resident-heads","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid resident-head mode".into())};
-    let options=train::BatchOptions { sequences, context, rate_scale, schedule, resident_heads,
+    let mut options=train::BatchOptions { sequences, context, rate_scale, schedule, resident_heads,
         momentum_beta, momentum_scale:momentum_mode,
         update_bytes:flags.get("--update-bytes").map(|s|s.parse::<usize>()).transpose()?,
         reference_bytes:get("--lr-reference-bytes","128").parse()? };
@@ -248,11 +249,7 @@ fn run(args: &[String]) -> Result<()> {
     if groups>256 && (optimizer=="momentum" || memory==Some(true) || future_word_weight!=0.0) {
         return Err("large presets require SGD or sparse momentum without retrieval/auxiliary".into());
     }
-    if groups>256 && flags.contains_key("--resume-dir") {return Err("large preset resume requires the bounded scale-check runner; regular resume loads multiple copies".into());}
-    let mut model = Model::new(config.clone())?;
-    if let Some(spec)=pathways {model.enable_pathways(spec)?;}
-    if model.has_memory() && memory==Some(false){return Err("selective retrieval conflicts with --memory off".into());}
-    model.set_routing_interval(route)?;
+    let mut model:Model;
     let start = Instant::now();
     let raw = prefix(train_path, train_kib * 1024)?;
     let valid = prefix(valid_path, valid_kib * 1024)?;
@@ -266,46 +263,44 @@ fn run(args: &[String]) -> Result<()> {
     fs::write(&t, &train)?;
     fs::write(&v, &valid)?;
     benchmark_passages::reject_shared_passages(&t, &v)?;
-    let prior = flags.get("--resume-dir").map(|dir| restore(Path::new(dir), &config, route, lr, &t, &v)).transpose()?;
-    let mut start_epoch = 0u64;
-    let mut best_epoch = 0u64;
-    let mut best = f64::INFINITY;
-    let mut upgraded = false;
-    if let Some((restored, last, mut best_model, selected, recorded_loss)) = prior {
-        // Re-score the prior best with the current engine instead of trusting a rounded report value.
-        best = train::evaluate_with_progress(&mut best_model, &v, |_, _| budget(start, seconds))?.bits_per_byte();
-        if !best.is_finite() || (best - recorded_loss).abs() > 0.00001 {
-            return Err("resume validation score changed; restart or use matching engine".into());
-        }
-        model = restored;
-        if model.pathways()!=best_model.pathways() || model.has_memory() != best_model.has_memory() ||
-            (memory == Some(false) && model.has_memory()) {
-            return Err("resume memory configuration mismatch".into());
-        }
-        if let Some(spec)=pathways {
-            let old=model.pathways();
-            model.enable_pathways(spec)?;
-            best_model.enable_pathways(spec)?;
-            upgraded=old!=model.pathways();
-        }
-        if memory == Some(true) && !model.has_memory() {
-            upgraded = true;
-            model.enable_memory();
-            best_model.enable_memory();
-        }
+    let prior = flags.get("--resume-dir").map(|dir| restore(Path::new(dir),lr,&t,&v)).transpose()?;
+    let mut start_epoch=0u64;
+    let mut best_epoch=0u64;
+    let mut best=f64::INFINITY;
+    let mut upgraded=false;
+    if let Some((latest_path,last,best_path,selected,recorded_loss,multiplier))=prior {
+        let mut best_model=load_resume(&best_path,&config,route,selected,train.len() as u64)?;
+        best=train::evaluate_with_progress(&mut best_model,&v,|_,_|budget(start,seconds))?.bits_per_byte();
+        if !best.is_finite() || (best-recorded_loss).abs()>0.00001 {return Err("resume validation score changed; restart or use matching engine".into());}
+        let old_pathways=best_model.pathways();
+        let old_memory=best_model.has_memory();
+        if memory==Some(false) && old_memory {return Err("resume memory configuration mismatch".into());}
+        if let Some(spec)=pathways {best_model.enable_pathways(spec)?;}
+        if memory==Some(true) {best_model.enable_memory();}
+        upgraded=old_pathways!=best_model.pathways() || old_memory!=best_model.has_memory();
         if upgraded {
-            best = train::evaluate_with_progress(&mut best_model, &v, |_, _| budget(start, seconds))?.bits_per_byte();
-            if !best.is_finite() { return Err("nonfinite upgraded validation loss".into()); }
+            best=train::evaluate_with_progress(&mut best_model,&v,|_,_|budget(start,seconds))?.bits_per_byte();
+            if !best.is_finite(){return Err("nonfinite upgraded validation loss".into());}
         }
-        start_epoch = last;
-        best_epoch = selected;
-        best_model.save(&out.join(format!("epoch-{best_epoch}.synthera")))?;
-        if start_epoch != best_epoch {
-            model.save(&out.join(format!("epoch-{start_epoch}.synthera")))?;
+        start_epoch=last;best_epoch=selected;
+        publish_prior(&best_model,&best_path,&out.join(format!("epoch-{best_epoch}.synthera")),upgraded)?;
+        if last==selected {model=best_model;}
+        else {
+            drop(best_model);
+            model=load_resume(&latest_path,&config,route,last,train.len() as u64)?;
+            if model.pathways()!=old_pathways || model.has_memory()!=old_memory {return Err("resume memory configuration mismatch".into());}
+            if let Some(spec)=pathways {model.enable_pathways(spec)?;}
+            if memory==Some(true){model.enable_memory();}
+            publish_prior(&model,&latest_path,&out.join(format!("epoch-{start_epoch}.synthera")),upgraded)?;
         }
+        if schedule.adaptive {schedule.initial_multiplier=multiplier.max(schedule.floor);options.schedule=schedule;}
         println!("Resuming epoch {start_epoch}; prior best epoch {best_epoch} ({best:.6} BPB)");
-    } else if memory == Some(true) {
-        model.enable_memory();
+    }else{
+        model=Model::new(config.clone())?;
+        if let Some(spec)=pathways {model.enable_pathways(spec)?;}
+        if model.has_memory() && memory==Some(false){return Err("selective retrieval conflicts with --memory off".into());}
+        if memory==Some(true){model.enable_memory();}
+        model.set_routing_interval(route)?;
     }
     let mut report = File::create(out.join("report.txt"))?;
     writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences} sequence_context={sequence_context} lr_scale={lr_scale} lr_reference_bytes={} effective_credit={effective_credit} update_bytes={} effective_lr={effective_lr} momentum_beta={momentum_beta} momentum_scale={momentum_scale} effective_momentum_beta={effective_beta}",model.pathways(),options.reference_bytes,effective_credit*sequences)?;
@@ -319,7 +314,7 @@ fn run(args: &[String]) -> Result<()> {
     writeln!(report, "Exact overlap audit passed on selected bytes only; near duplicates and shorter unaligned passages are not excluded.")?;
     if start_epoch > 0 {
         writeln!(report, "best_epoch={best_epoch} best_bpb={best:.6} checkpoint=epoch-{best_epoch}.synthera")?;
-        writeln!(report, "latest_epoch={start_epoch}")?;
+        writeln!(report, "latest_epoch={start_epoch} adaptive_multiplier={}",schedule.initial_multiplier)?;
         report.flush()?;
     }
     let initial = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
@@ -330,6 +325,8 @@ fn run(args: &[String]) -> Result<()> {
     let mut efficiency = File::create(out.join("learning-efficiency.csv"))?;
     writeln!(efficiency,"epoch,trained_bytes,optimizer_updates,epoch_train_seconds,cumulative_train_seconds,validation_bpb,bpb_improvement,bpb_improvement_per_train_second,effective_lr,update_bytes")?;
     writeln!(efficiency,"{start_epoch},{},0,0,0,{:.6},0,0,{effective_lr},{}",model.trained_bytes,initial.bits_per_byte(),effective_credit*sequences)?;
+    let mut schedule_csv=File::create(out.join("schedule.csv"))?;
+    writeln!(schedule_csv,"epoch,trained_bytes,final_lr,adaptive_multiplier,adaptive_reductions")?;
     let mut cumulative_train=0.0f64;
     let mut cumulative_updates=0u64;
     let mut semantics = File::create(out.join("semantic.csv"))?;
@@ -346,10 +343,16 @@ fn run(args: &[String]) -> Result<()> {
         let learning=train::Learning{credit:credit_window, auxiliary:future_word_weight, momentum:optimizer!="sgd"};
         let train_clock=Instant::now();
         let mut updates=0;
+        let mut final_lr=effective_lr;
+        let mut multiplier=options.schedule.initial_multiplier;
+        let mut reductions=0;
         let observe = |_: &Model, event: TrainingEvent| -> Result<()> {
             budget(start, seconds)?;
             if let TrainingEvent::EpochCompleted(s) = event {
                 updates=s.optimizer_steps;
+                final_lr=s.effective_learning_rate;
+                multiplier=s.adaptive_multiplier;
+                reductions=s.adaptive_reductions;
                 println!("epoch {epoch}: {}", s.summary());
             }
             Ok(())
@@ -358,6 +361,7 @@ fn run(args: &[String]) -> Result<()> {
         let fit = train::train_observed_batch_options(&mut model, &t, 1, lr, learning,
             sparse, device, options, observe)?;
         let train_wall=train_clock.elapsed().as_secs_f64();
+        options.schedule.initial_multiplier=multiplier;
         cumulative_train+=train_wall;
         cumulative_updates+=updates;
         let fitted = train::process_cpu_time();
@@ -376,6 +380,8 @@ fn run(args: &[String]) -> Result<()> {
         writeln!(efficiency,"{epoch},{},{cumulative_updates},{train_wall:.6},{cumulative_train:.6},{loss:.6},{improvement:.6},{:.6},{effective_lr},{}",
             model.trained_bytes,improvement/cumulative_train.max(1e-9),effective_credit*sequences)?;
         efficiency.flush()?;
+        writeln!(schedule_csv,"{epoch},{},{final_lr},{multiplier},{reductions}",model.trained_bytes)?;
+        schedule_csv.flush()?;
         let semantic_result = semantic::report(&model);
         writeln!(semantics, "{epoch},{semantic_result}")?;
         semantics.flush()?;
@@ -393,7 +399,7 @@ fn run(args: &[String]) -> Result<()> {
             best_epoch = epoch;
             writeln!(report, "best_epoch={epoch} best_bpb={best:.6} checkpoint=epoch-{epoch}.synthera")?;
         }
-        writeln!(report, "latest_epoch={epoch}")?;
+        writeln!(report, "latest_epoch={epoch} adaptive_multiplier={multiplier}")?;
         report.flush()?;
         // Preserve only the latest and best checkpoint; never overwrite one.
         for old in [old_latest, old_best] {

@@ -93,6 +93,9 @@ pub struct TrainingSnapshot {
     pub clipped_steps: u64,
     pub average_gradient_norm: f64,
     pub maximum_gradient_norm: f64,
+    pub effective_learning_rate: f32,
+    pub adaptive_multiplier: f32,
+    pub adaptive_reductions: usize,
     pub trained_bytes: u64,
 }
 
@@ -732,13 +735,15 @@ pub struct RateSchedule {
     pub decay_bytes: u64,
     pub floor: f32,
     pub adaptive: bool,
+    pub initial_multiplier: f32,
 }
 impl Default for RateSchedule {
-    fn default()->Self { Self {warmup_bytes:0,decay_bytes:0,floor:0.1,adaptive:false} }
+    fn default()->Self { Self {warmup_bytes:0,decay_bytes:0,floor:0.1,adaptive:false,initial_multiplier:1.0} }
 }
 impl RateSchedule {
     fn validate(&self)->Result<()> {
-        if !self.floor.is_finite() || !(0.01..=1.0).contains(&self.floor) {
+        if !self.floor.is_finite() || !(0.01..=1.0).contains(&self.floor)
+            || !self.initial_multiplier.is_finite() || !(self.floor..=1.0).contains(&self.initial_multiplier) {
             return Err("learning rate floor must be in [0.01,1]".into());
         }
         Ok(())
@@ -759,17 +764,19 @@ struct RateController {
     fast:Option<f64>,
     slow:Option<f64>,
     bad:usize,
+    clipped:usize,
     cooldown:usize,
     reductions:usize,
     last:f32,
 }
 impl RateController {
     fn new(schedule:RateSchedule,bytes:u64)->Self {
-        Self {schedule,bytes,multiplier:1.,fast:None,slow:None,bad:0,cooldown:8,reductions:0,last:0.}
+        Self {schedule,bytes,multiplier:if schedule.adaptive {schedule.initial_multiplier}else{1.},fast:None,slow:None,bad:0,clipped:0,cooldown:8,reductions:0,last:0.}
     }
     fn rate(&mut self,base:f32,window:&[Trace])->Result<f32> {
         if window.is_empty() {return Err("empty training window".into());}
         if self.schedule.adaptive {
+            if window.iter().any(|t| !t.probabilities[t.target as usize].is_finite()) {return Err("nonfinite training probability".into());}
             let loss=window.iter().map(|t| -(t.probabilities[t.target as usize].max(1e-30) as f64).log2()).sum::<f64>()/window.len() as f64;
             if !loss.is_finite() {return Err("nonfinite training loss".into());}
             let fast=self.fast.map_or(loss,|v|0.8*v+0.2*loss);
@@ -787,13 +794,18 @@ impl RateController {
         self.bytes=end;
         Ok(self.last)
     }
+    fn observe_norm(&mut self,norm:f64) {
+        if !self.schedule.adaptive || self.cooldown>0 {self.clipped=0;return;}
+        self.clipped=if norm>2.0 {self.clipped+1}else{0};
+        if self.clipped>=3 {self.reduce("repeated severe gradient clipping");}
+    }
     fn reduce(&mut self,reason:&str) {
         let next=(self.multiplier*0.5).max(self.schedule.floor);
         if next<self.multiplier {
             self.multiplier=next; self.reductions+=1;
             eprintln!("adaptive learning rate: {reason}; multiplier={next:.6} observed_bytes={}",self.bytes);
         }
-        self.bad=0;self.cooldown=8;
+        self.bad=0;self.clipped=0;self.cooldown=8;
     }
 }
 
@@ -831,7 +843,8 @@ impl HeadBackend {
               auxiliary: Option<&mut future_word::Head>, work: &mut Workspace) -> Result<f64> {
         let start = Instant::now();
         let lr=self.rate.rate(lr,window)?;
-        let mut gpu = self.selected.unwrap_or(self.windows % 2 == 1);
+        let resident_calibration=self.kernel.as_ref().is_some_and(|k|k.resident_enabled());
+        let mut gpu = self.selected.unwrap_or(if resident_calibration {self.windows>=4}else{self.windows%2==1});
         if gpu {
             let kernel = self.kernel.as_mut().expect("GPU selected without kernel");
             let result = gpu_head::Batch::submit(kernel, model, window, &work.group_velocity).and_then(|mut batch| {
@@ -877,7 +890,8 @@ impl HeadBackend {
         self.used[index] += 1;
         if self.selected.is_none() {
             // First CPU and GPU windows warm up; then measure three each.
-            if self.windows >= 2 {
+            let timed=if resident_calibration {self.windows!=0 && self.windows!=4}else{self.windows>=2};
+            if timed {
                 self.samples[index] += 1;
                 self.elapsed[index] += start.elapsed();
             }
@@ -892,6 +906,7 @@ impl HeadBackend {
                 if !choose_gpu { self.kernel = None; }
             }
         }
+        self.rate.observe_norm(norm);
         self.windows += 1;
         Ok(norm)
     }
@@ -1079,7 +1094,7 @@ fn train_observed_impl(
         let snapshot = |file_index: usize, file: &Path, file_done: u64,
                         file_total: u64, epoch_done: u64, total_metrics: &Metrics,
                         epoch_metrics: &Metrics, optimizer: &OptimizerTotals,
-                        trained_bytes: u64| {
+                        trained_bytes: u64, rate:&RateController| {
             let mut total_metrics = total_metrics.clone();
             total_metrics.elapsed = start.elapsed();
             let mut epoch_metrics = epoch_metrics.clone();
@@ -1093,7 +1108,8 @@ fn train_observed_impl(
                 clipped_steps: optimizer.clipped,
                 average_gradient_norm: optimizer.gradient_sum / optimizer.steps.max(1) as f64,
                 maximum_gradient_norm: optimizer.gradient_max,
-                trained_bytes,
+                effective_learning_rate:rate.last, adaptive_multiplier:rate.multiplier,
+                adaptive_reductions:rate.reductions, trained_bytes,
             }
         };
 
@@ -1117,7 +1133,7 @@ fn train_observed_impl(
                     recycle_carried(&mut lanes, window);
                     on_event(model, TrainingEvent::Progress(snapshot(
                         index + 1, file, file_done, sizes[index], epoch_done,
-                        &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+                        &metrics, &epoch_metrics, &optimizer, model.trained_bytes, &head_backend.rate,
                     )))?;
                 }
                 continue;
@@ -1147,7 +1163,7 @@ fn train_observed_impl(
                     model.fabric.rewire(&model.config, model.trained_bytes, &mut work.velocity);
                     on_event(model, TrainingEvent::Progress(snapshot(
                         index + 1, file, file_done, sizes[index], epoch_done,
-                        &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+                        &metrics, &epoch_metrics, &optimizer, model.trained_bytes, &head_backend.rate,
                     )))?;
                 }
                 continue;
@@ -1179,7 +1195,7 @@ fn train_observed_impl(
                     if metrics.bytes % 1024 == 0 {
                         on_event(model, TrainingEvent::Progress(snapshot(
                             index + 1, file, file_done, sizes[index], epoch_done,
-                            &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+                            &metrics, &epoch_metrics, &optimizer, model.trained_bytes, &head_backend.rate,
                         )))?;
                     }
                 }
@@ -1192,7 +1208,7 @@ fn train_observed_impl(
         let index = files.len() - 1;
         let completed = snapshot(
             files.len(), &files[index], sizes[index], sizes[index], epoch_done,
-            &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
+            &metrics, &epoch_metrics, &optimizer, model.trained_bytes, &head_backend.rate,
         );
         on_event(model, TrainingEvent::EpochCompleted(completed.clone()))?;
         last_snapshot = Some(completed);
@@ -1788,7 +1804,7 @@ mod rate_schedule_tests {
     use super::*;
     #[test]
     fn warmup_and_decay_positions() {
-        let s=RateSchedule{warmup_bytes:100,decay_bytes:1000,floor:0.1,adaptive:true};
+        let s=RateSchedule{warmup_bytes:100,decay_bytes:1000,floor:0.1,adaptive:true,initial_multiplier:1.0};
         assert!((s.factor(0)-0.1).abs()<1e-6);
         assert!((s.factor(100)-1.0).abs()<1e-6);
         assert!((s.factor(600)-0.55).abs()<1e-6);

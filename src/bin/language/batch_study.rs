@@ -180,10 +180,10 @@ pub(super) fn grid(args:&[String])->Result<()> {
     let exe=env::current_exe()?;
     let start=Instant::now();
     let mut rows:Vec<(u64,ResultRow)>=Vec::new();
-    for (index,seed) in [73u64,101,199].into_iter().enumerate() {
+    'seeds: for (index,seed) in [73u64,101,199].into_iter().enumerate() {
         for i in 0..GRID.len() {
             // Rotate order to mitigate systematic hardware warmup effects.
-            budget(start,300)?;
+            if start.elapsed()>=Duration::from_secs(300){break 'seeds;}
             let arm=GRID[(i+4*index)%GRID.len()];
             let dir=out.join(format!("{}-{seed}",arm.name));
             let clock=Instant::now();
