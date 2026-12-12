@@ -11,6 +11,35 @@ const SCALE:f32=0.176776695;
 const TARGET:f32=0.25;
 const RATIO:f32=0.03;
 pub(crate) type V=[f32;D];
+
+/// Optional controller for a stage pinned at its forced maximum length.
+/// Only optional decisions can move across the threshold. Forced events
+/// consume part of the target event budget. Use the previous window only.
+pub(crate) fn calibrate_slow<'a>(weights:&mut [f32], traces:impl Iterator<Item=&'a Trace>, lr:f32) {
+    let mut logits=Vec::new();
+    let (mut inputs,mut forced,mut actual)=(0usize,0usize,0usize);
+    for e in traces.filter_map(|trace|trace.slow.as_ref()) {
+        inputs+=1;
+        actual+=usize::from(e.event);
+        if e.old.count>=8 {forced+=1;}
+        else if e.old.count>=2 {
+            let p=e.p.clamp(1e-6,1.-1e-6);
+            logits.push((p/(1.-p)).ln());
+        }
+    }
+    if logits.is_empty() || inputs<8 || lr==0. {return;}
+    let target=(inputs as f32*TARGET).round() as usize;
+    if target==actual {return;}
+    logits.sort_unstable_by(|a,b|b.total_cmp(a));
+    let wanted=target.saturating_sub(forced).min(logits.len());
+    let offset=if actual<target {
+        (-logits[wanted.saturating_sub(1)]+0.01).max(0.)
+    }else{
+        (-logits[wanted.min(logits.len()-1)]-0.01).min(0.)
+    };
+    // Bound the direct bias step separately from gradient momentum.
+    weights[EMB+STAGE]+=offset.clamp(-0.25,0.25)*lr.min(1.);
+}
 #[derive(Clone,Copy,Default,Debug)]
 struct Stage {
     prev:V,sum:V,h:V,smooth:V,count:usize,
@@ -49,6 +78,7 @@ impl Mode {
     fn learned(self)->bool {self!=Self::Fixed && self!=Self::Local}
 }
 impl State {
+    pub(crate) fn reset_slow(&mut self) { self.stages[1]=Stage::default(); }
     pub(crate) fn context(&self)->V {
         std::array::from_fn(|j|self.x[j]+0.5*self.stages[0].smooth[j]+0.5*self.stages[1].smooth[j])
     }
@@ -191,8 +221,8 @@ pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
 #[derive(Clone,Copy,Default)]
 struct Adj {prev:V,sum:V,h:V,smooth:V}
 #[derive(Default)]
-pub(crate) struct Backward {x:V,stages:[Adj;2]}
-fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32,limit:usize)->V {
+pub(crate) struct Backward {x:V,stages:[Adj;2],pub slow_scale:Option<f32>}
+fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32,limit:usize,scale:Option<f32>)->V {
     let d=*adj;let mut old=Adj::default();
     let mut dx=[0.;D];let mut dp=0.;
     for j in 0..D {dx[j]=d.prev[j]+d.sum[lane(j,if e.event{0}else{e.old.count},mode)];}
@@ -213,13 +243,22 @@ fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32
     if e.eligible && mode.learned() {
         // Smoothing supplies the task gradient at actual boundaries. The
         // mean-rate objective supplies a gradient at every eligible input.
+        let mut calibration=0.;
         if mode.stable() {
             // Straight-through derivative of squared observed event-rate error.
             // Mandatory minimum/maximum events do not have a learnable choice.
-            if e.old.count>=2 && e.old.count<limit {dp+=2.*RATIO*(mean-TARGET);}
+            if e.old.count>=2 && e.old.count<limit {
+                let error=2.*RATIO*(mean-TARGET);
+                if let Some(scale)=scale {
+                    // Straight through logit correction. Normalize by actual
+                    // slow inputs instead of bytes. Only the rate term gets
+                    // the bounded surrogate slope, never the task gradient.
+                    calibration=error*scale*(e.p*(1.-e.p)).max(0.1);
+                }else{dp+=error;}
+            }
         }else{dp+=2.*RATIO*(mean-TARGET);}
         let (q,k,qn,kn,cos)=similarity(w,&e.input,&e.old.prev);
-        let dz=dp*e.p*(1.-e.p);
+        let dz=dp*e.p*(1.-e.p)+calibration;
         grad[0]+=dz;
         for j in 0..D {
             let dq=-4.*dz*(k[j]/(qn*kn)-cos*q[j]/(qn*qn));
@@ -236,7 +275,7 @@ impl Backward {
     }
     pub(crate) fn reverse(&mut self,w:&[f32],grad:&mut[f32],tr:&Trace,input:u16,
         error:&[f32;VOCAB],dbus:&mut[f32],detach:bool,mode:Mode,means:[f32;2]){
-        if detach {*self=Self::default();}
+        if detach {self.x=[0.;D];self.stages=[Adj::default();2];}
         let mut dx=self.x;
         let mut shared=[0.;D];
         // Contiguous output rows; accumulate a single shared adjoint.
@@ -248,12 +287,12 @@ impl Backward {
         if mode!=Mode::Local {for j in 0..D {self.stages[0].smooth[j]+=0.5*shared[j];self.stages[1].smooth[j]+=0.5*shared[j];}}
         if let Some(s)=&tr.slow {
             let ds=reverse_step(&w[EMB+STAGE..HEAD],&mut grad[EMB+STAGE..HEAD],
-                s,&mut self.stages[1],mode,means[1],8);
+                s,&mut self.stages[1],mode,means[1],8,self.slow_scale);
             for j in 0..D {self.stages[0].smooth[j]+=ds[j];}
         }
         if let Some(m)=&tr.medium {
             let dm=reverse_step(&w[EMB..EMB+STAGE],&mut grad[EMB..EMB+STAGE],
-                m,&mut self.stages[0],mode,means[0],12);
+                m,&mut self.stages[0],mode,means[0],12,None);
             for j in 0..D {dx[j]+=dm[j];}
         }
         let mut old=[0.;D];
@@ -269,6 +308,23 @@ impl Backward {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_calibration_moves_only_bias_and_ignores_forced_events() {
+        let mut weights=initialize(73);
+        let old=weights.clone();
+        let mut state=State::default();
+        let steps:Vec<_>=(0..512).map(|_|forward(&weights,&mut state,65,&[0.;8],
+            &mut [0.;VOCAB],Mode::Stable,true).unwrap()).collect();
+        let traces=||steps.iter().map(Box::as_ref);
+        calibrate_slow(&mut weights,traces().filter(|t|t.slow.as_ref().is_some_and(|e|e.old.count==8)),1.);
+        assert_eq!(weights,old);
+        calibrate_slow(&mut weights,traces(),0.);
+        assert_eq!(weights,old);
+        calibrate_slow(&mut weights,traces(),1.);
+        let change=weights[EMB+STAGE]-old[EMB+STAGE];
+        assert!(change>0. && change<=0.25);
+        assert_eq!(weights.iter().zip(old).filter(|(x,y)|**x!=*y).count(),1);
+    }
     #[test]
     fn coarse_transforms_execute_only_on_events_and_trace_matches(){
         let mut w=initialize(73);w[HEAD..].fill(0.01);

@@ -144,6 +144,17 @@ fn publish_prior(model:&Model,source:&Path,destination:&Path,upgraded:bool)->Res
 }
 
 fn run(args: &[String]) -> Result<()> {
+    if args.first().is_some_and(|s|s=="diagnose") {
+        if args.len()!=3 {return Err("diagnose CHECKPOINT VALIDATION_FILE".into());}
+        let data=prefix(Path::new(&args[2]),16384)?;
+        let model=Model::load(Path::new(&args[1]))?;
+        let seed=model.config.seed;
+        println!("seed,ablation,bpb,bits_above_10_per_byte");
+        for (label,bpb,tail) in model.diagnose_integrated(&data)? {
+            println!("{seed},{label},{bpb:.6},{tail:.6}");
+        }
+        return Ok(());
+    }
     if args.first().is_some_and(|s|s=="compare") {return compare::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="batch-study") {return batch_study::run(&args[1..],false);}
     if args.first().is_some_and(|s|s=="optimizer-study") {return batch_study::run(&args[1..],true);}
@@ -152,6 +163,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="chunk-study") {return batch_study::hierarchy(&args[1..],1);}
     if args.first().is_some_and(|s|s=="fabric-study") {return batch_study::hierarchy(&args[1..],2);}
     if args.first().is_some_and(|s|s=="stability-study") {return batch_study::hierarchy(&args[1..],3);}
+    if args.first().is_some_and(|s|s=="development-study") {return batch_study::hierarchy(&args[1..],4);}
     if args.first().is_some_and(|s|s=="gpu-study") {return batch_study::gpu_study(&args[1..]);}
     if args.first().is_some_and(|s|s=="references") {return ngram::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
@@ -159,11 +171,13 @@ fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off|validation --gpu-resident-heads on|off|packed --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
+        println!("Development: --initial-banks N --grow-bytes N --shared-bytes N --shared-rate 1 --recurrent-rate 1 --head-rate 1 --router-rate 1 --balance-slow off|on|calibrate --gpu-forward off|on");
+        println!("diagnose CHECKPOINT VALIDATION_FILE");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed hierarchy-hard chunk chunk-fixed chunk-local chunk-ordered chunk-integrated chunk-semantic chunk-stable chunk-wide");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
-        println!("synthera-language hierarchy-study|chunk-study|fabric-study|stability-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language hierarchy-study|chunk-study|fabric-study|stability-study|development-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language gpu-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language references TRAIN_FILE VALID_FILE NEW_DIRECTORY");
         println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
@@ -172,7 +186,7 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples","--init-run","--references","--reasoning"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples","--init-run","--references","--reasoning","--initial-banks","--grow-bytes","--shared-bytes","--shared-rate","--recurrent-rate","--head-rate","--router-rate","--balance-slow","--gpu-forward"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -250,7 +264,28 @@ fn run(args: &[String]) -> Result<()> {
     let resident_mode=get("--gpu-resident-heads","off");
     let packed_gradients=resident_mode=="packed";
     let resident_heads=match resident_mode.as_str(){"on"|"packed"=>true,"off"=>false,_=>return Err("invalid resident-head mode".into())};
-    let mut options=train::BatchOptions { sequences, context, rate_scale, schedule, resident_heads,packed_gradients,
+    let rates=train::ComponentRates{
+        shared:get("--shared-rate","1").parse()?,recurrent:get("--recurrent-rate","1").parse()?,
+        head:get("--head-rate","1").parse()?,router:get("--router-rate","1").parse()?,
+    };
+    rates.validate()?;
+    let (balance_slow,calibrate_slow)=match get("--balance-slow","off").as_str(){
+        "on"=>(true,false),"calibrate"=>(true,true),"off"=>(false,false),_=>return Err("invalid slow balance mode".into())
+    };
+    let development=if ["--initial-banks","--grow-bytes","--shared-bytes"].iter().any(|k|flags.contains_key(k)){
+        Some(synthera::model::Development{
+            initial_banks:get("--initial-banks",&groups.div_ceil(64).to_string()).parse()?,
+            shared_bytes:get("--shared-bytes","0").parse()?,
+            grow_bytes:get("--grow-bytes","0").parse()?,
+        })
+    }else{None};
+    if flags.contains_key("--grow-bytes") && !flags.contains_key("--initial-banks"){
+        return Err("--grow-bytes requires --initial-banks".into());
+    }
+    let resident_forward=match get("--gpu-forward","off").as_str(){
+        "on"=>true,"off"=>false,_=>return Err("invalid GPU forward mode".into())
+    };
+    let mut options=train::BatchOptions { rates,balance_slow,calibrate_slow,resident_forward,sequences, context, rate_scale, schedule, resident_heads,packed_gradients,
         momentum_beta, momentum_scale:momentum_mode,
         update_bytes:flags.get("--update-bytes").map(|s|s.parse::<usize>()).transpose()?,
         reference_bytes:get("--lr-reference-bytes","128").parse()? };
@@ -384,7 +419,13 @@ fn run(args: &[String]) -> Result<()> {
         if memory==Some(true){model.enable_memory();}
         model.set_routing_interval(route)?;
     }
+    if let Some(spec)=development {model.enable_development(spec)?;}
     let mut report = File::create(out.join("report.txt"))?;
+    writeln!(report,"gpu_forward={resident_forward} calibrate_slow={calibrate_slow}")?;
+    if let Some(d)=model.development(){
+        writeln!(report,"initial_banks={} grow_bytes={} shared_bytes={} eligible_banks={}",d.initial_banks,d.grow_bytes,d.shared_bytes,model.eligible_banks())?;
+    }
+    writeln!(report,"shared_rate={} recurrent_rate={} head_rate={} router_rate={} balance_slow={balance_slow}",rates.shared,rates.recurrent,rates.head,rates.router)?;
     writeln!(report,"base_trained_bytes={base_trained_bytes}")?;
     if let Some((path,epoch,checksum))=init_source {writeln!(report,"init_source={:?} init_epoch={epoch} prior_train_sha256={checksum}",path)?;}
     writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences} sequence_context={sequence_context} lr_scale={lr_scale} lr_reference_bytes={} effective_credit={effective_credit} update_bytes={} effective_lr={effective_lr} momentum_beta={momentum_beta} momentum_scale={momentum_scale} effective_momentum_beta={effective_beta}",model.pathways(),options.reference_bytes,effective_credit*sequences)?;
@@ -461,8 +502,13 @@ fn run(args: &[String]) -> Result<()> {
         let mut final_lr=effective_lr;
         let mut multiplier=options.schedule.initial_multiplier;
         let mut reductions=0;
-        let observe = |_: &Model, event: TrainingEvent| -> Result<()> {
+        let mut last_banks=None;
+        let observe = |current: &Model, event: TrainingEvent| -> Result<()> {
             budget(start, seconds)?;
+            if current.development().is_some() && last_banks!=Some(current.eligible_banks()){
+                last_banks=Some(current.eligible_banks());
+                writeln!(report,"development_bytes={} eligible_banks={}",current.trained_bytes,current.eligible_banks())?;
+            }
             if let TrainingEvent::Progress(ref s)=event {progress.update(s);}
             if let TrainingEvent::EpochCompleted(s) = event {
                 updates=s.optimizer_steps;
@@ -602,7 +648,8 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
         session.observe(&p,byte);
         input=u16::from(byte);
     }
-    let total=group_counts.iter().sum::<u64>().max(1);
+    let updates=group_counts.iter().sum::<u64>();
+    let total=updates.max(1);
     let banks=model.config.groups.div_ceil(64);
     let mut bank_counts=vec![0u64;banks];
     for (g,&n) in group_counts.iter().enumerate(){bank_counts[((g+1)*banks-1)/model.config.groups]+=n;}
@@ -611,14 +658,25 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
     let largest=bank_counts.iter().copied().max().unwrap_or(0) as f64/total as f64;
     let mut summary=fs::OpenOptions::new().create(true).append(true).open(out.join("routing.csv"))?;
     if summary.metadata()?.len()==0{writeln!(summary,"epoch,group_updates,active_groups,total_groups,active_banks,total_banks,effective_banks,max_bank_share")?;}
-    writeln!(summary,"{epoch},{total},{active},{},{},{banks},{:.6},{largest:.8}",model.config.groups,bank_counts.iter().filter(|&&n|n>0).count(),entropy.exp())?;
+    let effective=if updates==0{0.}else{entropy.exp()};
+    let mut costs=fs::OpenOptions::new().create(true).append(true).open(out.join("population-cost.csv"))?;
+    if costs.metadata()?.len()==0 {
+        writeln!(costs,"epoch,trained_bytes,stored_parameters,eligible_banks,updates_per_byte,local_parameters_per_byte,local_head_parameters_per_byte")?;
+    }
+    let per_byte=updates as f64/valid.len().max(1) as f64;
+    // Count one embedding row, eight recurrent coefficients per lane
+    // and the full vocabulary projection for each selected group.
+    let lanes=per_byte*model.config.width as f64;
+    writeln!(costs,"{epoch},{},{},{},{per_byte:.6},{:.3},{:.3}",model.trained_bytes,
+        model.parameter_count(),model.eligible_banks(),lanes*265.,lanes*256.)?;
+    writeln!(summary,"{epoch},{updates},{active},{},{},{banks},{effective:.6},{largest:.8}",model.config.groups,bank_counts.iter().filter(|&&n|n>0).count())?;
     let mut group_detail=File::create(out.join(format!("group-usage-{epoch}.csv")))?;
     writeln!(group_detail,"group,bank,group_updates,share")?;
     for (g,n) in group_counts.into_iter().enumerate(){writeln!(group_detail,"{g},{},{n},{:.8}",((g+1)*banks-1)/model.config.groups,n as f64/total as f64)?;}
     let mut detail=File::create(out.join(format!("bank-usage-{epoch}.csv")))?;
     writeln!(detail,"bank,group_updates,share")?;
     for (bank,n) in bank_counts.into_iter().enumerate(){writeln!(detail,"{bank},{n},{:.8}",n as f64/total as f64)?;}
-    console::field("Routing utilization",format!("{active}/{} groups | {:.2}/{banks} effective banks",model.config.groups,entropy.exp()));
+    console::field("Routing utilization",format!("{active}/{} groups | {:.2}/{banks} effective banks",model.config.groups,effective));
     let (steps,sums,hard)=session.hierarchy_statistics();
     if steps==0{return Ok(());}
     let chunk_mode=model.pathways().split(',').any(|s|matches!(s,"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide"));
@@ -639,8 +697,8 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
     if chunk_mode {
         let file=out.join("chunk-events.csv");let new=!file.exists();
         let mut csv=fs::OpenOptions::new().create(true).append(true).open(file)?;
-        if new {writeln!(csv,"epoch,bytes,medium_decisions,slow_decisions,medium_events,slow_events,medium_events_per_byte,slow_events_per_byte,mean_medium_probability,mean_slow_probability")?;}
-        writeln!(csv,"{epoch},{steps},{},{},{},{},{:.8},{:.8},{:.8},{:.8}",decisions[0],decisions[1],hard[0],hard[1],hard[0] as f64/steps as f64,hard[1] as f64/steps as f64,means[0],means[1])?;
+        if new {writeln!(csv,"epoch,bytes,medium_decisions,slow_decisions,medium_events,slow_events,medium_events_per_byte,slow_events_per_byte,mean_medium_probability,mean_slow_probability,slow_events_per_medium")?;}
+        writeln!(csv,"{epoch},{steps},{},{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8}",decisions[0],decisions[1],hard[0],hard[1],hard[0] as f64/steps as f64,hard[1] as f64/steps as f64,means[0],means[1],hard[1] as f64/hard[0].max(1) as f64)?;
     }
     if model.pathways().split(',').any(|s|matches!(s,"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide")) {
         console::field("Discrete state updates",format!("medium {:.2}% / slow {:.2}%",100.*hard[0] as f64/steps as f64,100.*hard[1] as f64/steps as f64));

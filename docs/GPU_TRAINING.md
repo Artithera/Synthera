@@ -89,6 +89,10 @@ The owner's seven-arm 32 KiB pilot (seed 73) recovered most of serial learning w
 
 Ten short arms: serial and four-stream frequent controls, plus rates 0.16, 0.20, 0.24, 0.32 crossed with fixed and byte-adjusted momentum at 512 bytes/update. Same corpus, seed, architecture, backend auto, held-out development prefix, and quality guard as batch-study. No default changed. See optimizer-study.csv and selection.txt. Confirm selection on fresh seeds and separate test data. The parent budget is cooperative between children; each child has a 35-second cooperative limit. No cloud training.
 
+## Current hardware studies
+
+See [Developmental populations](DEVELOPMENT.md) for resident forward training windows and fused gradient packing, and [Continuous substrate](SUBSTRATE.md) for batched inference. Earlier limitations below refer to those experiments at the time of measurement.
+
 ## Sparse GPU dispatch and compact routing adjoints
 
 GPU batches now sort touched groups by observation count and dispatch up to four record-count buckets (1–8, 9–32, 33–128, 129–512). The smallest head reductions use a barrier-free shader; larger ones retain tiled reductions. State adjoints use the exact bucket maximum instead of the largest group count for the entire batch. This trades additional dispatches for less padded work; measure whether the trade helps. Routing gain products and eight-lane partial reductions now execute on the GPU. For width 128, the readback per observation drops from 256 floats to 144 (43.75% less for the state/gain portion, not for the whole batch). The CPU sums the partials and runs the recurrent reverse pass. Accumulation order differs slightly; hardware parity test remains required. GPU telemetry reports logical uploaded/readback bytes and dispatch count, not driver bus traffic. Resident model weights, full GPU recurrence and GPU optimizer remain unimplemented; the CPU needs current weights for the sequential forward pass, so naive optimizer offload would add another synchronization and transfer. No speedup claimed until tested.

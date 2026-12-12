@@ -235,7 +235,8 @@ pub(super) fn grid(args:&[String])->Result<()> {
 }
 
 pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
-    let large=study>=2;let chunks=study==1;let stable=study==3;
+    let development=study==4;
+    let large=matches!(study,2|3);let chunks=study==1;let stable=study==3;
     if !(3..=4).contains(&args.len()){return Err("hierarchy-study|chunk-study|fabric-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
     let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(if large{256}else{32});
     let max=if large{1024}else{128};
@@ -278,8 +279,10 @@ pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
         ("stable128","electric,banked,chunk-stable","4","128"),
         ("wide128","electric,banked,chunk-wide","4","128"),
     ];
-    let arms=if stable{&stable_arms[..]}else if large{&fabric_arms[..]}else if chunks {&chunk_arms[..]}else{&old_arms[..]};
-    let filename=if stable{"stability-study.csv"}else if large{"fabric-study.csv"}else if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
+    let development_arms=["full","fixed","grow","shared","balanced","halfshared"]
+        .map(|name|(name,"electric,banked,chunk-stable","4","128"));
+    let arms=if development{&development_arms[..]}else if stable{&stable_arms[..]}else if large{&fabric_arms[..]}else if chunks {&chunk_arms[..]}else{&old_arms[..]};
+    let filename=if development{"development-study.csv"}else if stable{"stability-study.csv"}else if large{"fabric-study.csv"}else if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
     let mut csv=File::create(out.join(filename))?;
     writeln!(csv,"arm,seed,sequences,credit,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,donor_gain32,donor_gain96,reordered_gain32,reordered_gain96,reasoning_pairs,total_wall_seconds")?;
     let start=Instant::now();
@@ -291,7 +294,19 @@ pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
             console::heading(&format!("{} STUDY {} / {} | {name} | SEED {seed}",if stable{"STABILITY"}else if large{"FABRIC"}else if chunks {"CHUNK"}else{"HIERARCHY"},index*arms.len()+i+1,3*arms.len()));
             let dir=out.join(format!("{name}-{seed}"));
             let clock=Instant::now();
-            let status=Command::new(&exe).arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
+            let mut command=Command::new(&exe);
+            if development {
+                let stage=(kib*1024/4/512*512).to_string();
+                match name {
+                    "fixed"=>{command.args(["--initial-banks","1"]);}
+                    "grow"=>{command.args(["--initial-banks","1","--grow-bytes",&stage]);}
+                    "shared"=>{command.args(["--shared-bytes",&stage]);}
+                    "balanced"=>{command.args(["--balance-slow","on"]);}
+                    "halfshared"=>{command.args(["--shared-rate","0.5"]);}
+                    _=>{}
+                }
+            }
+            let status=command.arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
                 .args(["--preset","sparse17m","--train-kib",&kib.to_string(),"--valid-kib",if large{"16"}else{"4"},"--epochs","1",
                     "--seed",&seed.to_string(),"--credit-window",credit,"--sequences",seq,"--sequence-context","carry",
                     "--update-bytes","512","--pathways",pathways,"--optimizer","sparse-momentum","--lr","0.80",
@@ -320,6 +335,7 @@ pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
     }
     console::field("Completed",format!("{completed} / {}",3*arms.len()));
     console::field("Results",out.display());
+    if development && completed!=3*arms.len(){return Err("development study incomplete, see CSV".into());}
     Ok(())
 }
 

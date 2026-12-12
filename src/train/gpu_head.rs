@@ -1,4 +1,4 @@
-//! Bounded window-level output adjoints. No GPU work during byte recurrence.
+//! Bounded output adjoints and optional device resident byte recurrence.
 use crate::{model::{Group, Model, Trace, VOCAB}, Result};
 
 #[cfg(windows)]
@@ -6,6 +6,10 @@ use crate::{model::{Group, Model, Trace, VOCAB}, Result};
 mod native;
 #[cfg(windows)]
 pub(super) use native::Kernel;
+#[cfg(windows)]
+pub(super) use native::Forward;
+#[cfg(windows)]
+pub use native::DeviceNetwork;
 #[cfg(not(windows))]
 pub(super) struct Kernel;
 #[cfg(not(windows))]

@@ -60,6 +60,8 @@ const CHANNELS: usize = 4;
 
 #[derive(Clone, Default)]
 pub(crate) struct Fabric {
+    pub development: Option<super::Development>,
+    pub live_banks: Option<usize>,
     pub flags: u32,
     pub weights: Vec<f32>,
     route_offset: usize,
@@ -189,6 +191,8 @@ impl Fabric {
         }
         else if flags&HIERARCHIES!=0 {weights.extend(super::hierarchy::initialize(cfg.seed));}
         Ok(Self {
+            development: None,
+            live_banks: None,
             flags,
             weights,
             route_offset,
@@ -338,6 +342,11 @@ impl Fabric {
         input: u16,
         every: usize,
     ) {
+        if self.live_banks==Some(0) {
+            s.selected.clear();
+            s.fabric.previous_input=input;
+            return;
+        }
         if self.recruits() && !s.fabric.candidates.is_empty() {
             s.selected.clone_from(&s.fabric.candidates);
         }
@@ -388,7 +397,7 @@ impl Fabric {
                 *offset = self.weights[self.route_offset + g] * st.compressed[g % CHANNELS];
             }
         }
-        if s.ticks % every as u64 != 0 {
+        if s.ticks % every as u64 != 0 && !s.selected.is_empty() {
             return;
         }
         let learn = self.flags & REFRESH != 0;
@@ -405,8 +414,8 @@ impl Fabric {
         }
         st.decisions += 1;
         if let Some(mode)=self.chunk_mode().filter(|m|m.semantic()) {
-            super::route_semantic(cfg,router,s,input,self.hierarchy_weights(),mode);
-        }else if self.banked() { super::route_banked(cfg,router,s,input); }
+            super::route_semantic(cfg,router,s,input,self.hierarchy_weights(),mode,self.live_banks);
+        }else if self.banked() { super::route_banked(cfg,router,s,input,self.live_banks); }
         else { route(cfg, router, s, input, every); }
         if learn {
             let changed = s

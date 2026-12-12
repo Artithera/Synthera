@@ -62,6 +62,26 @@ groupshared float lhs[8][8];
 groupshared float rhs[8][8];
 groupshared float scaled_lhs[8][8];
 groupshared float gain_terms[8][8];
+groupshared uint packed_terms[8][8];
+
+// For even widths adjacent columns share a tile. Keep the rounded FP32
+// replica for resident replay while emitting both halves in a single write.
+void store_head(uint w,uint head,uint z,uint j,uint row,float sum) {
+    uint i=row*w+j;
+    if(padding==0) {
+        if(j<w) v[head+i]=sum;
+    } else {
+        uint x=j%8,y=row%8;
+        uint bits=f32tof16(sum*32.0)&65535;
+        packed_terms[y][x]=bits;
+        GroupMemoryBarrierWithGroupSync();
+        if(j<w) {
+            v[head+i]=f16tof32(bits)/32.0;
+            uint dst=padding+(head-padding2.x)-z*(128*w);
+            if(x%2==0) v[dst+i/2]=asfloat(bits|(packed_terms[y][x+1]<<16));
+        }
+    }
+}
 
 // The loop bound is dispatch-uniform constant-buffer data, not UAV data.
 // Per-group record counts guard only loads, arithmetic and stores, never
@@ -85,7 +105,7 @@ void head_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 g
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if(row<256 && j<w) v[outhead+row*w+j]=sum;
+    store_head(w,outhead,group.z+group_offset,j,row,sum);
 }
 
 // Groups with very few records benefit from a direct dot product;
@@ -95,13 +115,12 @@ void small_head_main(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
     uint w=(uint)v[0], h=1+5*(group.z+group_offset), n=(uint)v[h];
     uint records=(uint)v[h+2], outhead=(uint)v[h+3];
     uint stride=2+w+256, j=id.x, row=id.y;
-    if(row>=256 || j>=w) return;
     precise float sum=0;
-    [loop] for(uint t=0;t<n;t++) {
+    [loop] for(uint t=0;t<n && j<w;t++) {
         uint r=records+t*stride;
         sum+=(v[r+2+w+row]*v[r]*v[r+1])*v[r+2+j];
     }
-    v[outhead+row*w+j]=sum;
+    store_head(w,outhead,group.z+group_offset,j,row,sum);
 }
 
 [numthreads(8,8,1)]
@@ -132,6 +151,7 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
         }
         GroupMemoryBarrierWithGroupSync();
     }
+    if(padding!=0) outstate=padding+(outstate-padding2.x)-(group.z+group_offset+1)*(128*w);
     uint tiles=(w+7)/8, outbase=outstate+row*(w+tiles);
     // Reduce the gain derivative on-device, retaining one partial per
     // eight lanes. Padded threads reach the barrier too.
@@ -181,10 +201,19 @@ void resident_step(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
     resident[offset]=weight;
 }";
 
+#[path="gpu_forward.rs"]
+mod forward;
+pub(crate) use forward::Forward;
+#[path="gpu_substrate.rs"]
+mod substrate;
+pub use substrate::DeviceNetwork;
+
 fn compile(entry: &std::ffi::CStr) -> Result<Com> {
+    let source=if entry==c"forward_main"{&include_bytes!("forward.hlsl")[..]}
+        else if entry==c"substrate_main"{&include_bytes!("substrate.hlsl")[..]}else{HLSL};
     let (mut blob, mut errors) = (Com::default(), Com::default());
     unsafe {
-        let status = D3DCompile(HLSL.as_ptr(), HLSL.len(), null(), null_mut(), null_mut(),
+        let status = D3DCompile(source.as_ptr(), source.len(), null(), null_mut(), null_mut(),
             entry.as_ptr().cast(), c"cs_5_0".as_ptr().cast(), 0, 0, &mut blob.0, &mut errors.0);
         if status < 0 && !errors.0.is_null() {
             let bytes = std::slice::from_raw_parts(method!(errors,3,()->Raw)(errors.0).cast::<u8>(),
@@ -212,6 +241,8 @@ fn create_shader(device: &Com, entry: &std::ffi::CStr) -> Result<Com> {
 #[cfg(test)]
 #[test]
 fn tiled_shaders_compile_without_gpu() -> Result<()> {
+    compile(c"forward_main")?;
+    compile(c"substrate_main")?;
     compile(c"head_main")?;
     compile(c"small_head_main")?;
     compile(c"state_main")?;
@@ -282,8 +313,9 @@ impl Kernel {
             return Err("invalid resident GPU head configuration".into());
         }
         let head_size=256*width;
-        // 64 MiB cap includes both weight and velocity mirrors.
-        let slots=groups.min(256).min((16*1024*1024)/(2*head_size));
+        // Up to 128 MiB with velocity mirrors. Residency can exceed a
+        // dispatch's 256 groups. Slot offsets are multiples of 512 floats.
+        let slots=groups.min(1024).min((32*1024*1024)/(2*head_size));
         let mut storage=Com::default();
         let mut view=Com::default();
         let desc=Buffer{bytes:(slots*2*head_size*4) as u32,usage:0,bind:128,cpu:0,misc:64,stride:4};
@@ -419,6 +451,8 @@ impl Kernel {
             full-groups*size/2
         }else{full};
         let output_start=if self.packed_enabled(){data.len()}else{inputs};
+        let fused=self.packed_enabled() && width%2==0;
+        let pack_pass=self.packed_enabled() && !fused;
         self.reserve(output_start+packed)?;
         // SAFETY: buffer region is in bytes and within capacity; the dispatch
         // bounds are checked above. Mapped contents are copied before Unmap.
@@ -434,7 +468,8 @@ impl Kernel {
             let set_shader = method!(self.context,69,(Raw,Raw,u32)->());
             let dispatch = method!(self.context,41,(u32,u32,u32)->());
             for &(first,count,max_records) in &buckets {
-                let constants = [max_records as u32, first as u32, u32::from(self.resident.is_some()), 0,0,0,0,0];
+                let constants = [max_records as u32, first as u32, u32::from(self.resident.is_some()),
+                    if fused {data.len() as u32}else{0},0,0,inputs as u32,0];
                 method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
                     self.context.0, self.bounds.0, 0, null(), constants.as_ptr().cast(), 0, 0);
                 let shader = if max_records<=8 {&self.small_head_shader} else {&self.head_shader};
@@ -443,7 +478,7 @@ impl Kernel {
                 set_shader(self.context.0, self.state_shader.0, null_mut(), 0);
                 dispatch(self.context.0, width.div_ceil(8) as u32, max_records.div_ceil(8) as u32, count as u32);
             }
-            if let Some(shader)=&self.pack_shader {
+            if let Some(shader)=self.pack_shader.as_ref().filter(|_|pack_pass) {
                 let constants=[0,0,1,data.len() as u32,0,0,inputs as u32,0];
                 method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
                     self.context.0,self.bounds.0,0,null(),constants.as_ptr().cast(),0,0);
@@ -462,9 +497,9 @@ impl Kernel {
         self.pending=packed;
         self.pending_full=full;
         self.last_groups=groups;
-        self.upload_bytes += (inputs*4 + (buckets.len()+usize::from(self.packed_enabled()))*32) as u64;
+        self.upload_bytes += (inputs*4 + (buckets.len()+usize::from(pack_pass))*32) as u64;
         self.readback_bytes += (self.pending*4) as u64;
-        self.dispatches += (2*buckets.len()+usize::from(self.packed_enabled())) as u64;
+        self.dispatches += (2*buckets.len()+usize::from(pack_pass)) as u64;
         Ok(())
     }
 

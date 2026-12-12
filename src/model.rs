@@ -10,6 +10,8 @@ pub(crate) mod memory;
 pub(crate) mod fabric;
 pub(crate) mod consolidation;
 pub(crate) mod hierarchy;
+mod development;
+pub use development::Development;
 pub(crate) mod chunk;
 
 pub const VOCAB: usize = 256;
@@ -234,7 +236,7 @@ pub(crate) struct CellTrace {
     pub features: Vec<f32>,
     pub new_c: Vec<f32>,
     pub activation: Vec<f32>,
-    activation_slope: Option<Vec<f32>>,
+    pub(crate) activation_slope: Option<Vec<f32>>,
     pub gate: Vec<f32>,
     pub rc: Vec<f32>,
     pub rp: Vec<f32>,
@@ -349,17 +351,61 @@ impl Model {
 
     /// Attach independently testable SESF pathways. Existing weights are never reset.
     pub fn enable_pathways(&mut self, spec: &str) -> Result<()> {
-        let f = fabric::Fabric::parse(&self.config, spec)?;
+        let mut f = fabric::Fabric::parse(&self.config, spec)?;
         if self.fabric.flags == f.flags { return Ok(()); }
         if self.fabric.flags != 0 {
             if !f.hierarchy_extension_of(&self.fabric) {return Err("cannot replace learned SESF pathways".into());}
         }
         if f.selective() { self.enable_memory(); }
+        if let Some(spec)=self.development(){f.configure(&self.config,spec,self.trained_bytes)?;}
         self.fabric = f;
         Ok(())
     }
 
     pub fn pathways(&self) -> String { self.fabric.spec() }
+
+    /// Frozen counterfactuals. Consume the model so an ablation cannot be saved.
+    pub fn diagnose_integrated(mut self, data: &[u8]) -> Result<Vec<(&'static str, f64, f64)>> {
+        if data.is_empty() || data.len()>65536 || !self.fabric.chunk_mode().is_some_and(|m|m.integrated() && !m.wide()) {
+            return Err("diagnosis requires a single integrated stream and 1 to 65536 validation bytes".into());
+        }
+        let mut rows=Vec::new();
+        let width=self.config.width;
+        let original=self.fabric.weights.clone();
+        for (label,range) in [
+            ("intact",0..0), ("reset128",0..0), ("shared128",0..0), ("slow128",0..0), ("groups128",0..0),
+            ("no_decoder",chunk::PARAMS-VOCAB*chunk::D..chunk::PARAMS),
+            ("no_input",chunk::PARAMS..chunk::PARAMS+width),
+            ("no_context",chunk::PARAMS+width..chunk::PARAMS+2*width),
+            ("no_drive",chunk::PARAMS..chunk::PARAMS+2*width),
+        ] {
+            self.fabric.weights.copy_from_slice(&original);
+            self.fabric.weights[range].fill(0.);
+            let mut session=self.session();
+            let mut input=START;
+            let mut bits=0.;
+            let mut tail=0.;
+            for (i,&byte) in data.iter().enumerate() {
+                if i>0 && i%128==0 {
+                    match label {
+                        "reset128"=>{session=self.session();input=START;}
+                        "shared128"=>session.chunk=chunk::State::default(),
+                        "slow128"=>session.chunk.reset_slow(),
+                        "groups128"=>{session.v.fill(0.);session.c.fill(0.);session.p.fill(0.);session.bus.fill(0.);}
+                        _=>{}
+                    }
+                }
+                let p=self.predict(&mut session,input);
+                let loss=-f64::from(p[byte as usize].max(1e-30)).log2();
+                bits+=loss;
+                if loss>10. {tail+=loss;}
+                session.observe(&p,byte);
+                input=u16::from(byte);
+            }
+            rows.push((label,bits/data.len() as f64,tail/data.len() as f64));
+        }
+        Ok(rows)
+    }
 
     pub fn parameter_count(&self) -> usize {
         self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS) + self.fabric.weights.len()
@@ -441,7 +487,7 @@ impl Model {
         let error = session.prediction_error(probabilities, observed);
         if let Some(trace) = trace {
             let width = self.config.width;
-            let scale = ((trace.cells.len() * width) as f32).sqrt().recip();
+            let scale = ((trace.cells.len().max(1) * width) as f32).sqrt().recip();
             let update_recurrence = update == OnlineUpdate::All;
             // Negative cross entropy gradient at the readout. Each neuron receives
             // its own teaching signal through its existing readout synapses.
@@ -495,6 +541,7 @@ impl Model {
         }
         session.observe(&probabilities, observed);
         self.trained_bytes = count;
+        self.advance_development();
         Ok(probabilities)
     }
 
@@ -540,6 +587,7 @@ impl Model {
         }
         session.observe(&probabilities, observed);
         self.trained_bytes = count;
+        self.advance_development();
         Ok(probabilities)
     }
 
@@ -662,7 +710,9 @@ impl LazyModel {
     }
 
     pub fn checkpoint_version(&self) -> u32 {
-        if self.fabric.flags != 0 {
+        if self.fabric.development.is_some() {
+            7
+        } else if self.fabric.flags != 0 {
             6
         } else if self.memory.is_some() {
             5
@@ -864,19 +914,19 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, rou
 
 // Fixed contextual bank assignment, learned selection within the bank.
 // The previous byte is observed context, never the prediction target.
-fn route_banked(config: &Config, router: &[f32], session: &mut Session, input: u16) {
+fn route_banked(config: &Config, router: &[f32], session: &mut Session, input: u16, live:Option<usize>) {
     let banks = config.groups.div_ceil(64);
     let key = (u64::from(session.fabric.previous_input)*257+u64::from(input))
         .wrapping_mul(0x9e3779b97f4a7c15);
-    let bank = ((key ^ (key >> 32)) % banks as u64) as usize;
+    let bank = ((key ^ (key >> 32)) % live.unwrap_or(banks) as u64) as usize;
     route_bank(config,router,session,input,bank,banks);
 }
 
 pub(crate) fn bank_of(group:usize,groups:usize)->usize {
     ((group+1)*groups.div_ceil(64)-1)/groups
 }
-fn route_semantic(config:&Config,router:&[f32],session:&mut Session,input:u16,w:&[f32],mode:chunk::Mode){
-    let banks=config.groups.div_ceil(64);
+fn route_semantic(config:&Config,router:&[f32],session:&mut Session,input:u16,w:&[f32],mode:chunk::Mode,live:Option<usize>){
+    let banks=live.unwrap_or(config.groups.div_ceil(64));
     let context=session.chunk.context();
     // Deterministic sparse exploration, independent of the prediction target.
     if mode.stable(){session.bank_visits.resize(banks,0);}
@@ -887,7 +937,7 @@ fn route_semantic(config:&Config,router:&[f32],session:&mut Session,input:u16,w:
             (b,score-penalty)
         }).max_by(|a,b|a.1.total_cmp(&b.1).then_with(||b.0.cmp(&a.0))).unwrap().0};
     if mode.stable(){session.bank_visits[bank]+=1;}
-    route_bank(config,router,session,input,bank,banks);
+    route_bank(config,router,session,input,bank,config.groups.div_ceil(64));
 }
 fn route_bank(config:&Config,router:&[f32],session:&mut Session,input:u16,bank:usize,banks:usize){
     let begin = bank*config.groups/banks;
@@ -992,7 +1042,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     let shared_context=if integrated {session.chunk.context()}else{[0.;chunk::D]};
     let active=session.selected.len();
     cells.truncate(active);
-    let scale = ((active * width) as f32).sqrt().recip();
+    let scale = ((active.max(1) * width) as f32).sqrt().recip();
     if fabric.enhanced(){session.fabric.readout.resize(width,0.);}
     for (slot, &g) in session.selected.iter().enumerate() {
         let b = group(g);
