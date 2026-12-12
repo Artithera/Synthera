@@ -142,7 +142,8 @@ fn help() {
     println!(r#"Synthera | Sparse Electrochemical State Fabric (SESF)
 
 Usage:
-  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73] [--route-every 1] [--memory]
+  synthera init --out seed.synthera [--groups 8 --active 2 --width 32 --chunk 32 --seed 73] [--route-every 1] [--memory] [--pathways consolidate,recruit]
+  Pathways (comma separated): scales context relay refresh selective electric consolidate recruit
   synthera train --model seed.synthera --data corpus/train --out trained.synthera [--epochs 3 --lr 0.04 --log-seconds 5]
   synthera adapt --model seed.synthera --data corpus/train --out adapted.synthera [--lr 0.01] [--bias-only|--readout-only]
   synthera eval --model trained.synthera --data corpus/heldout [--cache-groups 2] [--adaptive]
@@ -206,6 +207,7 @@ fn run(args: &[String]) -> Result<()> {
             let out = Path::new(required(args, "--out")?);
             let mut model = Model::new(config(args)?)?;
             if args.iter().any(|arg| arg == "--memory") { model.enable_memory(); }
+            if args.iter().any(|a| a=="--pathways") { model.enable_pathways(required(args,"--pathways")?)?; }
             if args.iter().any(|arg| arg == "--route-every") {
                 let bytes = required(args, "--route-every")?.parse::<usize>()?;
                 model.set_routing_interval(bytes)?;

@@ -8,6 +8,12 @@ mod benchmark_passages;
 mod semantic;
 #[path = "language/context.rs"]
 mod context;
+#[path = "language/curriculum.rs"]
+mod curriculum;
+#[path = "language/reasoning.rs"]
+mod reasoning;
+#[path = "language/compare.rs"]
+mod compare;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -126,12 +132,16 @@ fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, val
 }
 
 fn run(args: &[String]) -> Result<()> {
+    if args.first().is_some_and(|s|s=="compare") {return compare::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum --curriculum off|mixed");
+        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit");
+        println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -171,6 +181,12 @@ fn run(args: &[String]) -> Result<()> {
     let config = Config { groups, active, width, chunk: get("--chunk", "64").parse()?, seed: get("--seed", "73").parse()? };
     let credit_window: usize = get("--credit-window", &config.chunk.to_string()).parse()?;
     let future_word_weight: f32 = get("--future-word-weight", "0").parse()?;
+    let optimizer=get("--optimizer","sgd");
+    let curriculum=get("--curriculum","off");
+    if !matches!(optimizer.as_str(),"sgd"|"momentum") || !matches!(curriculum.as_str(),"off"|"mixed"){
+        return Err("invalid optimizer or curriculum".into());
+    }
+    let pathways=flags.get("--pathways").copied();
     let memory = match flags.get("--memory").copied() {
         None => None,
         Some("on") => Some(true),
@@ -182,13 +198,16 @@ fn run(args: &[String]) -> Result<()> {
         return Err("invalid training objective or credit window".into());
     }
     let mut model = Model::new(config.clone())?;
+    if let Some(spec)=pathways {model.enable_pathways(spec)?;}
+    if model.has_memory() && memory==Some(false){return Err("selective retrieval conflicts with --memory off".into());}
     model.set_routing_interval(route)?;
     let start = Instant::now();
-    let train = prefix(train_path, train_kib * 1024)?;
+    let raw = prefix(train_path, train_kib * 1024)?;
     let valid = prefix(valid_path, valid_kib * 1024)?;
-    if train == valid || contains(&train, &valid) || contains(&valid, &train) {
+    if contains(&raw, &valid) || contains(&valid, &raw) {
         return Err("training and validation contain identical selected data".into());
     }
+    let train=if curriculum=="mixed" {curriculum::mix(&raw)?} else {raw};
     fs::create_dir(&out)?;
     let t = out.join("train.txt");
     let v = out.join("validation.txt");
@@ -207,14 +226,22 @@ fn run(args: &[String]) -> Result<()> {
             return Err("resume validation score changed; restart or use matching engine".into());
         }
         model = restored;
-        if model.has_memory() != best_model.has_memory() ||
+        if model.pathways()!=best_model.pathways() || model.has_memory() != best_model.has_memory() ||
             (memory == Some(false) && model.has_memory()) {
             return Err("resume memory configuration mismatch".into());
+        }
+        if let Some(spec)=pathways {
+            let old=model.pathways();
+            model.enable_pathways(spec)?;
+            best_model.enable_pathways(spec)?;
+            upgraded=old!=model.pathways();
         }
         if memory == Some(true) && !model.has_memory() {
             upgraded = true;
             model.enable_memory();
             best_model.enable_memory();
+        }
+        if upgraded {
             best = train::evaluate_with_progress(&mut best_model, &v, |_, _| budget(start, seconds))?.bits_per_byte();
             if !best.is_finite() { return Err("nonfinite upgraded validation loss".into()); }
         }
@@ -229,6 +256,7 @@ fn run(args: &[String]) -> Result<()> {
         model.enable_memory();
     }
     let mut report = File::create(out.join("report.txt"))?;
+    writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum}",model.pathways())?;
     let baseline = bigram(&train, &valid);
     if model.has_memory() {
         writeln!(report, "memory_objective=mixture_plus_vocabulary")?;
@@ -257,7 +285,8 @@ fn run(args: &[String]) -> Result<()> {
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
     for epoch in start_epoch + 1..=end_epoch {
         let before = train::process_cpu_time();
-        let fit = train::train_with_learning_options(&mut model, &t, 1, lr, credit_window, future_word_weight, |event| {
+        let learning=train::Learning{credit:credit_window, auxiliary:future_word_weight, momentum:optimizer=="momentum"};
+        let fit = train::train_configured(&mut model, &t, 1, lr, learning, |event| {
             budget(start, seconds)?;
             if let TrainingEvent::EpochCompleted(s) = event { println!("epoch {epoch}: {}", s.summary()); }
             Ok(())

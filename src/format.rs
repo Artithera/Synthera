@@ -5,12 +5,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write, BufReader, BufWriter};
 use std::path::Path;
 
-use crate::model::{memory, validate_routing_interval, Config, Group, Model, INPUTS, VOCAB};
+use crate::model::{fabric, memory, validate_routing_interval, Config, Group, Model, INPUTS, VOCAB};
 use crate::Result;
 
 const MAGIC_V3: &[u8; 8] = b"SYNTHR03";
 const MAGIC_V4: &[u8; 8] = b"SYNTHR04";
 const MAGIC_V5: &[u8; 8] = b"SYNTHR05";
+const MAGIC_V6: &[u8; 8] = b"SYNTHR06";
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
@@ -59,6 +60,7 @@ impl<'a> HashedReader<'a> {
 }
 
 pub(crate) struct Header {
+    pub fabric: fabric::Fabric,
     pub memory: Option<memory::Weights>,
     pub file: File,
     pub config: Config,
@@ -79,7 +81,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     let version = reader.u32()?;
     let separate_routing = match (&magic, version) {
         (MAGIC_V3, 3) => false,
-        (MAGIC_V4, 4) | (MAGIC_V5, 5) => true,
+        (MAGIC_V4, 4) | (MAGIC_V5, 5) | (MAGIC_V6, 6) => true,
         _ => return Err("unsupported Synthera checkpoint version".into()),
     };
     let config = Config {
@@ -99,7 +101,15 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
         None
     };
     let mut bias = [0.0f32; VOCAB];
-    let memory = if version == 5 {
+    let flags = if version == 6 {reader.u32()?} else {0};
+    let mut fabric = if version == 6 {
+        fabric::Fabric::new(&config, flags & !fabric::RETRIEVAL)?
+    } else {fabric::Fabric::default()};
+    if fabric.selective() && flags & fabric::RETRIEVAL == 0 {
+        return Err("selective retrieval requires memory weights".into());
+    }
+    for x in &mut fabric.weights { *x = reader.float()?; }
+    let memory = if version == 5 || flags & fabric::RETRIEVAL != 0 {
         let mut weights = [0.0; memory::PARAMS];
         for x in &mut weights { *x = reader.float()?; }
         Some(weights)
@@ -128,7 +138,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
     if checksum != u64::from_le_bytes(tail) {
         return Err("Synthera checkpoint checksum mismatch".into());
     }
-    Ok(Header { file, config, route_every, memory, router, bias, trained_bytes, group_offset, file_bytes })
+    Ok(Header { file, config, route_every, memory, fabric, router, bias, trained_bytes, group_offset, file_bytes })
 }
 
 pub(crate) fn read_group(
@@ -202,7 +212,10 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         {
             let mut writer = HashedWriter::new(BufWriter::new(&mut file));
-            if model.memory.is_some() {
+            if model.fabric.flags != 0 {
+                writer.put(MAGIC_V6)?;
+                writer.u32(6)?;
+            } else if model.memory.is_some() {
                 writer.put(MAGIC_V5)?;
                 writer.u32(5)?;
             } else if model.route_every.is_some() {
@@ -218,10 +231,15 @@ pub(crate) fn save(model: &Model, path: &Path) -> Result<()> {
             writer.u32(model.config.chunk as u32)?;
             writer.u64(model.config.seed)?;
             writer.u64(model.trained_bytes)?;
-            if model.route_every.is_some() || model.memory.is_some() {
+            if model.route_every.is_some() || model.memory.is_some() || model.fabric.flags != 0 {
                 let bytes = model.routing_interval();
                 validate_routing_interval(bytes)?;
                 writer.u32(bytes as u32)?;
+            }
+            if model.fabric.flags != 0 {
+                let retrieval = if model.has_memory() { fabric::RETRIEVAL } else { 0 };
+                writer.u32(model.fabric.flags | retrieval)?;
+                writer.floats(&model.fabric.weights)?;
             }
             if let Some(weights) = &model.memory { writer.floats(weights)?; }
             writer.floats(&model.bias)?;

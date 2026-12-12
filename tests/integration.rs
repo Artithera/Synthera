@@ -20,6 +20,52 @@ fn small_config() -> Config {
 }
 
 #[test]
+fn v6_combined_pathways_momentum_resume_and_lazy_equivalence() {
+    use synthera::train::{train_configured, Learning};
+    let root=workspace("fabric");
+    let input=root.join("train.txt");
+    fs::write(&input,b"Light over the lake. The wave reached the shore. ".repeat(8)).unwrap();
+    let mut original=Model::new(small_config()).unwrap();
+    original.enable_pathways("scales,context,relay,refresh,selective,consolidate,recruit").unwrap();
+    original.set_routing_interval(1).unwrap();
+    let settings=Learning{credit:31,auxiliary:0.3,momentum:true};
+    let fit=|m:&mut Model,n|train_configured(m,&input,n,0.04,settings,|_|Ok(())).unwrap();
+    let mut whole=original.clone();
+    fit(&mut whole,2);
+    fit(&mut original,1);
+    let path=root.join("partial.synthera");
+    original.save(&path).unwrap();
+    let mut resumed=Model::load(&path).unwrap();
+    assert_eq!(resumed.pathways(),original.pathways());
+    let mut lazy=LazyModel::load_for_inference(&path,None).unwrap();
+    assert_eq!(lazy.checkpoint_version(),6);
+    let mut a=lazy.session();
+    let mut b=resumed.session();
+    let mut input_byte=START;
+    for byte in fs::read(&input).unwrap(){
+        let p=resumed.predict(&mut b,input_byte);
+        assert_eq!(p,lazy.predict(&mut a,input_byte).unwrap());
+        assert!((p.iter().sum::<f32>()-1.).abs()<1e-5);
+        a.observe(&p,byte);
+        b.observe(&p,byte);
+        input_byte=u16::from(byte);
+    }
+    drop(lazy);
+    fit(&mut resumed,1);
+    whole.save(&root.join("whole.synthera")).unwrap();
+    resumed.save(&root.join("resumed.synthera")).unwrap();
+    assert_eq!(fs::read(root.join("whole.synthera")).unwrap(),fs::read(root.join("resumed.synthera")).unwrap());
+    let mut bytes=fs::read(&path).unwrap();
+    bytes[48]=255;
+    fs::write(root.join("conflict.synthera"),&bytes).unwrap();
+    assert!(Model::load(&root.join("conflict.synthera")).err().unwrap().to_string().contains("choose electric or consolidate"));
+    bytes[49] |= 2; // Unknown flag above the retrieval bit.
+    fs::write(root.join("invalid.synthera"),bytes).unwrap();
+    assert!(Model::load(&root.join("invalid.synthera")).err().unwrap().to_string().contains("invalid SESF"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn memory_checkpoint_matches_lazy_generation_and_resumed_training() {
     let root = workspace("memory");
     let corpus = root.join("train.txt");

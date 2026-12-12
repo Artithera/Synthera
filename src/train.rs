@@ -179,12 +179,14 @@ pub fn corpus_files(path: &Path) -> Result<Vec<PathBuf>> {
 
 /// Actual supervised truncated backpropagation through electrical, chemical,
 /// protein and shared relay state. Hard top-k assignment and surprise are stop-gradient.
+#[cfg(test)]
 fn update(model: &mut Model, window: &[Trace], learning_rate: f32) -> Option<f64> {
     update_with_temporal_credit::<true>(model, window, learning_rate)
 }
 
 // Keeping this a const parameter leaves the production update specialized to
 // BPTT. The false specialization is used by the matched research control.
+#[cfg(test)]
 fn update_with_temporal_credit<const THROUGH_TIME: bool>(
     model: &mut Model,
     window: &[Trace],
@@ -195,17 +197,32 @@ fn update_with_temporal_credit<const THROUGH_TIME: bool>(
 
 // The default span has no internal detach. A shorter research span
 // partitions only the reverse pass, not the optimizer or forward trace.
+#[cfg(test)]
 fn update_with_credit_span<const THROUGH_TIME: bool, const SPAN: usize>(
     model: &mut Model,
     window: &[Trace],
     learning_rate: f32,
 ) -> Option<f64> {
-    update_objective::<THROUGH_TIME, SPAN>(model, window, learning_rate, None)
+    update_objective::<THROUGH_TIME, SPAN>(model, window, learning_rate, None, &mut Workspace::default())
+}
+
+#[derive(Default)]
+struct Workspace {
+    groups: Vec<Group>,
+    velocity: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Learning {
+    pub credit: usize,
+    pub auxiliary: f32,
+    pub momentum: bool,
 }
 
 fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     model: &mut Model, window: &[Trace], learning_rate: f32,
-    mut auxiliary: Option<&mut future_word::Head>,
+    auxiliary: Option<&mut future_word::Head>,
+    work: &mut Workspace,
 ) -> Option<f64> {
     if window.is_empty() { return None; }
     let targets = auxiliary.as_ref().map(|_| future_word::targets(window));
@@ -213,7 +230,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let cfg = &model.config;
     let width = cfg.width;
     let units = cfg.groups * width;
-    let scale = ((cfg.active * width) as f32).sqrt().recip();
+    let mut readout_grad=if model.fabric.enhanced(){vec![0.;units]}else{Vec::new()};
 
     let mut gg: Vec<Option<Group>> = vec![None; cfg.groups];
     let mut gr = vec![0.0f32; model.router.len()];
@@ -227,9 +244,13 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let mut previous_bus_gradient = vec![0.0f32; width];
     let mut prior_v = vec![0.0f32; width];
     let mut memory = model.memory.map(|_| crate::model::memory::Backward::new(window.len(), width));
+    let mut pathways = (!model.fabric.weights.is_empty()).then(|| crate::model::fabric::Backward::new(&model.fabric));
 
     for (index, step) in window.iter().enumerate().rev() {
-        if !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0) {
+        let active=step.cells.len();
+        let scale=((active*width) as f32).sqrt().recip();
+        let detach = !THROUGH_TIME || (SPAN != usize::MAX && (index + 1) % SPAN == 0);
+        if detach {
             // Detach incoming state gradients, not forward state, local
             // derivatives, loss normalization, or optimizer updates.
             dv.fill(0.0);
@@ -249,17 +270,26 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             error
         };
         for (g, delta) in gb.iter_mut().zip(dlogits) { *g += delta; }
+        let features = if let Some(path) = &mut pathways {
+            path.begin(&model.fabric, step, &mut dbus, detach);
+            crate::model::fabric::compress(&step.old_bus)
+        } else { [0.;4] };
 
         // Cross entropy -> output heads, differentiable routing gains and state.
         for cell in &step.cells {
             let g = cell.index;
             let params = &model.groups[g];
-            let grad = gg[g].get_or_insert_with(|| Group::zero(width));
+            let grad = gg[g].get_or_insert_with(|| work.groups.pop().unwrap_or_else(|| Group::zero(width)));
             let mut d_gain = 0.0f32;
             // Each byte row and trace has exactly one lane per group neuron.
             // Slice once per group and reuse the scaled error for the row,
             // preserving the original byte order and FP32 multiply order.
-            let state_gradient = &mut dv[g * width..(g + 1) * width];
+            let state_gradient = if model.fabric.enhanced(){
+                let d=&mut readout_grad[g*width..(g+1)*width];
+                d.fill(0.);
+                d
+            }else{&mut dv[g * width..(g + 1) * width]};
+            let values=cell.readout();
             for ((weights, head_gradient), &delta) in params
                 .head
                 .chunks_exact(width)
@@ -267,21 +297,24 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 .zip(&dlogits)
             {
                 let delta_scale = delta * cell.gain * scale;
-                let mut projection = 0.0f32;
+                // Separate the ordered reduction from the vectorizable writes.
+                let projection = weights.iter().zip(values)
+                    .fold(0.0f32, |sum, (&w, &v)| sum + w * v * scale);
                 for (((&weight, &voltage), head_delta), state_delta) in weights
                     .iter()
-                    .zip(&cell.new_v)
+                    .zip(values)
                     .zip(head_gradient)
                     .zip(&mut *state_gradient)
                 {
-                    projection += weight * voltage * scale;
                     *head_delta += delta_scale * voltage;
                     *state_delta += delta_scale * weight;
                 }
                 d_gain += delta * projection;
             }
             let index = step.input as usize * cfg.groups + g;
-            gr[index] += d_gain * cell.gain * (1.0 - cell.gain * 0.5);
+            let delta = d_gain * cell.gain * (1.0 - cell.gain * 0.5);
+            gr[index] += delta;
+            if let Some(path) = &mut pathways { path.gain(&model.fabric, g, delta, &features); }
         }
 
         if let (Some(head), Some(grad), Some(target)) = (
@@ -304,16 +337,38 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 let rc = cell.rc[j];
                 let rp = cell.rp[j];
                 let gate = cell.gate[j];
-                let protein_grad = dp[base + j];
-                let chemical_grad = dc[base + j] + protein_grad * (1.0 - rp);
-                grad.protein_decay[j] += protein_grad * (cell.old_p[j] - cell.new_c[j]) * rp * (1.0 - rp);
-                dp[base + j] = protein_grad * rp;
-                grad.chemical_decay[j] += chemical_grad * (cell.old_c[j] - cell.new_v[j]) * rc * (1.0 - rc);
-                dc[base + j] = chemical_grad * rc;
-
-                let electric_grad = dv[base + j]
-                    + dbus[j] / cfg.active as f32
-                    + chemical_grad * (1.0 - rc);
+                let i=base+j;
+                let direct=if model.fabric.enhanced(){
+                    readout_grad[i]*crate::model::consolidation::SCALE*(1.-cell.features[j].powi(2))
+                }else{0.};
+                let through_traces=if model.fabric.consolidates(){
+                    use crate::model::consolidation::Stage;
+                    let w=model.fabric.composition(j);
+                    let dw=model.fabric.composition_gradient(j,&mut pathways.as_mut().unwrap().grad);
+                    let neighbor=(j+width-1)%width;
+                    let context=step.old_bus[neighbor];
+                    let p=Stage::apply(cell.new_c[j],cell.old_p[j],context,rp,&w[4..]);
+                    let c=Stage::apply(cell.new_v[j],cell.old_c[j],context,rc,w);
+                    dw[8]+=direct*c.next;
+                    dw[9]+=direct*p.next;
+                    let [dc_from_p,old_p,relay_p,decay_p]=p.reverse(dp[i]+direct*w[9],c.next,cell.old_p[j],context,&w[4..],&mut dw[4..]);
+                    let [dv_from_c,old_c,relay_c,decay_c]=c.reverse(dc[i]+direct*w[8]+dc_from_p,cell.new_v[j],cell.old_c[j],context,w,dw);
+                    previous_bus_gradient[neighbor]+=relay_c+relay_p;
+                    dp[i]=old_p;
+                    dc[i]=old_c;
+                    grad.protein_decay[j]+=decay_p;
+                    grad.chemical_decay[j]+=decay_c;
+                    dv_from_c
+                }else{
+                    let protein_grad = dp[i];
+                    let chemical_grad = dc[i] + protein_grad * (1.0 - rp);
+                    grad.protein_decay[j] += protein_grad * (cell.old_p[j] - cell.new_c[j]) * rp * (1.0 - rp);
+                    dp[i] = protein_grad * rp;
+                    grad.chemical_decay[j] += chemical_grad * (cell.old_c[j] - cell.new_v[j]) * rc * (1.0 - rc);
+                    dc[i] = chemical_grad * rc;
+                    chemical_grad*(1.-rc)
+                };
+                let electric_grad=dv[i]+dbus[j]/active as f32+through_traces+direct;
                 let drive_grad = electric_grad * gate * (1.0 - cell.activation[j].powi(2));
                 let gate_grad = electric_grad * (cell.activation[j] - cell.old_v[j]) * gate * (1.0 - gate);
 
@@ -324,6 +379,9 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 let neighbor = (j + width - 1) % width;
                 prior_v[neighbor] += drive_grad * params.lateral[j];
                 previous_bus_gradient[j] += drive_grad * params.relay[j];
+                if let Some(path) = &mut pathways {
+                    path.drive(&model.fabric, step, g, j, drive_grad, &features);
+                }
 
                 grad.embed[step.input as usize * width + j] += drive_grad;
                 grad.electrical[j] += drive_grad * cell.old_v[j];
@@ -335,6 +393,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             }
             dv[base..base + width].copy_from_slice(&prior_v);
         }
+        if let Some(path) = &pathways { path.finish(&mut previous_bus_gradient); }
         std::mem::swap(&mut dbus, &mut previous_bus_gradient);
     }
 
@@ -358,28 +417,48 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     if let Some(backward) = &memory {
         norm_sq += backward.params.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
     }
+    if let Some(path) = &pathways {
+        norm_sq += path.grad.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+    }
     let norm = norm_sq.sqrt() / window.len() as f64;
     let clip = if norm > 1.0 { (1.0 / norm) as f32 } else { 1.0 };
     let eta = learning_rate * clip / window.len() as f32;
-    if let (Some(weights), Some(backward)) = (&mut model.memory, memory) {
-        for (w, d) in weights.iter_mut().zip(backward.params) { *w -= eta * d; }
-    }
-    for (v, d) in model.router.iter_mut().zip(gr) { *v -= eta * d; }
-    for (v, d) in model.bias.iter_mut().zip(gb) { *v -= eta * d; }
-    for (g, gradient) in gg.into_iter().enumerate() {
-        if let Some(gradient) = gradient {
-            let parameters = model.groups[g].arrays_mut();
-            let gradients = gradient.arrays();
-            for (weights, dw) in parameters.into_iter().zip(gradients) {
-                for (weight, delta) in weights.iter_mut().zip(dw.iter()) {
-                    *weight -= eta * *delta;
-                }
+    let mut offset = 0;
+    let mut apply = |weights: &mut [f32], grad: Option<&[f32]>| {
+        if work.velocity.is_empty() {
+            if let Some(d) = grad {
+                for (w, g) in weights.iter_mut().zip(d) { *w -= eta * *g; }
+            }
+        } else {
+            let velocity = &mut work.velocity[offset..offset+weights.len()];
+            offset += weights.len();
+            for (i, (w, v)) in weights.iter_mut().zip(velocity).enumerate() {
+                *v = 0.9 * *v + eta * grad.map_or(0., |d| d[i]);
+                *w -= *v;
             }
         }
+    };
+    if let Some(path) = pathways { apply(&mut model.fabric.weights, Some(&path.grad)); }
+    if let (Some(weights), Some(backward)) = (&mut model.memory, memory) {
+        apply(weights, Some(&backward.params));
     }
-    if let (Some(head), Some(grad)) = (auxiliary.as_deref_mut(), auxiliary_grad) {
-        for (weight, delta) in head.weights.iter_mut().zip(grad) { *weight -= eta * delta; }
+    apply(&mut model.router, Some(&gr));
+    apply(&mut model.bias, Some(&gb));
+    for (g, gradient) in gg.into_iter().enumerate() {
+        if let Some(mut gradient) = gradient {
+            for (weights, dw) in model.groups[g].arrays_mut().into_iter().zip(gradient.arrays_mut()) {
+                apply(weights, Some(dw));
+                dw.fill(0.);
+            }
+            work.groups.push(gradient);
+        } else {
+            for weights in model.groups[g].arrays_mut() { apply(weights, None); }
+        }
     }
+    if let (Some(head), Some(grad)) = (auxiliary, auxiliary_grad) {
+        apply(&mut head.weights, Some(&grad));
+    }
+    debug_assert_eq!(offset, work.velocity.len());
     Some(norm)
 }
 
@@ -419,8 +498,28 @@ pub fn train_with_events(
 pub fn train_with_learning_options(
     model: &mut Model, path: &Path, epochs: u32, lr: f32,
     credit_window: usize, future_word_weight: f32,
+    on_event: impl FnMut(TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    train_configured(model,path,epochs,lr,Learning{credit:credit_window,auxiliary:future_word_weight,momentum:false},on_event)
+}
+
+/// Momentum resets at each epoch so checkpoint continuation is exact.
+pub fn train_configured(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning,
     mut on_event: impl FnMut(TrainingEvent) -> Result<()>,
 ) -> Result<Metrics> {
+    train_observed(model, path, epochs, lr, learning, |_, event| on_event(event))
+}
+
+/// A read only view at normal progress events. Use windows dividing 1024
+/// when taking snapshots at these boundaries in a single file experiment.
+pub fn train_observed(
+    model: &mut Model, path: &Path, epochs: u32, lr: f32,
+    learning: Learning,
+    mut on_event: impl FnMut(&Model, TrainingEvent) -> Result<()>,
+) -> Result<Metrics> {
+    let Learning{credit:credit_window,auxiliary:future_word_weight,momentum}=learning;
     if !(1..=4096).contains(&credit_window) || !future_word_weight.is_finite()
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid temporal credit window or auxiliary objective weight".into());
@@ -436,7 +535,7 @@ pub fn train_with_learning_options(
     let total = epoch_total.checked_mul(epochs as u64).ok_or("epoch byte count overflow")?;
     if total == 0 { return Err("corpus contains zero bytes".into()); }
 
-    on_event(TrainingEvent::Started(TrainingPlan {
+    on_event(model, TrainingEvent::Started(TrainingPlan {
         parameters: model.parameter_count(),
         corpus: path.to_owned(), files: files.len(), bytes_per_epoch: epoch_total,
         total_bytes: total, epochs, learning_rate: lr, config: model.config.clone(),
@@ -452,6 +551,10 @@ pub fn train_with_learning_options(
         let mut optimizer = OptimizerTotals::default();
         let mut auxiliary = (future_word_weight > 0.0).then(|| future_word::Head::new(
             model.config.groups, model.config.width, model.config.seed, future_word_weight));
+        let mut work = Workspace::default();
+        if momentum {
+            work.velocity.resize(model.parameter_count()+auxiliary.as_ref().map_or(0, |h|h.weights.len()),0.);
+        }
 
         let snapshot = |file_index: usize, file: &Path, file_done: u64,
                         file_total: u64, epoch_done: u64, total_metrics: &Metrics,
@@ -491,41 +594,39 @@ pub fn train_with_learning_options(
                     session.observe(&trace.probabilities, target);
                     window.push(trace);
                     if window.len() == credit_window {
-                        if let Some(norm) = match auxiliary.as_mut() {
-                            Some(head) => update_objective::<true, { usize::MAX }>(model, &window, lr, Some(head)),
-                            None => update(model, &window, lr),
-                        } { optimizer.record(norm); }
-                        window.clear();
+                        if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
+                            optimizer.record(norm);
+                        }
+                        for step in window.drain(..) {session.recycle(step);}
                     }
                     input = target as u16;
                     model.trained_bytes += 1;
                     epoch_done += 1;
                     file_done += 1;
                     if metrics.bytes % 1024 == 0 {
-                        on_event(TrainingEvent::Progress(snapshot(
+                        on_event(model, TrainingEvent::Progress(snapshot(
                             index + 1, file, file_done, sizes[index], epoch_done,
                             &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
                         )))?;
                     }
                 }
             }
-            if let Some(norm) = match auxiliary.as_mut() {
-                            Some(head) => update_objective::<true, { usize::MAX }>(model, &window, lr, Some(head)),
-                            None => update(model, &window, lr),
-                        } { optimizer.record(norm); }
+            if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
+                optimizer.record(norm);
+            }
         }
         let index = files.len() - 1;
         let completed = snapshot(
             files.len(), &files[index], sizes[index], sizes[index], epoch_done,
             &metrics, &epoch_metrics, &optimizer, model.trained_bytes,
         );
-        on_event(TrainingEvent::EpochCompleted(completed.clone()))?;
+        on_event(model, TrainingEvent::EpochCompleted(completed.clone()))?;
         last_snapshot = Some(completed);
     }
     metrics.elapsed = start.elapsed();
     let mut completed = last_snapshot.expect("positive epochs yield a final snapshot");
     completed.total_metrics = metrics.clone();
-    on_event(TrainingEvent::Finished(completed))?;
+    on_event(model, TrainingEvent::Finished(completed))?;
     Ok(metrics)
 }
 
@@ -768,3 +869,40 @@ mod delayed_credit;
 #[cfg(test)]
 #[path = "train/credit_span.rs"]
 pub(crate) mod credit_span;
+
+#[cfg(test)]
+mod consolidation_tests {
+    use super::*;
+    #[test]
+    fn learned_composition_matches_unrolled_loss() {
+        let mut m=Model::new(Config{groups:1,active:1,width:4,chunk:8,seed:101}).unwrap();
+        m.enable_pathways("consolidate").unwrap();
+        for w in &mut m.groups[0].head {*w*=16.;}
+        m.groups[0].chemical_decay.fill(0.2);
+        m.groups[0].protein_decay.fill(0.7);
+        let trace=|model:&Model|{
+            let mut state=model.session();
+            let mut input=START;
+            b"abaccaba".iter().map(|&b|{
+                let step=model.trace(&mut state,input,b);
+                input=u16::from(b);
+                step
+            }).collect::<Vec<_>>()
+        };
+        let loss=|model:&Model|trace(model).iter().map(|step|-f64::from(step.probabilities[step.target as usize]).ln()).sum::<f64>()/8.;
+        let mut next=m.clone();
+        let norm=update(&mut next,&trace(&m),0.1).unwrap();
+        let mut changed=0;
+        for i in 0..m.fabric.weights.len(){
+            let mut test=m.clone();
+            test.fabric.weights[i]+=0.01;
+            let high=loss(&test);
+            test.fabric.weights[i]-=0.02;
+            let numerical=(high-loss(&test))/0.02;
+            let grad=f64::from(m.fabric.weights[i]-next.fabric.weights[i])*10.*norm.max(1.);
+            assert!((grad-numerical).abs()<0.00015,"weight {i}: {grad} vs {numerical}");
+            if grad.abs()>0.0001 {changed+=1;}
+        }
+        assert!(changed>5);
+    }
+}

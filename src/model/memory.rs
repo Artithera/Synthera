@@ -69,6 +69,8 @@ impl Memory {
         relay: &[f32],
         input: u16,
         p: &mut [f32; VOCAB],
+        selective: bool,
+        query: bool,
     ) {
         if input == START {
             self.keys.clear();
@@ -91,7 +93,7 @@ impl Memory {
         }
         self.keys.push_front(key);
         self.base = *p;
-        let n = HISTORY.min(self.keys.len() - 1);
+        let n = if query {HISTORY.min(self.keys.len() - 1)} else {0};
         self.attention.resize(n, 0.0);
         self.gate = if n == 0 {
             0.0
@@ -109,7 +111,14 @@ impl Memory {
             .zip(&mut self.attention)
             .enumerate()
         {
-            lags.copy_within(..TAPS - 1, 1);
+            if selective {
+                // Skipped reads still append keys. Rebuild the lag scores only on demand.
+                for lag in 1..TAPS {
+                    lags[lag] = self.keys.get(i + 1 + lag).map_or(0., |past| dot(&self.keys[lag].unit, &past.unit));
+                }
+            } else {
+                lags.copy_within(..TAPS - 1, 1);
+            }
             lags[0] = dot(&self.keys[0].unit, &self.keys[i + 1].unit);
             *score = dot(lags, &weights[..TAPS]);
             max = max.max(*score);
@@ -284,11 +293,12 @@ mod tests {
                 let mut p = [1.0 / (255.0 + logit.exp()); VOCAB];
                 p[b'a' as usize] *= logit.exp();
                 loss -= f64::from(p[target as usize]).ln();
-                memory.read(params, r, input, &mut p);
+                memory.read(params, r, input, &mut p, false, true);
                 let probability = p[target as usize];
                 loss -= f64::from(probability).ln();
                 let grad = memory.gradient(params, target, probability);
                 steps.push(Trace {
+                    slow: Vec::new(),
                     memory: Some(Box::new(grad)),
                     input,
                     target,

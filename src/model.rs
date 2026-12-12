@@ -7,6 +7,8 @@ use std::path::Path;
 use crate::{format, Result};
 
 pub(crate) mod memory;
+pub(crate) mod fabric;
+pub(crate) mod consolidation;
 
 pub const VOCAB: usize = 256;
 pub const INPUTS: usize = VOCAB + 1;
@@ -97,6 +99,7 @@ pub enum OnlineUpdate {
 
 #[derive(Clone)]
 pub struct Model {
+    pub(crate) fabric: fabric::Fabric,
     pub config: Config,
     pub trained_bytes: u64,
     pub(crate) route_every: Option<usize>,
@@ -134,6 +137,8 @@ impl Plasticity {
 
 #[derive(Clone, Debug)]
 pub struct Session {
+    fabric: fabric::State,
+    pool: Vec<Vec<CellTrace>>,
     v: Vec<f32>,
     pub(crate) c: Vec<f32>,
     pub(crate) p: Vec<f32>,
@@ -152,6 +157,7 @@ impl Session {
     pub fn new(config: &Config) -> Self {
         let units = config.groups * config.width;
         Self {
+            fabric: fabric::State::default(), pool: Vec::new(),
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
             bus: vec![0.0; config.width],
             previous_bus: vec![0.0; config.width],
@@ -170,6 +176,12 @@ impl Session {
         &self.selected
     }
 
+    pub fn retrieval_count(&self) -> u64 { self.fabric.lookups }
+    pub fn routing_count(&self) -> u64 { self.fabric.decisions }
+    pub fn group_updates(&self) -> u64 { self.fabric.updates }
+
+    pub(crate) fn recycle(&mut self, trace: Trace) { self.pool.push(trace.cells); }
+
     /// Target probabilities from the latest prediction with retrieval removed
     /// and with uniform retrieval. Both use the same underlying recurrent state.
     pub fn memory_controls(&self, target: u8) -> Option<(f32, f32)> {
@@ -185,6 +197,7 @@ impl Session {
 
     pub fn observe(&mut self, probabilities: &[f32; VOCAB], observed: u8) {
         let nll = -probabilities[observed as usize].max(1e-30).ln();
+        self.fabric.last_loss=(nll/5.54518).min(3.0);
         self.surprise = 0.95 * self.surprise + 0.05 * (nll / 5.54518).min(3.0);
     }
 
@@ -197,13 +210,14 @@ impl Session {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct CellTrace {
     pub index: usize,
     pub old_v: Vec<f32>,
     pub old_c: Vec<f32>,
     pub old_p: Vec<f32>,
     pub new_v: Vec<f32>,
+    pub features: Vec<f32>,
     pub new_c: Vec<f32>,
     pub activation: Vec<f32>,
     activation_slope: Option<Vec<f32>>,
@@ -213,7 +227,14 @@ pub(crate) struct CellTrace {
     pub gain: f32,
 }
 
+impl CellTrace {
+    pub fn readout(&self)->&[f32]{
+        if self.features.is_empty(){&self.new_v}else{&self.features}
+    }
+}
+
 pub(crate) struct Trace {
+    pub slow: Vec<f32>,
     pub memory: Option<Box<memory::Gradient>>,
     pub input: u16,
     pub target: u8,
@@ -267,7 +288,7 @@ impl Model {
         }
         let router = (0..INPUTS * config.groups)
             .map(|_| (rng.float() - 0.5) * 0.12).collect();
-        Ok(Self { config, trained_bytes: 0, route_every: None, router, bias: [0.0; VOCAB], groups, memory: None })
+        Ok(Self { config, trained_bytes: 0, route_every: None, router, bias: [0.0; VOCAB], groups, memory: None, fabric: Default::default() })
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -280,6 +301,7 @@ impl Model {
             config: source.config, trained_bytes: source.trained_bytes,
             route_every: source.route_every, router: source.router, bias: source.bias, groups,
             memory: source.memory,
+            fabric: source.fabric,
         })
     }
 
@@ -290,8 +312,20 @@ impl Model {
 
     pub fn has_memory(&self) -> bool { self.memory.is_some() }
 
+    /// Attach independently testable SESF pathways. Existing weights are never reset.
+    pub fn enable_pathways(&mut self, spec: &str) -> Result<()> {
+        let f = fabric::Fabric::parse(&self.config, spec)?;
+        if self.fabric.flags == f.flags { return Ok(()); }
+        if self.fabric.flags != 0 { return Err("cannot replace learned SESF pathways".into()); }
+        if f.selective() { self.enable_memory(); }
+        self.fabric = f;
+        Ok(())
+    }
+
+    pub fn pathways(&self) -> String { self.fabric.spec() }
+
     pub fn parameter_count(&self) -> usize {
-        self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS)
+        self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS) + self.fabric.weights.len()
     }
 
     /// Set a routing cadence independent of the training window.
@@ -309,7 +343,7 @@ impl Model {
     pub fn session(&self) -> Session { Session::new(&self.config) }
 
     pub fn predict(&self, session: &mut Session, input: u16) -> [f32; VOCAB] {
-        route(
+        self.fabric.prepare(
             &self.config,
             &self.router,
             session,
@@ -321,6 +355,7 @@ impl Model {
             &self.router,
             &self.bias,
             self.memory.as_ref(),
+            &self.fabric,
             session,
             input,
             |i| &self.groups[i],
@@ -366,7 +401,7 @@ impl Model {
         let error = session.prediction_error(probabilities, observed);
         if let Some(trace) = trace {
             let width = self.config.width;
-            let scale = ((self.config.active * width) as f32).sqrt().recip();
+            let scale = ((trace.cells.len() * width) as f32).sqrt().recip();
             let update_recurrence = update == OnlineUpdate::All;
             // Negative cross entropy gradient at the readout. Each neuron receives
             // its own teaching signal through its existing readout synapses.
@@ -380,7 +415,7 @@ impl Model {
                 signals.fill(0.0);
                 update_readout_rows(
                     &mut group.head,
-                    &cell.new_v,
+                    cell.readout(),
                     &error,
                     cell.gain,
                     scale,
@@ -388,7 +423,10 @@ impl Model {
                     &mut signals,
                 );
                 for (j, &signal) in signals.iter().enumerate() {
-                    let electric = signal * cell.gain * scale;
+                    let mut electric = signal * cell.gain * scale;
+                    if self.fabric.enhanced() {
+                        electric *= consolidation::SCALE * (1.-cell.features[j].powi(2));
+                    }
                     // Local eligibility only: no backpropagation through time.
                     let drive = electric
                         * cell.gate[j]
@@ -429,6 +467,9 @@ impl Model {
         observed: u8,
         lr: f32,
     ) -> Result<[f32; VOCAB]> {
+        if self.fabric.enhanced() {
+            return self.adapt_step_with_update(session,input,observed,lr,OnlineUpdate::ReadoutOnly);
+        }
         if !(lr.is_finite() && lr > 0.0 && lr <= 0.1) {
             return Err("online learning rate must be in (0, 0.1]".into());
         }
@@ -441,7 +482,7 @@ impl Model {
         let probabilities = self.predict(session, input);
         let error = session.prediction_error(probabilities, observed);
         let width = self.config.width;
-        let scale = ((self.config.active * width) as f32).sqrt().recip();
+        let scale = ((session.selected.len() * width) as f32).sqrt().recip();
         let row = &self.router[input as usize * self.config.groups..][..self.config.groups];
         for &g in &session.selected {
             let start = g * width;
@@ -449,7 +490,7 @@ impl Model {
                 &mut self.groups[g].head,
                 &session.v[start..start + width],
                 &error,
-                2.0 * sigmoid(row[g]),
+                2.0 * sigmoid(row[g]+session.fabric.offsets.get(g).copied().unwrap_or(0.)),
                 scale,
                 lr,
             );
@@ -463,7 +504,7 @@ impl Model {
     }
 
     pub(crate) fn trace(&self, session: &mut Session, input: u16, target: u8) -> Trace {
-        route(
+        self.fabric.prepare(
             &self.config,
             &self.router,
             session,
@@ -475,6 +516,7 @@ impl Model {
             &self.router,
             &self.bias,
             self.memory.as_ref(),
+            &self.fabric,
             session,
             input,
             |i| &self.groups[i],
@@ -508,6 +550,7 @@ impl Model {
             &self.router,
             &self.bias,
             self.memory.as_ref(),
+            &self.fabric,
             session,
             input,
             |i| &self.groups[i],
@@ -520,6 +563,7 @@ impl Model {
 /// Only router, output bias, recurrent state and at most cache_groups group blocks
 /// are resident. Cold group weights are sought from the same .synthera artifact.
 pub struct LazyModel {
+    fabric: fabric::Fabric,
     memory: Option<memory::Weights>,
     pub config: Config,
     pub trained_bytes: u64,
@@ -559,6 +603,7 @@ impl LazyModel {
             config: source.config, trained_bytes: source.trained_bytes,
             file_bytes: source.file_bytes, route_every: source.route_every,
             memory: source.memory,
+            fabric: source.fabric,
             router: source.router, bias: source.bias,
             file: source.file, offset: source.group_offset,
             blocks: vec![None; count], last_use: vec![0; count],
@@ -573,11 +618,13 @@ impl LazyModel {
     }
 
     pub fn parameter_count(&self) -> usize {
-        self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS)
+        self.config.parameter_count() + self.memory.map_or(0, |_| memory::PARAMS) + self.fabric.weights.len()
     }
 
     pub fn checkpoint_version(&self) -> u32 {
-        if self.memory.is_some() {
+        if self.fabric.flags != 0 {
+            6
+        } else if self.memory.is_some() {
             5
         } else if self.route_every.is_some() {
             4
@@ -638,7 +685,7 @@ impl LazyModel {
     }
 
     pub fn predict(&mut self, session: &mut Session, input: u16) -> Result<[f32; VOCAB]> {
-        route(
+        self.fabric.prepare(
             &self.config,
             &self.router,
             session,
@@ -651,6 +698,7 @@ impl LazyModel {
             &self.router,
             &self.bias,
             self.memory.as_ref(),
+            &self.fabric,
             session,
             input,
             |i| self.blocks[i].as_ref().expect("routed group loaded"),
@@ -749,7 +797,7 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, rou
         let scores = row
             .iter()
             .enumerate()
-            .map(|(g, &weight)| (g, weight + 0.08 * energy(g)));
+            .map(|(g, &weight)| (g, weight + 0.08 * energy(g) + session.fabric.offsets.get(g).copied().unwrap_or(0.)));
         select_groups(config.active, &mut session.selected, scores);
         return;
     }
@@ -770,7 +818,7 @@ fn route(config: &Config, router: &[f32], session: &mut Session, input: u16, rou
         .iter()
         .zip(&session.routing_energy)
         .enumerate()
-        .map(|(g, (&weight, &energy))| (g, weight + 0.08 * energy));
+        .map(|(g, (&weight, &energy))| (g, weight + 0.08 * energy + session.fabric.offsets.get(g).copied().unwrap_or(0.)));
     select_groups(config.active, &mut session.selected, scores);
 }
 
@@ -841,6 +889,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     router: &[f32],
     bias: &[f32; VOCAB],
     memory: Option<&memory::Weights>,
+    fabric: &fabric::Fabric,
     session: &mut Session,
     input: u16,
     group: F,
@@ -854,30 +903,39 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
         Vec::new()
     };
     let mut cells = if RECORD {
-        Vec::with_capacity(config.active)
+        session.pool.pop().unwrap_or_else(|| Vec::with_capacity(config.active))
     } else {
         Vec::new()
     };
     let mut logits = *bias;
-    let scale = ((config.active * width) as f32).sqrt().recip();
-    for &g in &session.selected {
+    let active=session.selected.len();
+    cells.truncate(active);
+    let scale = ((active * width) as f32).sqrt().recip();
+    if fabric.enhanced(){session.fabric.readout.resize(width,0.);}
+    for (slot, &g) in session.selected.iter().enumerate() {
         let b = group(g);
         let begin = g * width;
         let range = begin..begin + width;
-        let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]);
-        let mut record = RECORD.then(|| CellTrace {
-            index: g,
-            old_v: session.v[range.clone()].to_vec(),
-            old_c: session.c[range.clone()].to_vec(),
-            old_p: session.p[range.clone()].to_vec(),
-            new_v: vec![0.0; width],
-            new_c: vec![0.0; width],
-            activation: vec![0.0; width],
-            activation_slope: session.plasticity.as_ref().map(|_| vec![0.0; width]),
-            gate: vec![0.0; width],
-            rc: vec![0.0; width],
-            rp: vec![0.0; width],
-            gain,
+        let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]
+            + session.fabric.offsets.get(g).copied().unwrap_or(0.));
+        let mut record = RECORD.then(|| {
+            if slot == cells.len() {
+                cells.push(CellTrace {
+                    index:g, gain,
+                    features:if fabric.enhanced(){vec![0.;width]}else{Vec::new()},
+                    old_v:vec![0.;width],old_c:vec![0.;width],old_p:vec![0.;width],
+                    new_v:vec![0.;width],new_c:vec![0.;width],activation:vec![0.;width],
+                    activation_slope:session.plasticity.as_ref().map(|_|vec![0.;width]),
+                    gate:vec![0.;width],rc:vec![0.;width],rp:vec![0.;width],
+                });
+            }
+            let old = &mut cells[slot];
+            old.index = g;
+            old.gain = gain;
+            old.old_v.copy_from_slice(&session.v[range.clone()]);
+            old.old_c.copy_from_slice(&session.c[range.clone()]);
+            old.old_p.copy_from_slice(&session.p[range.clone()]);
+            old
         });
         // Read the left neighbor's old voltage even after overwriting it in
         // place. The first neuron wraps to the group's last old voltage.
@@ -894,18 +952,29 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 + b.chemical[j] * old_c
                 + b.protein[j] * old_p
                 + (b.lateral[j] + fast_lateral) * neighbor
-                + b.relay[j] * session.previous_bus[j];
+                + b.relay[j] * session.previous_bus[j]
+                + fabric.extra(&session.fabric, g, j);
             let activation = (drive * (1.0 + excitability)).tanh();
             let gate = sigmoid(b.gate[j] + 0.12 * old_p + 0.20 * session.surprise);
-            let rc = sigmoid(b.chemical_decay[j]);
-            let rp = sigmoid(b.protein_decay[j]);
             let new_v = old_v + gate * (activation - old_v);
-            let new_c = rc * old_c + (1.0 - rc) * new_v;
-            let new_p = rp * old_p + (1.0 - rp) * new_c;
+            let (rc,rp,new_c,new_p)=if fabric.consolidates(){
+                let w=fabric.composition(j);
+                let context=session.previous_bus[(j+width-1)%width];
+                let c=consolidation::Stage::write(new_v,old_c,context,b.chemical_decay[j],session.fabric.novelty,w);
+                let p=consolidation::Stage::write(c.next,old_p,context,b.protein_decay[j],session.fabric.novelty,&w[4..]);
+                session.fabric.readout[j]=(consolidation::SCALE*(new_v+w[8]*c.next+w[9]*p.next)).tanh();
+                (c.retain,p.retain,c.next,p.next)
+            }else{
+                let rc = sigmoid(b.chemical_decay[j]);
+                let rp = sigmoid(b.protein_decay[j]);
+                let c = rc * old_c + (1.0 - rc) * new_v;
+                if fabric.enhanced(){session.fabric.readout[j]=(consolidation::SCALE*new_v).tanh();}
+                (rc,rp,c,rp*old_p+(1.-rp)*c)
+            };
             session.v[i] = new_v;
             session.c[i] = new_c;
             session.p[i] = new_p;
-            session.bus[j] += new_v / config.active as f32;
+            session.bus[j] += new_v / active as f32;
             if let Some(p) = &mut session.plasticity {
                 p.update(i, neighbor, new_v, session.surprise);
             }
@@ -922,7 +991,10 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 cell.rp[j] = rp;
             }
         }
-        let voltages = &session.v[range];
+        let voltages = if fabric.enhanced(){
+            if let Some(cell)=record {cell.features.copy_from_slice(&session.fabric.readout);}
+            &session.fabric.readout[..]
+        }else{&session.v[range]};
         let factor = gain * scale;
         if let Ok(v) = <&[f32; 8]>::try_from(voltages) {
             add_fixed_logits(&mut logits, &b.head, v, factor);
@@ -936,9 +1008,6 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 *logit += factor * row.iter().zip(voltages).map(|(w, v)| w * v).sum::<f32>();
             }
         }
-        if let Some(cell) = record {
-            cells.push(cell);
-        }
     }
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut total = 0.0f32;
@@ -949,12 +1018,26 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     for v in &mut logits {
         *v /= total;
     }
+    let mut slow = Vec::new();
+    if fabric.scales() {
+        if RECORD {
+            slow.reserve_exact(4 * width);
+            slow.extend_from_slice(&session.fabric.slow);
+            slow.extend_from_slice(&session.bus);
+        }
+        fabric.advance(&mut session.fabric, &session.bus);
+    }
     if let Some(weights) = memory {
+        let selective = fabric.selective();
+        let query = !selective || (session.ticks >= 8 && session.ticks % 4 == 0
+            && logits.iter().copied().fold(0.0, f32::max) < 0.5);
+        if query && session.ticks != 0 { session.fabric.lookups += 1; }
         session.memory.get_or_insert_with(Default::default)
-            .read(weights, &session.bus, input, &mut logits);
+            .read(weights, &session.bus, input, &mut logits, selective, query);
     }
     session.ticks += 1;
     Trace {
+        slow,
         memory: None,
         input,
         target: 0,
