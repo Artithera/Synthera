@@ -233,3 +233,66 @@ pub(super) fn grid(args:&[String])->Result<()> {
     writeln!(report,"Fractional grid, fixed development data, all three seeds required. Confirm on untouched test data. No automatic promotion.")?;
     Ok(())
 }
+
+pub(super) fn hierarchy(args:&[String])->Result<()> {
+    if !(3..=4).contains(&args.len()){return Err("hierarchy-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
+    let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(32);
+    if !(8..=128).contains(&kib){return Err("hierarchy-study permits 8 to 128 KiB".into());}
+    let train_path=Path::new(&args[0]).canonicalize()?;
+    let valid_path=Path::new(&args[1]).canonicalize()?;
+    if train_path==valid_path{return Err("duplicate paths".into());}
+    let data=prefix(&train_path,kib*1024)?;
+    let valid=prefix(&valid_path,4096)?;
+    reasoning::audit(&data,&valid)?;
+    let out=PathBuf::from(&args[2]);fs::create_dir(&out)?;
+    ngram::write_reference(&out,&data,&valid)?;
+    let exe=env::current_exe()?;
+    let arms=[
+        ("base128","electric,banked","4","128"),
+        ("fixed128","electric,banked,hierarchy-fixed","4","128"),
+        ("learned128","electric,banked,hierarchy","4","128"),
+        ("base512","electric,banked","1","512"),
+        ("learned512","electric,banked,hierarchy","1","512"),
+    ];
+    let mut csv=File::create(out.join("hierarchy-study.csv"))?;
+    writeln!(csv,"arm,seed,sequences,credit,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,donor_gain32,donor_gain96,reordered_gain32,reordered_gain96,reasoning_pairs,total_wall_seconds")?;
+    let start=Instant::now();
+    let mut completed=0;
+    'seeds:for (index,seed) in [73u64,101,199].into_iter().enumerate(){
+        for i in 0..arms.len(){
+            if start.elapsed()>=Duration::from_secs(300){break 'seeds;}
+            let (name,pathways,seq,credit)=arms[(i+index)%arms.len()];
+            console::heading(&format!("HIERARCHY STUDY {} / 15 | {name} | SEED {seed}",index*arms.len()+i+1));
+            let dir=out.join(format!("{name}-{seed}"));
+            let clock=Instant::now();
+            let status=Command::new(&exe).arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
+                .args(["--preset","sparse17m","--train-kib",&kib.to_string(),"--valid-kib","4","--epochs","1",
+                    "--seed",&seed.to_string(),"--credit-window",credit,"--sequences",seq,"--sequence-context","carry",
+                    "--update-bytes","512","--pathways",pathways,"--optimizer","sparse-momentum","--lr","0.80",
+                    "--memory","off","--backend","cpu","--reasoning","on","--samples","on","--budget-seconds","45"]).status()?;
+            let wall=clock.elapsed().as_secs_f64();
+            if status.success(){
+                let row=read_row(&dir,name)?;
+                let contexts=fs::read_to_string(dir.join("context.csv"))?;
+                let mut gain=[0.;4];
+                for line in contexts.lines().skip(1){
+                    let v:Vec<_>=line.split(',').collect();
+                    if v.len()!=13 || v[0]!="1"{continue;}
+                    let i=if v[1]=="32"{0}else if v[1]=="96"{1}else{continue;};
+                    gain[i]=v[10].parse::<f64>()?;gain[i+2]=v[11].parse::<f64>()?;
+                }
+                let reason=fs::read_to_string(dir.join("reasoning-1.csv"))?;
+                let pairs=reason.lines().skip(1).try_fold(0usize,|n,l|->Result<usize>{
+                    Ok(n+l.rsplit(',').next().ok_or("missing reasoning pair")?.parse::<usize>()?)
+                })?;
+                writeln!(csv,"{name},{seed},{seq},{credit},ok,{},{},{:.6},{:.6},{:.6},{:.6},{:.8},{:.8},{:.8},{:.8},{pairs},{wall:.6}",
+                    row.bytes,row.updates,row.seconds,row.initial,row.loss,row.efficiency(),gain[0],gain[1],gain[2],gain[3])?;
+                completed+=1;
+            }else{writeln!(csv,"{name},{seed},{seq},{credit},failed,,,,,,,,,,,,{wall:.6}")?;}
+            csv.flush()?;
+        }
+    }
+    console::field("Completed",format!("{completed} / 15"));
+    console::field("Results",out.display());
+    Ok(())
+}

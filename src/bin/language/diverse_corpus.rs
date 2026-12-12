@@ -3,6 +3,7 @@ use super::*;
 use std::{collections::HashSet,io::{Seek,SeekFrom}};
 
 const STYLE:&str=include_str!("voice_examples.txt");
+const CONCEPTS:&str=include_str!("concept_examples.txt");
 const MIB:usize=1024*1024;
 
 fn section(path:&Path,offset:u64,limit:usize)->Result<String>{
@@ -63,7 +64,7 @@ pub(super) fn run(args:&[String])->Result<()>{
         if path.metadata()?.len()>MIB as u64{return Err("private style input exceeds 1 MiB".into());}
         fs::read_to_string(path)?
     }else{String::new()};
-    let train=merge(&[&prose,&factual,&replay,STYLE,&personal]);
+    let train=merge(&[&prose,&factual,&replay,STYLE,CONCEPTS,&personal]);
     // These are development data, not an untouched final test.
     let v_story=section(&root.join("validation/tinystories-v2.txt"),0,32768)?;
     let v_wiki=section(&root.join("validation/wikitext103.txt"),0,32768)?;
@@ -83,6 +84,7 @@ pub(super) fn run(args:&[String])->Result<()>{
     }
     writeln!(manifest,"original_style_bytes={} private_style_bytes={} train_bytes={} train_sha256={} validation_bytes={} validation_sha256={}",
         STYLE.len(),personal.len(),train.len(),hash::file(&t)?,valid.len(),hash::file(&v)?)?;
+    writeln!(manifest,"original_concept_bytes={}",CONCEPTS.len())?;
     writeln!(manifest,"Source extents are pre-deduplication; offset sections start after the next newline. Train and validation are not final test data. No near-duplicate guarantee. Private inputs remain local. WikiText-103: CC BY-SA 4.0; TinyStories: CDLA Sharing 1.0. See data/README.md for upstream sources.")?;
     println!("Prepared {} train bytes, {} development bytes; original style {} bytes. {}",train.len(),valid.len(),STYLE.len(),out.display());
     Ok(())

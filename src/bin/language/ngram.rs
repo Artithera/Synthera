@@ -37,6 +37,17 @@ fn score(train: &[u8], valid: &[u8]) -> [f64; ORDERS] {
     loss.map(|x| x / valid.len() as f64)
 }
 
+pub(super) fn write_reference(root:&Path,train:&[u8],valid:&[u8])->Result<()> {
+    if train.is_empty() || valid.is_empty(){return Err("empty reference data".into());}
+    let clock=Instant::now();
+    let [a,b,c,d]=score(train,valid);
+    let mut out=File::create(root.join("ngram-baselines.csv"))?;
+    writeln!(out,"corpus,trained_bytes,bigram_bpb,trigram_bpb,4gram_bpb,5gram_bpb,wall_seconds")?;
+    writeln!(out,"train,{},{a:.6},{b:.6},{c:.6},{d:.6},{:.6}",train.len(),clock.elapsed().as_secs_f64())?;
+    console::field("N-gram BPB (2/3/4/5)",format!("{a:.4} / {b:.4} / {c:.4} / {d:.4}"));
+    Ok(())
+}
+
 pub(super) fn report(root: &Path) -> Result<()> {
     let rows = fs::read_to_string(root.join("results.csv"))?;
     let mut prefixes = BTreeSet::new();

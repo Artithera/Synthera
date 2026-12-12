@@ -148,22 +148,24 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="batch-study") {return batch_study::run(&args[1..],false);}
     if args.first().is_some_and(|s|s=="optimizer-study") {return batch_study::run(&args[1..],true);}
     if args.first().is_some_and(|s|s=="optimizer-grid") {return batch_study::grid(&args[1..]);}
+    if args.first().is_some_and(|s|s=="hierarchy-study") {return batch_study::hierarchy(&args[1..]);}
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
-        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --curriculum off|mixed");
+        println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language hierarchy-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
         println!("--init-run PRIOR_RESULTS initializes from its best completed checkpoint on new data; distinct from exact --resume-dir");
         println!("synthera-language scale-check TRAIN_FILE VALID_FILE NEW_DIRECTORY [banked67m|banked250m|banked1b cpu|gpu|auto train_KiB]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
-    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples","--init-run"];
+    let allowed = ["--train", "--valid", "--out", "--preset", "--train-kib", "--valid-kib", "--epochs", "--lr", "--chunk", "--route-every", "--seed", "--budget-seconds", "--resume-dir", "--credit-window", "--future-word-weight", "--memory","--pathways","--optimizer","--curriculum","--backend","--sequences","--sequence-context","--update-bytes","--lr-scale","--lr-reference-bytes","--momentum-beta","--momentum-scale","--warmup-bytes","--decay-bytes","--lr-floor","--adaptive-lr","--gpu-resident-heads","--samples","--init-run","--references","--reasoning"];
     if args.len() % 2 != 0 { return Err("expected option/value pairs".into()); }
     for pair in args.chunks_exact(2) {
         let key = pair[0].as_str();
@@ -247,6 +249,8 @@ fn run(args: &[String]) -> Result<()> {
     }
     let pathways=flags.get("--pathways").copied().or(if groups>256 {Some("electric,banked")}else{None});
     let samples_enabled=match get("--samples",if groups>256{"off"}else{"on"}).as_str(){"on"=>true,"off"=>false,_=>return Err("invalid samples mode".into())};
+    let references=match get("--references","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid references mode".into())};
+    let reasoning_enabled=match get("--reasoning","off").as_str(){"on"=>true,"off"=>false,_=>return Err("invalid reasoning mode".into())};
     let memory = match flags.get("--memory").copied() {
         None => None,
         Some("on") => Some(true),
@@ -373,6 +377,13 @@ fn run(args: &[String]) -> Result<()> {
     writeln!(report,"pathways={} optimizer={optimizer} curriculum={curriculum} backend={backend} sequences={sequences} sequence_context={sequence_context} lr_scale={lr_scale} lr_reference_bytes={} effective_credit={effective_credit} update_bytes={} effective_lr={effective_lr} momentum_beta={momentum_beta} momentum_scale={momentum_scale} effective_momentum_beta={effective_beta}",model.pathways(),options.reference_bytes,effective_credit*sequences)?;
     writeln!(report,"warmup_bytes={} decay_bytes={} lr_floor={} adaptive_lr={} gpu_resident_heads={resident_heads}",schedule.warmup_bytes,schedule.decay_bytes,schedule.floor,schedule.adaptive)?;
     let baseline = bigram(&train, &valid);
+    if reasoning_enabled {reasoning::audit(&train,&valid)?;}
+    if references {
+        if train.len()>8*1024*1024 {return Err("n-gram reference cap is 8 MiB of unique training data".into());}
+        console::stage("Fitting byte n-gram references (orders 2 to 5)...");
+        ngram::write_reference(&out,&train,&valid)?;
+        budget(start,seconds)?;
+    }
     if model.has_memory() {
         writeln!(report, "memory_objective=mixture_plus_vocabulary")?;
     }
@@ -386,6 +397,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     console::stage("Evaluating initial model...");
     let initial = train::evaluate_with_progress(&mut model, &v, |_, _| budget(start, seconds))?;
+    console::field("Parameters loaded",console::count(model.parameter_count() as u64));
     console::field("Initial validation BPB",format!("{:.6}",initial.bits_per_byte()));
     console::field("Bigram reference",format!("{baseline:.6}"));
     writeln!(report, "initial_bpb={:.6}", initial.bits_per_byte())?;
@@ -406,6 +418,8 @@ fn run(args: &[String]) -> Result<()> {
     let mut contexts = File::create(out.join("context.csv"))?;
     writeln!(contexts, "{}", context::HEADER)?;
     context::report(&model, &valid, start_epoch, &mut contexts, || budget(start, seconds))?;
+    let hierarchical=model.pathways().split(',').any(|s|s=="hierarchy"||s=="hierarchy-fixed");
+    if hierarchical {hierarchy_report(&model,&valid,start_epoch,&out,||budget(start,seconds))?;}
     let mut latest_epoch = start_epoch;
     let mut previous_loss=initial.bits_per_byte();
     let end_epoch = start_epoch.checked_add(u64::from(epochs)).ok_or("epoch overflow")?;
@@ -467,6 +481,12 @@ fn run(args: &[String]) -> Result<()> {
         console::field("Peak process RAM",if peak.is_empty() {"unavailable".into()}else{peak.parse::<u64>().map(console::size).unwrap_or_else(|_|"unavailable".into())});
         console::stage("Testing context dependence...");
         context::report(&model, &valid, epoch, &mut contexts, || budget(start, seconds))?;
+        if hierarchical {hierarchy_report(&model,&valid,epoch,&out,||budget(start,seconds))?;}
+        if reasoning_enabled {
+            console::stage("Evaluating 120 paired reasoning contrasts...");
+            let wins=reasoning::report(&model,File::create(out.join(format!("reasoning-{epoch}.csv")))?,||budget(start,seconds))?;
+            console::field("Reasoning pairs",format!("{} / 120",wins.iter().sum::<usize>()));
+        }
         budget(start, seconds)?;
         let path = out.join(format!("epoch-{epoch}.synthera"));
         console::stage(&format!("Saving checkpoint: {}",path.display()));
@@ -517,6 +537,27 @@ fn run(args: &[String]) -> Result<()> {
     console::field("Total elapsed",console::duration(start.elapsed()));
     console::field("Selected checkpoint",out.join(format!("epoch-{best_epoch}.synthera")).display());
     console::field("Results",out.display());
+    Ok(())
+}
+
+fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()->Result<()>)->Result<()> {
+    let mut session=model.session();
+    let mut input=START;
+    for (i,&byte) in valid.iter().enumerate(){
+        if i%256==0 {check()?;}
+        let p=model.predict(&mut session,input);
+        session.observe(&p,byte);
+        input=u16::from(byte);
+    }
+    let (steps,sums,hard)=session.hierarchy_statistics();
+    if steps==0{return Err("missing hierarchy statistics".into());}
+    let means=sums.map(|v|v/steps as f64);
+    let file=out.join("hierarchy.csv");
+    let new=!file.exists();
+    let mut csv=fs::OpenOptions::new().create(true).append(true).open(file)?;
+    if new {writeln!(csv,"epoch,bytes,mean_medium_gate,mean_slow_gate,medium_above_half,slow_above_half")?;}
+    writeln!(csv,"{epoch},{steps},{:.8},{:.8},{},{}",means[0],means[1],hard[0],hard[1])?;
+    console::field("Hierarchy gates",format!("medium {:.4} / slow {:.4}",means[0],means[1]));
     Ok(())
 }
 
