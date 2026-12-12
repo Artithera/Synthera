@@ -123,12 +123,12 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    uint tiles=(w+7)/8, output=outstate+row*(w+tiles);
+    uint tiles=(w+7)/8, outbase=outstate+row*(w+tiles);
     // Reduce the gain derivative on-device, retaining one partial per
     // eight lanes. Padded threads reach the barrier too.
     float term=0;
     if(row<n && j<w) {
-        v[output+j]=scaled;
+        v[outbase+j]=scaled;
         term=sum*v[r+2+j]*v[r+1];
     }
     gain_terms[y][x]=term;
@@ -136,7 +136,7 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
     if(row<n && x==0) {
         precise float gain=0;
         [unroll] for(uint k=0;k<8;k++) gain+=gain_terms[y][k];
-        v[output+w+group.x]=gain;
+        v[outbase+w+group.x]=gain;
     }
 }";
 

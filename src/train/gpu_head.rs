@@ -148,3 +148,82 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod mixed_bucket_tests {
+    use super::*;
+    use crate::model::{Config, START};
+
+    fn fixture() -> Result<(Model, Vec<Trace>)> {
+        let mut model=Model::new(Config{groups:4,active:1,width:13,chunk:32,seed:73})?;
+        model.enable_pathways("electric")?;
+        let mut session=model.session();
+        let mut input=START;
+        let mut traces=Vec::new();
+        for (group,count) in [(2,35),(0,1),(3,130),(1,9)] {
+            for i in 0..count {
+                let byte=b'a'+(i%17) as u8;
+                let trace=model.trace_on_group(&mut session,input,byte,group);
+                session.observe(&trace.probabilities,byte);
+                traces.push(trace);
+                input=u16::from(byte);
+            }
+        }
+        Ok((model,traces))
+    }
+
+    #[test]
+    fn sorted_records_preserve_original_group_and_trace_mapping() -> Result<()> {
+        let (model,window)=fixture()?;
+        let (batch,groups,records,inputs)=Batch::pack(&model,&window)?;
+        assert_eq!((groups,records),(4,130));
+        assert_eq!((0..groups).map(|i|batch.data[1+HEADER*i] as usize).collect::<Vec<_>>(),vec![1,9,35,130]);
+        for g in 0..4 {
+            let head=batch.heads[g].unwrap();
+            assert!(head>=inputs && head+VOCAB*13<=batch.data.len());
+        }
+        let mut ranges:Vec<_>=batch.states.iter().flatten().copied().collect();
+        ranges.sort_unstable();
+        assert!(ranges.windows(2).all(|w|w[1]>=w[0]+15));
+        assert!(ranges.iter().all(|&x|x>=inputs && x+15<=batch.data.len()));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires physical Direct3D 11 hardware"]
+    fn mixed_gpu_buckets_match_reference_adjoints() -> Result<()> {
+        let (model,window)=fixture()?;
+        let mut kernel=Kernel::new()?;
+        let mut batch=Batch::compute(&mut kernel,&model,&window)?;
+        let width=model.config.width;
+        let scale=(width as f32).sqrt().recip();
+        let mut expected=vec![vec![0.0f32;VOCAB*width];4];
+        for (i,step) in window.iter().enumerate().rev() {
+            let cell=&step.cells[0];
+            let head=&model.groups[cell.index].head;
+            let mut error=step.probabilities;
+            error[step.target as usize]-=1.0;
+            let mut state=vec![0.0f32;width];
+            let mut gain=0.0f32;
+            for y in 0..VOCAB {
+                let delta=error[y]*cell.gain*scale;
+                let mut projection=0.0;
+                for j in 0..width {
+                    let k=y*width+j;
+                    expected[cell.index][k]+=delta*cell.readout()[j];
+                    state[j]+=delta*head[k];
+                    projection+=head[k]*cell.readout()[j]*scale;
+                }
+                gain+=error[y]*projection;
+            }
+            let (actual,actual_gain)=batch.state(i,0);
+            assert!(actual.iter().zip(&state).all(|(a,b)|(a-b).abs()<2e-5));
+            assert!((actual_gain-gain).abs()<2e-5);
+        }
+        for (g,expected) in expected.iter().enumerate() {
+            assert!(batch.take_head(g).unwrap().iter().zip(expected).all(|(a,b)|(a-b).abs()<2e-5));
+        }
+        Ok(())
+    }
+}
