@@ -67,3 +67,12 @@ The owner’s matched sparse17m pilot (32 KiB, one epoch, seed 73) reported 9,54
 - `learning-efficiency.csv` records initial/epoch validation BPB, cumulative optimizer steps, measured training wall time including backend setup, and validation BPB improvement per training second. Use the same seed, corpus, validation set and exposure; the metric is not proof of general intelligence. Keep a separate final test set if using development validation to select a batch size.
 
 Existing defaults and old APIs preserve the previous continuous/reset modes. Full device-resident recurrence and optimizer are not implemented by this change. No extra Actions training or dependencies are required.
+
+### Automatic batch configuration pilot
+
+```bash
+cargo build --release --locked --bins
+./target/release/synthera-language.exe batch-study data/train/tinystories-v2.txt data/validation/tinystories-v2.txt experiments/batch-study 32 73
+```
+
+Seven short local runs, all sparse17m, 32 KiB by default, one epoch, same seed and development validation. Compare serial, reset four, carry four, carry four with frequent updates, sqrt and linear rate scaling, and carry two with frequent updates. Each uses the measured backend selector. Each child has a 35 second cooperative budget; the parent has a 300 second between-run limit. No automatic training workflow or promotion is triggered. Inspect `batch-study.csv` and `selection.txt`. Selection maximizes validation BPB improvement per measured training wall second among candidates within 0.05 BPB of the serial control at identical exposure and initial loss, with a positive gain. This is a practical tolerance, not a confidence interval. Failed arms remain visible and are excluded. The result is a suggested batch configuration for this development workload, not online dynamic batch sizing or evidence of mature capability. Validate with independent seeds and an untouched test corpus before adopting it.

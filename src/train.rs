@@ -437,14 +437,20 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
 
     // Mild router score balancing prevents permanently monopolized groups.
     // This is an explicit regularizer, not an end-to-end gradient of hard top-k.
-    for (i, first) in window.iter().enumerate() {
-        if i == 0 || (work.independent_sequences && (work.sequence_starts.binary_search(&i).is_ok()
-            || (work.sequence_starts.is_empty() && first.input == START))) {
-            for cell in &first.cells {
-                gr[first.input as usize * cfg.groups + cell.index] += 0.01;
-            }
+    let mut balance = |first: &Trace| {
+        for cell in &first.cells {
+            gr[first.input as usize * cfg.groups + cell.index] += 0.01;
         }
-    }
+    };
+    if work.independent_sequences {
+        if work.sequence_starts.is_empty() {
+            for (i, first) in window.iter().enumerate() {
+                if i == 0 || first.input == START { balance(first); }
+            }
+        } else {
+            for &i in &work.sequence_starts { balance(&window[i]); }
+        }
+    } else if let Some(first) = window.first() { balance(first); }
 
     let mut norm_sq: f64 = gr.iter().chain(gb.iter()).map(|x| (*x as f64).powi(2)).sum();
     for group in gg.iter().flatten() {

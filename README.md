@@ -212,3 +212,5 @@ cargo test --locked --release --lib delayed_distractor_report -- --ignored --noc
 Run `cargo test --locked --all-targets` for routine verification. Keep downloaded corpora, private data and generated checkpoints out of Git.
 
 For resource limited training, `synthera-language` supports persistent parallel stream contexts (`--sequence-context carry`), explicit bytes per optimizer update (`--update-bytes`), and opt-in learning rate scaling. See [GPU training and learning efficiency](docs/GPU_TRAINING.md).
+
+Use `synthera-language batch-study TRAIN VALID NEW_DIRECTORY` for a short local quality-constrained batch configuration pilot.

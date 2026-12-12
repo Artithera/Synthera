@@ -16,6 +16,8 @@ mod reasoning;
 mod compare;
 #[path = "language/ngram.rs"]
 mod ngram;
+#[path = "language/batch_study.rs"]
+mod batch_study;
 
 const PROMPTS: [&str; 5] = [
     "Once upon a time, a little fox named Nilo",
@@ -135,11 +137,13 @@ fn restore(dir: &Path, config: &Config, route: usize, lr: f32, train: &Path, val
 
 fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="compare") {return compare::run(&args[1..]);}
+    if args.first().is_some_and(|s|s=="batch-study") {return batch_study::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --curriculum off|mixed");
         println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
+        println!("synthera-language batch-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
