@@ -485,6 +485,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         norm_sq += path.grad.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
     }
     let norm = norm_sq.sqrt() / window.len() as f64;
+    if !norm.is_finite() { return None; }
     let clip = if norm > 1.0 { (1.0 / norm) as f32 } else { 1.0 };
     let eta = learning_rate * clip / window.len() as f32;
     let beta = work.momentum_decay.unwrap_or(0.9);
@@ -667,12 +668,13 @@ pub struct BatchOptions {
     pub reference_bytes: usize,
     pub momentum_beta: f32,
     pub momentum_scale: MomentumScale,
+    pub schedule: RateSchedule,
 }
 impl Default for BatchOptions {
     fn default() -> Self {
         Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
             rate_scale: RateScale::None, reference_bytes: 128,
-            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed }
+            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default() }
     }
 }
 impl BatchOptions {
@@ -707,6 +709,7 @@ impl BatchOptions {
             return Err("scaled learning rate must be in (0,1]".into());
         }
         self.resolve_momentum(total)?;
+        self.schedule.validate()?;
         Ok((total / self.sequences, effective))
     }
 }
@@ -720,6 +723,79 @@ pub fn train_observed_batch_options(
     train_observed_impl(model, path, epochs, lr, learning, sparse_momentum, backend, options, on_event)
 }
 
+/// Schedule positions count actual observed bytes, including checkpoint history.
+/// Warmup starts at 10% of peak; cosine decay follows warmup.
+#[derive(Clone, Copy, Debug)]
+pub struct RateSchedule {
+    pub warmup_bytes: u64,
+    pub decay_bytes: u64,
+    pub floor: f32,
+    pub adaptive: bool,
+}
+impl Default for RateSchedule {
+    fn default()->Self { Self {warmup_bytes:0,decay_bytes:0,floor:0.1,adaptive:false} }
+}
+impl RateSchedule {
+    fn validate(&self)->Result<()> {
+        if !self.floor.is_finite() || !(0.01..=1.0).contains(&self.floor) {
+            return Err("learning rate floor must be in [0.01,1]".into());
+        }
+        Ok(())
+    }
+    fn factor(&self, bytes:u64)->f32 {
+        if self.warmup_bytes>0 && bytes<self.warmup_bytes {
+            return 0.1+0.9*(bytes as f64/self.warmup_bytes as f64) as f32;
+        }
+        if self.decay_bytes==0 {return 1.0;}
+        let t=(bytes.saturating_sub(self.warmup_bytes) as f64/self.decay_bytes as f64).min(1.0);
+        self.floor+(1.0-self.floor)*(0.5+0.5*(std::f64::consts::PI*t).cos()) as f32
+    }
+}
+struct RateController {
+    schedule:RateSchedule,
+    bytes:u64,
+    multiplier:f32,
+    fast:Option<f64>,
+    slow:Option<f64>,
+    bad:usize,
+    cooldown:usize,
+    reductions:usize,
+    last:f32,
+}
+impl RateController {
+    fn new(schedule:RateSchedule,bytes:u64)->Self {
+        Self {schedule,bytes,multiplier:1.,fast:None,slow:None,bad:0,cooldown:8,reductions:0,last:0.}
+    }
+    fn rate(&mut self,base:f32,window:&[Trace])->Result<f32> {
+        if window.is_empty() {return Err("empty training window".into());}
+        if self.schedule.adaptive {
+            let loss=window.iter().map(|t| -(t.probabilities[t.target as usize].max(1e-30) as f64).log2()).sum::<f64>()/window.len() as f64;
+            if !loss.is_finite() {return Err("nonfinite training loss".into());}
+            let fast=self.fast.map_or(loss,|v|0.8*v+0.2*loss);
+            let slow=self.slow.map_or(loss,|v|0.98*v+0.02*loss);
+            self.fast=Some(fast); self.slow=Some(slow);
+            if self.cooldown>0 {self.cooldown-=1;self.bad=0;}
+            else {
+                self.bad=if fast>slow+0.25 {self.bad+1}else{0};
+                if self.bad>=4 {self.reduce("sustained training loss increase");}
+            }
+        }
+        let end=self.bytes.checked_add(window.len() as u64).ok_or("training schedule overflow")?;
+        let factor=self.schedule.factor(end)*self.multiplier;
+        self.last=base*factor;
+        self.bytes=end;
+        Ok(self.last)
+    }
+    fn reduce(&mut self,reason:&str) {
+        let next=(self.multiplier*0.5).max(self.schedule.floor);
+        if next<self.multiplier {
+            self.multiplier=next; self.reductions+=1;
+            eprintln!("adaptive learning rate: {reason}; multiplier={next:.6} observed_bytes={}",self.bytes);
+        }
+        self.bad=0;self.cooldown=8;
+    }
+}
+
 struct HeadBackend {
     kernel: Option<gpu_head::Kernel>,
     mode: TrainingBackend,
@@ -728,9 +804,10 @@ struct HeadBackend {
     samples: [usize; 2],
     elapsed: [Duration; 2],
     used: [usize; 2],
+    rate: RateController,
 }
 impl HeadBackend {
-    fn new(mode: TrainingBackend, supported: bool) -> Result<Self> {
+    fn new(mode: TrainingBackend, supported: bool, schedule:RateSchedule, prior_bytes:u64) -> Result<Self> {
         let mut selected = match mode { TrainingBackend::Cpu => Some(false), TrainingBackend::Gpu => Some(true), TrainingBackend::Auto => None };
         let kernel = if mode == TrainingBackend::Cpu { None }
         else if !supported {
@@ -747,11 +824,12 @@ impl HeadBackend {
                 Err(error) => return Err(error),
             }
         };
-        Ok(Self { kernel, mode, selected, windows: 0, samples: [0;2], elapsed: [Duration::ZERO;2], used: [0;2] })
+        Ok(Self { kernel, mode, selected, windows: 0, samples: [0;2], elapsed: [Duration::ZERO;2], used: [0;2], rate:RateController::new(schedule,prior_bytes) })
     }
     fn update(&mut self, model: &mut Model, window: &[Trace], lr: f32,
               auxiliary: Option<&mut future_word::Head>, work: &mut Workspace) -> Result<f64> {
         let start = Instant::now();
+        let lr=self.rate.rate(lr,window)?;
         let mut gpu = self.selected.unwrap_or(self.windows % 2 == 1);
         if gpu {
             let kernel = self.kernel.as_mut().expect("GPU selected without kernel");
@@ -785,7 +863,7 @@ impl HeadBackend {
             }
         }
         let norm = update_objective::<true, {usize::MAX}>(model, window, lr, auxiliary, work)
-            .ok_or("empty optimizer window")?;
+            .ok_or("empty optimizer window or nonfinite gradient; update aborted")?;
         let index = usize::from(gpu);
         self.used[index] += 1;
         if self.selected.is_none() {
@@ -813,6 +891,9 @@ impl Drop for HeadBackend {
     fn drop(&mut self) {
         if self.mode != TrainingBackend::Cpu {
             eprintln!("training backend updates: cpu={} gpu={}", self.used[0], self.used[1]);
+        }
+        if self.rate.schedule.adaptive || self.rate.schedule.warmup_bytes>0 || self.rate.schedule.decay_bytes>0 {
+            eprintln!("learning schedule: final_lr={:.8} adaptive_reductions={} observed_bytes={}",self.rate.last,self.rate.reductions,self.rate.bytes);
         }
     }
 }
@@ -934,7 +1015,7 @@ fn train_observed_impl(
     }
     let supported = !model.has_memory() && credit_window * sequences <= 512
         && model.config.width <= 512 && model.config.active <= 4;
-    let mut head_backend = HeadBackend::new(backend, supported)?;
+    let mut head_backend = HeadBackend::new(backend, supported, options.schedule, model.trained_bytes)?;
     let files = corpus_files(path)?;
     let sizes = files.iter().map(|f| f.metadata().map(|m| m.len()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -1678,5 +1759,23 @@ mod momentum_scale_tests {
         options.momentum_beta=1.0;
         assert!(options.resolve_momentum(128).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rate_schedule_tests {
+    use super::*;
+    #[test]
+    fn warmup_and_decay_positions() {
+        let s=RateSchedule{warmup_bytes:100,decay_bytes:1000,floor:0.1,adaptive:true};
+        assert!((s.factor(0)-0.1).abs()<1e-6);
+        assert!((s.factor(100)-1.0).abs()<1e-6);
+        assert!((s.factor(600)-0.55).abs()<1e-6);
+        assert!((s.factor(2000)-0.1).abs()<1e-6);
+        let mut controller=RateController::new(s,600);
+        controller.reduce("test");
+        assert_eq!(controller.multiplier,0.5);
+        for _ in 0..10 {controller.reduce("test");}
+        assert_eq!(controller.multiplier,0.1);
     }
 }

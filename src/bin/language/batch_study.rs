@@ -148,3 +148,86 @@ mod tests {
         assert!(choose(&rows[1..]).is_none());
     }
 }
+
+#[derive(Clone, Copy)]
+struct GridArm { name:&'static str, lr:&'static str, beta:&'static str, serial:bool, adaptive:bool }
+const GRID:[GridArm;12]=[
+    GridArm{name:"serial",lr:"0.04",beta:"0.90",serial:true,adaptive:false},
+    GridArm{name:"lr032-b90",lr:"0.32",beta:"0.90",serial:false,adaptive:false},
+    GridArm{name:"lr040-b90",lr:"0.40",beta:"0.90",serial:false,adaptive:false},
+    GridArm{name:"lr048-b90",lr:"0.48",beta:"0.90",serial:false,adaptive:false},
+    GridArm{name:"lr064-b90",lr:"0.64",beta:"0.90",serial:false,adaptive:false},
+    GridArm{name:"lr080-b90",lr:"0.80",beta:"0.90",serial:false,adaptive:false},
+    GridArm{name:"lr100-b90",lr:"1.00",beta:"0.90",serial:false,adaptive:false},
+    GridArm{name:"lr032-b85",lr:"0.32",beta:"0.85",serial:false,adaptive:false},
+    GridArm{name:"lr032-b95",lr:"0.32",beta:"0.95",serial:false,adaptive:false},
+    GridArm{name:"lr032-b98",lr:"0.32",beta:"0.98",serial:false,adaptive:false},
+    GridArm{name:"lr064-b95",lr:"0.64",beta:"0.95",serial:false,adaptive:false},
+    GridArm{name:"lr100-adaptive",lr:"1.00",beta:"0.90",serial:false,adaptive:true},
+];
+
+pub(super) fn grid(args:&[String])->Result<()> {
+    if !(args.len()==3 || args.len()==4) {return Err("optimizer-grid TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
+    let kib:usize=if args.len()==4 {args[3].parse()?}else{32};
+    if !(8..=64).contains(&kib) {return Err("optimizer-grid permits 8 to 64 KiB".into());}
+    let train=Path::new(&args[0]).canonicalize()?;
+    let valid=Path::new(&args[1]).canonicalize()?;
+    if train==valid {return Err("duplicate paths".into());}
+    let out=PathBuf::from(&args[2]);
+    fs::create_dir(&out)?;
+    let mut csv=File::create(out.join("optimizer-grid.csv"))?;
+    writeln!(csv,"arm,seed,lr,beta,adaptive,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,improvement_per_second,total_wall_seconds")?;
+    let exe=env::current_exe()?;
+    let start=Instant::now();
+    let mut rows:Vec<(u64,ResultRow)>=Vec::new();
+    for (index,seed) in [73u64,101,199].into_iter().enumerate() {
+        for i in 0..GRID.len() {
+            // Rotate order to mitigate systematic hardware warmup effects.
+            budget(start,300)?;
+            let arm=GRID[(i+4*index)%GRID.len()];
+            let dir=out.join(format!("{}-{seed}",arm.name));
+            let clock=Instant::now();
+            let status=Command::new(&exe).arg("--train").arg(&train).arg("--valid").arg(&valid).arg("--out").arg(&dir)
+                .args(["--preset","sparse17m","--train-kib",&kib.to_string(),"--valid-kib","4",
+                    "--epochs","1","--seed",&seed.to_string(),"--credit-window","128",
+                    "--pathways","electric","--optimizer","sparse-momentum","--memory","off","--backend","auto",
+                    "--sequences",if arm.serial {"1"}else{"4"},"--sequence-context","carry",
+                    "--update-bytes",if arm.serial {"128"}else{"512"},"--lr",arm.lr,"--momentum-beta",arm.beta,
+                    "--adaptive-lr",if arm.adaptive {"on"}else{"off"},"--budget-seconds","25"]).status()?;
+            let wall=clock.elapsed().as_secs_f64();
+            if status.success() {
+                let row=read_row(&dir,arm.name)?;
+                writeln!(csv,"{},{seed},{},{},{},ok,{},{},{:.6},{:.6},{:.6},{:.6},{wall:.6}",
+                    arm.name,arm.lr,arm.beta,arm.adaptive,row.bytes,row.updates,row.seconds,row.initial,row.loss,row.efficiency())?;
+                rows.push((seed,row));
+            }else {
+                writeln!(csv,"{},{seed},{},{},{},failed,,,,,,,{wall:.6}",arm.name,arm.lr,arm.beta,arm.adaptive)?;
+            }
+            csv.flush()?;
+        }
+    }
+    let mut summary=File::create(out.join("aggregate.csv"))?;
+    writeln!(summary,"arm,seeds,mean_validation_bpb,mean_bpb_improvement_per_train_second,eligible")?;
+    let mut selected=None::<(&str,f64)>;
+    for arm in GRID {
+        let matched:Vec<_>=rows.iter().filter(|(_,r)|r.name==arm.name).collect();
+        if matched.is_empty(){continue;}
+        let n=matched.len() as f64;
+        let loss=matched.iter().map(|(_,r)|r.loss).sum::<f64>()/n;
+        let efficiency=matched.iter().map(|(_,r)|r.efficiency()).sum::<f64>()/n;
+        let eligible=matched.len()==3 && matched.iter().all(|(s,r)| rows.iter().any(|(seed,b)| seed==s &&
+            b.name=="serial" && r.bytes==b.bytes && (r.initial-b.initial).abs()<1e-6 &&
+            r.loss<=b.loss+0.05 && r.loss<r.initial));
+        writeln!(summary,"{},{},{loss:.6},{efficiency:.6},{eligible}",arm.name,matched.len())?;
+        if eligible && selected.is_none_or(|(_,e)|efficiency>e) {selected=Some((arm.name,efficiency));}
+    }
+    let mut report=File::create(out.join("selection.txt"))?;
+    if let Some((name,e))=selected {
+        let arm=GRID.iter().find(|a|a.name==name).expect("known grid arm");
+        writeln!(report,"selected={name} mean_efficiency={e:.6} seeds=73,101,199")?;
+        writeln!(report,"--backend auto --sequence-context carry --sequences {} --update-bytes {} --lr {} --momentum-beta {} --adaptive-lr {}",
+            if arm.serial{1}else{4},if arm.serial{128}else{512},arm.lr,arm.beta,if arm.adaptive{"on"}else{"off"})?;
+    }else{writeln!(report,"selected=none")?;}
+    writeln!(report,"Fractional grid, fixed development data, all three seeds required. Confirm on untouched test data. No automatic promotion.")?;
+    Ok(())
+}
