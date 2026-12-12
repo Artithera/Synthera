@@ -48,10 +48,15 @@ fn check(code: Status, op: &str) -> Result<()> {
 // and accumulates in the same reverse temporal / ascending byte order.
 const HLSL: &[u8] = br"
 RWStructuredBuffer<float> v : register(u0);
+RWStructuredBuffer<float> resident : register(u1);
 cbuffer DispatchBounds : register(b0) {
     uint max_records;
     uint group_offset;
-    uint2 padding;
+    uint resident_mode;
+    uint padding;
+    float eta;
+    float beta;
+    uint2 padding2;
 };
 groupshared float lhs[8][8];
 groupshared float rhs[8][8];
@@ -115,7 +120,11 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
         lhs[y][x]=d;
         scaled_lhs[y][x]=ds;
         rhs[y][x]=0;
-        if(j<w) rhs[y][x]=v[weights+(base+y)*w+j];
+        if(j<w) {
+            uint at=weights+(base+y)*w+j;
+            if(resident_mode!=0) rhs[y][x]=resident[at];
+            else rhs[y][x]=v[at];
+        }
         GroupMemoryBarrierWithGroupSync();
         [unroll] for(uint k=0;k<8;k++) {
             sum+=lhs[y][k]*rhs[k][x];
@@ -138,6 +147,19 @@ void state_main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint3 
         [unroll] for(uint k=0;k<8;k++) gain+=gain_terms[y][k];
         v[outbase+w+group.x]=gain;
     }
+}
+
+// Replay the CPU's clipped sparse momentum update using device-resident gradients.
+[numthreads(64,1,1)]
+void resident_step(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
+    uint w=(uint)v[0], h=1+5*group.z, size=256*w;
+    uint i=id.x;
+    if(i>=size) return;
+    uint offset=(uint)v[h+1]+i, grad=(uint)v[h+3]+i;
+    precise float velocity=beta*resident[offset+size]+eta*v[grad];
+    precise float weight=resident[offset]-velocity;
+    resident[offset+size]=velocity;
+    resident[offset]=weight;
 }";
 
 fn compile(entry: &std::ffi::CStr) -> Result<Com> {
@@ -174,9 +196,21 @@ fn tiled_shaders_compile_without_gpu() -> Result<()> {
     compile(c"head_main")?;
     compile(c"small_head_main")?;
     compile(c"state_main")?;
+    compile(c"resident_step")?;
     Ok(())
 }
 
+struct ResidentHeads {
+    storage:Com,
+    view:Com,
+    shader:Com,
+    head_size:usize,
+    slots:Vec<Option<usize>>,
+    valid:Vec<bool>,
+    last_use:Vec<u64>,
+    clock:u64,
+    scratch:Vec<f32>,
+}
 pub(crate) struct Kernel {
     device: Com,
     context: Com,
@@ -193,6 +227,11 @@ pub(crate) struct Kernel {
     upload_bytes: u64,
     readback_bytes: u64,
     dispatches: u64,
+    resident:Option<ResidentHeads>,
+    last_groups:usize,
+    cache_hits:u64,
+    cache_misses:u64,
+    resident_steps:u64,
 }
 impl Kernel {
     pub fn new() -> Result<Self> {
@@ -202,7 +241,7 @@ impl Kernel {
         unsafe {
             check(D3D11CreateDevice(null_mut(), 1, null_mut(), 0, &0xb000, 1, 7,
                 &mut device.0, null_mut(), &mut context.0), "D3D11 hardware device")?;
-            let desc = Buffer { bytes: 16, usage: 0, bind: 4, cpu: 0, misc: 0, stride: 0 };
+            let desc = Buffer { bytes: 32, usage: 0, bind: 4, cpu: 0, misc: 0, stride: 0 };
             check(method!(device,3,(*const Buffer,*const Data,*mut Raw)->Status)(
                 device.0, &desc, null(), &mut bounds.0), "GPU training dispatch constants")?;
         }
@@ -211,7 +250,96 @@ impl Kernel {
         let state_shader = create_shader(&device, c"state_main")?;
         Ok(Self { device, context, head_shader, small_head_shader, state_shader, bounds, storage: Com::default(), staging: Com::default(),
             view: Com::default(), capacity: 0, pending: 0, peak_local: None,
-            upload_bytes: 0, readback_bytes: 0, dispatches: 0 })
+            upload_bytes: 0, readback_bytes: 0, dispatches: 0, resident:None,
+            last_groups:0,cache_hits:0,cache_misses:0,resident_steps:0 })
+    }
+
+    pub fn enable_resident(&mut self, groups:usize, width:usize)->Result<()> {
+        if groups==0 || width==0 || width>512 || self.pending!=0 {
+            return Err("invalid resident GPU head configuration".into());
+        }
+        let head_size=256*width;
+        // 64 MiB cap includes both weight and velocity mirrors.
+        let slots=groups.min(256).min((16*1024*1024)/(2*head_size));
+        let mut storage=Com::default();
+        let mut view=Com::default();
+        let desc=Buffer{bytes:(slots*2*head_size*4) as u32,usage:0,bind:128,cpu:0,misc:64,stride:4};
+        unsafe {
+            check(method!(self.device,3,(*const Buffer,*const Data,*mut Raw)->Status)(
+                self.device.0,&desc,null(),&mut storage.0),"GPU resident head buffer")?;
+            check(method!(self.device,8,(Raw,Raw,*mut Raw)->Status)(
+                self.device.0,storage.0,null_mut(),&mut view.0),"GPU resident head view")?;
+        }
+        let shader=create_shader(&self.device,c"resident_step")?;
+        self.resident=Some(ResidentHeads{storage,view,shader,head_size,slots:vec![None;slots],
+            valid:vec![false;slots],last_use:vec![0;slots],clock:0,scratch:vec![0.;2*head_size]});
+        self.sample_local();
+        Ok(())
+    }
+    pub fn resident_enabled(&self)->bool {self.resident.is_some()}
+    pub fn invalidate_resident(&mut self) {
+        if let Some(cache)=&mut self.resident {cache.valid.fill(false);}
+    }
+    pub fn prepare_head(&mut self, group:usize, touched:&[usize], weights:&[f32],
+                        velocity:Option<&[f32]>)->Result<usize> {
+        let cache=self.resident.as_mut().ok_or("resident cache not enabled")?;
+        if touched.len()>cache.slots.len() || weights.len()!=cache.head_size ||
+            velocity.is_some_and(|v|v.len()!=cache.head_size) {
+            return Err("resident head cache cannot fit this active batch".into());
+        }
+        let slot=if let Some(i)=cache.slots.iter().position(|&g|g==Some(group)){i}
+        else {
+            let i=cache.slots.iter().enumerate()
+                .filter(|(_,g)|g.is_none_or(|g|touched.binary_search(&g).is_err()))
+                .min_by_key(|(i,g)|(g.is_some(),cache.last_use[*i]))
+                .map(|(i,_)|i).ok_or("resident head cache has no evictable slot")?;
+            cache.slots[i]=Some(group);cache.valid[i]=false;i
+        };
+        cache.clock+=1;
+        cache.last_use[slot]=cache.clock;
+        let offset=slot*2*cache.head_size;
+        if cache.valid[slot] {self.cache_hits+=1;return Ok(offset);}
+        cache.scratch[..cache.head_size].copy_from_slice(weights);
+        if let Some(v)=velocity {cache.scratch[cache.head_size..].copy_from_slice(v);}
+        else {cache.scratch[cache.head_size..].fill(0.);}
+        let bytes=cache.scratch.len()*4;
+        let region=Region{left:(offset*4) as u32,top:0,front:0,right:(offset*4+bytes) as u32,bottom:1,back:1};
+        unsafe {
+            method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
+                self.context.0,cache.storage.0,0,&region,cache.scratch.as_ptr().cast(),0,0);
+        }
+        self.upload_bytes+=bytes as u64;
+        self.cache_misses+=1;
+        cache.valid[slot]=true;
+        Ok(offset)
+    }
+
+    pub fn replay_resident(&mut self, width:usize,eta:f32,beta:f32)->Result<()> {
+        let Some(cache)=&self.resident else{return Ok(());};
+        if self.pending!=0 || self.last_groups==0 || 256*width!=cache.head_size {
+            return Err("invalid resident optimizer replay".into());
+        }
+        let constants=[0,0,1,0,eta.to_bits(),beta.to_bits(),0,0];
+        unsafe {
+            let views=[self.view.0,cache.view.0];
+            method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
+                self.context.0,0,2,views.as_ptr(),null());
+            method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
+                self.context.0,self.bounds.0,0,null(),constants.as_ptr().cast(),0,0);
+            method!(self.context,71,(u32,u32,*const Raw)->())(self.context.0,0,1,&self.bounds.0);
+            method!(self.context,69,(Raw,Raw,u32)->())(self.context.0,cache.shader.0,null_mut(),0);
+            method!(self.context,41,(u32,u32,u32)->())(
+                self.context.0,(cache.head_size.div_ceil(64)) as u32,1,self.last_groups as u32);
+            let empty=[null_mut(),null_mut()];
+            method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
+                self.context.0,0,2,empty.as_ptr(),null());
+        }
+        self.upload_bytes+=32;
+        self.dispatches+=1;
+        self.resident_steps+=1;
+        // Periodically resynchronize possible FP32 rounding differences.
+        if self.resident_steps%32==0 {self.invalidate_resident();}
+        Ok(())
     }
 
     fn reserve(&mut self, items: usize) -> Result<()> {
@@ -254,14 +382,15 @@ impl Kernel {
             let region = Region { left: 0, top: 0, front: 0, right: (inputs*4) as u32, bottom: 1, back: 1 };
             method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
                 self.context.0, self.storage.0, 0, &region, data.as_ptr().cast(), 0, 0);
+            let views=[self.view.0,self.resident.as_ref().map_or(null_mut(),|c|c.view.0)];
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
-                self.context.0, 0, 1, &self.view.0, null());
+                self.context.0, 0, 2, views.as_ptr(), null());
             method!(self.context,71,(u32,u32,*const Raw)->())(
                 self.context.0, 0, 1, &self.bounds.0);
             let set_shader = method!(self.context,69,(Raw,Raw,u32)->());
             let dispatch = method!(self.context,41,(u32,u32,u32)->());
             for &(first,count,max_records) in &buckets {
-                let constants = [max_records as u32, first as u32, 0, 0];
+                let constants = [max_records as u32, first as u32, u32::from(self.resident.is_some()), 0,0,0,0,0];
                 method!(self.context,48,(Raw,u32,*const Region,*const c_void,u32,u32)->())(
                     self.context.0, self.bounds.0, 0, null(), constants.as_ptr().cast(), 0, 0);
                 let shader = if max_records<=8 {&self.small_head_shader} else {&self.head_shader};
@@ -270,9 +399,9 @@ impl Kernel {
                 set_shader(self.context.0, self.state_shader.0, null_mut(), 0);
                 dispatch(self.context.0, width.div_ceil(8) as u32, max_records.div_ceil(8) as u32, count as u32);
             }
-            let empty: Raw = null_mut();
+            let empty=[null_mut(),null_mut()];
             method!(self.context,68,(u32,u32,*const Raw,*const u32)->())(
-                self.context.0, 0, 1, &empty, null());
+                self.context.0, 0, 2, empty.as_ptr(), null());
             let output = Region { left: (inputs*4) as u32, top: 0, front: 0,
                 right: (data.len()*4) as u32, bottom: 1, back: 1 };
             // Copy only the output range to staging offset zero.
@@ -280,7 +409,8 @@ impl Kernel {
                 self.context.0, self.staging.0, 0, 0, 0, 0, self.storage.0, 0, &output);
         }
         self.pending = data.len()-inputs;
-        self.upload_bytes += (inputs*4 + buckets.len()*16) as u64;
+        self.last_groups=groups;
+        self.upload_bytes += (inputs*4 + buckets.len()*32) as u64;
         self.readback_bytes += (self.pending*4) as u64;
         self.dispatches += (2*buckets.len()) as u64;
         Ok(())
@@ -311,6 +441,7 @@ impl Drop for Kernel {
         self.sample_local();
         eprintln!("GPU local process memory (sampled maximum, bytes): {:?}", self.peak_local);
         eprintln!("GPU adjoint traffic: upload_bytes={} readback_bytes={} dispatches={}",self.upload_bytes,self.readback_bytes,self.dispatches);
+        if self.resident.is_some(){eprintln!("GPU resident heads: hits={} misses={} replay_steps={}",self.cache_hits,self.cache_misses,self.resident_steps); }
     }
 }
 

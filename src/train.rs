@@ -669,12 +669,13 @@ pub struct BatchOptions {
     pub momentum_beta: f32,
     pub momentum_scale: MomentumScale,
     pub schedule: RateSchedule,
+    pub resident_heads: bool,
 }
 impl Default for BatchOptions {
     fn default() -> Self {
         Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
             rate_scale: RateScale::None, reference_bytes: 128,
-            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default() }
+            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed, schedule: RateSchedule::default(), resident_heads:false }
     }
 }
 impl BatchOptions {
@@ -833,7 +834,7 @@ impl HeadBackend {
         let mut gpu = self.selected.unwrap_or(self.windows % 2 == 1);
         if gpu {
             let kernel = self.kernel.as_mut().expect("GPU selected without kernel");
-            let result = gpu_head::Batch::submit(kernel, model, window).and_then(|mut batch| {
+            let result = gpu_head::Batch::submit(kernel, model, window, &work.group_velocity).and_then(|mut batch| {
                 // Queue the dispatch/readback first, then do independent CPU
                 // reduction and gradient pool allocation while the device runs.
                 let mut bias = [0.0f32; VOCAB];
@@ -862,8 +863,16 @@ impl HeadBackend {
                 Err(error) => return Err(error),
             }
         }
+        if !gpu {if let Some(kernel)=&mut self.kernel {kernel.invalidate_resident();}}
         let norm = update_objective::<true, {usize::MAX}>(model, window, lr, auxiliary, work)
             .ok_or("empty optimizer window or nonfinite gradient; update aborted")?;
+        if gpu {
+            if let Some(kernel)=&mut self.kernel {
+                let clip=if norm>1.0 {(1.0/norm) as f32}else{1.0};
+                let eta=lr*clip/window.len() as f32;
+                kernel.replay_resident(model.config.width,eta,work.momentum_decay.unwrap_or(0.9))?;
+            }
+        }
         let index = usize::from(gpu);
         self.used[index] += 1;
         if self.selected.is_none() {
@@ -1015,7 +1024,18 @@ fn train_observed_impl(
     }
     let supported = !model.has_memory() && credit_window * sequences <= 512
         && model.config.width <= 512 && model.config.active <= 4;
+    if options.resident_heads && (!momentum || !sparse_momentum || backend==TrainingBackend::Cpu) {
+        return Err("resident GPU heads require GPU/auto and sparse momentum".into());
+    }
     let mut head_backend = HeadBackend::new(backend, supported, options.schedule, model.trained_bytes)?;
+    if options.resident_heads {
+        if let Some(kernel)=&mut head_backend.kernel {
+            if let Err(error)=kernel.enable_resident(model.config.groups,model.config.width) {
+                if backend==TrainingBackend::Gpu {return Err(error);}
+                eprintln!("resident GPU cache unavailable ({error}); using ordinary backend selection");
+            }
+        }
+    }
     let files = corpus_files(path)?;
     let sizes = files.iter().map(|f| f.metadata().map(|m| m.len()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -1041,6 +1061,7 @@ fn train_observed_impl(
         let mut auxiliary = (future_word_weight > 0.0).then(|| future_word::Head::new(
             model.config.groups, model.config.width, model.config.seed, future_word_weight));
         let mut work = Workspace::default();
+        if let Some(kernel)=&mut head_backend.kernel {kernel.invalidate_resident();}
         work.independent_sequences = sequences > 1;
         work.sparse_router = model.fabric.banked() && (!momentum || sparse_momentum);
         work.momentum_decay = Some(options.resolve_momentum(credit_window * sequences)?);

@@ -1,5 +1,5 @@
 //! Bounded window-level output adjoints. No GPU work during byte recurrence.
-use crate::{model::{Model, Trace, VOCAB}, Result};
+use crate::{model::{Group, Model, Trace, VOCAB}, Result};
 
 #[cfg(windows)]
 #[path = "../native/gpu_train.rs"]
@@ -17,6 +17,11 @@ impl Kernel {
     fn finish(&mut self, _: &mut [f32]) -> Result<()> {
         Err("GPU training requires Windows Direct3D 11".into())
     }
+    pub fn enable_resident(&mut self,_:usize,_:usize)->Result<()> {Err("resident GPU heads require Windows".into())}
+    pub fn resident_enabled(&self)->bool {false}
+    pub fn invalidate_resident(&mut self) {}
+    fn prepare_head(&mut self,_:usize,_:&[usize],_:&[f32],_:Option<&[f32]>)->Result<usize> {Err("resident GPU heads require Windows".into())}
+    pub fn replay_resident(&mut self,_:usize,_:f32,_:f32)->Result<()> {Ok(())}
 }
 
 const MAX_FLOATS: usize = 8 * 1024 * 1024;
@@ -31,7 +36,11 @@ pub(super) struct Batch {
 }
 
 impl Batch {
-    fn pack(model: &Model, window: &[Trace]) -> Result<(Self, usize, usize, usize)> {
+    #[cfg(test)]
+    fn pack(model:&Model,window:&[Trace])->Result<(Self,usize,usize,usize)> {
+        Self::pack_mode(model,window,None)
+    }
+    fn pack_mode(model: &Model, window: &[Trace], resident_offsets:Option<&[Option<usize>]>) -> Result<(Self, usize, usize, usize)> {
         let width = model.config.width;
         let head_size = VOCAB * width;
         let mut records = vec![Vec::new(); model.config.groups];
@@ -53,12 +62,12 @@ impl Batch {
         for g in order {
             let entries = &records[g];
             let n = entries.len();
-            let needed = 2 * head_size + n * (2 + width + VOCAB + state_stride);
+            let needed = head_size * (if resident_offsets.is_some(){1}else{2}) + n * (2 + width + VOCAB + state_stride);
             if needed > MAX_FLOATS - data.len() - output_floats {
                 return Err("GPU adjoint batch exceeds 32 MiB staging limit; reduce credit, width or active groups".into());
             }
-            let head = data.len();
-            data.extend_from_slice(&model.groups[g].head);
+            let head = if let Some(offsets)=resident_offsets {offsets[g].ok_or("missing resident head offset")?}
+            else {let at=data.len();data.extend_from_slice(&model.groups[g].head);at};
             let input = data.len();
             for &(t, slot) in entries {
                 let step = &window[t];
@@ -94,8 +103,18 @@ impl Batch {
         Ok((Self { data, heads, states, width, inputs: input_floats }, groups, max_records, input_floats))
     }
 
-    pub(super) fn submit(kernel: &mut Kernel, model: &Model, window: &[Trace]) -> Result<Self> {
-        let (batch, groups, records, inputs) = Self::pack(model, window)?;
+    pub(super) fn submit(kernel: &mut Kernel, model: &Model, window: &[Trace], velocity:&[Option<Group>]) -> Result<Self> {
+        let offsets=if kernel.resident_enabled() {
+            let mut touched:Vec<_>=window.iter().flat_map(|t|t.cells.iter().map(|c|c.index)).collect();
+            touched.sort_unstable();touched.dedup();
+            let mut offsets=vec![None;model.config.groups];
+            for &g in &touched {
+                offsets[g]=Some(kernel.prepare_head(g,&touched,&model.groups[g].head,
+                    velocity.get(g).and_then(|v|v.as_ref()).map(|v|v.head.as_slice()))?);
+            }
+            Some(offsets)
+        }else{None};
+        let (batch, groups, records, inputs) = Self::pack_mode(model, window, offsets.as_deref())?;
         if groups == 0 { return Err("empty GPU adjoint batch".into()); }
         kernel.submit(&batch.data, groups, records, model.config.width, inputs)?;
         Ok(batch)
@@ -109,7 +128,7 @@ impl Batch {
 
     #[cfg(all(test, windows))]
     pub(super) fn compute(kernel: &mut Kernel, model: &Model, window: &[Trace]) -> Result<Self> {
-        let mut batch = Self::submit(kernel, model, window)?;
+        let mut batch = Self::submit(kernel, model, window, &[])?;
         batch.finish(kernel)?;
         Ok(batch)
     }
