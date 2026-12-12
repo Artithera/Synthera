@@ -300,3 +300,18 @@ fn forecast_decoder_gradient_matches_finite_difference() -> Result<()> {
     assert!(Learner::default().with_forecast_decode(f32::NAN).is_err());
     Ok(())
 }
+
+#[test]
+fn component_rates_and_shared_local_keep_direct_learning()->Result<()>{
+    let mut n=fixture();let before=n.weights.clone();
+    let mut learner=Learner::with_policy(Credit::SharedLocal,1)?
+        .with_rates(Rates{encoder:0.,router:0.,forecast:0.,recurrent:0.,..Rates::default()})?;
+    let mut state=n.state();
+    let loss=learner.train(&mut n,&mut state,&episode(),0.1)?;
+    assert_eq!(loss.population_updates,episode().len());
+    assert_eq!(before[..DECODE],n.weights[..DECODE]);
+    assert_ne!(before[VECTOR..FORECAST],n.weights[VECTOR..FORECAST]);
+    assert_eq!(before[FORECAST..],n.weights[FORECAST..]);
+    assert!(Learner::default().with_rates(Rates{router:1.1,..Rates::default()}).is_err());
+    Ok(())
+}

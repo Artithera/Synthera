@@ -1,6 +1,7 @@
 //! Text interchange at the process boundary. No task or population labels.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashSet,BTreeMap};
+use synthera::substrate::{Credit,Rates};
 use std::io::{BufRead, BufReader};
 
 fn read(path: &str) -> Result<Vec<Vec<Signal>>> {
@@ -70,9 +71,39 @@ fn fingerprint(seq: &[Signal]) -> [u8; 32] {
 }
 
 pub(super) fn train_stream(args: &[String]) -> Result<()> {
-    if !matches!(args.len(), 3 | 4) {
-        return Err("train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL]".into());
+    if args.len()<3{return Err("train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...]".into());}
+    let mut pos=3;
+    let prior=args.get(pos).filter(|s|!s.starts_with("--"));
+    if prior.is_some(){pos+=1;}
+    let mut flags=BTreeMap::new();
+    let allowed=["--seed","--populations","--eligible","--growth-window","--credit-window","--credit","--horizon","--lr","--reset-shared","--forecast-decode","--encoder-rate","--decoder-rate","--forecast-rate","--recurrent-rate","--router-rate"];
+    if (args.len()-pos)%2!=0{return Err("expected option/value pairs".into());}
+    for pair in args[pos..].chunks_exact(2){
+        let key=pair[0].as_str();
+        if !allowed.contains(&key)||flags.insert(key,pair[1].as_str()).is_some(){return Err(format!("unknown or duplicate stream option {key}").into());}
     }
+    let get=|name:&str,default:&'static str|flags.get(name).copied().unwrap_or(default);
+    let window:usize=get("--credit-window","32").parse()?;
+    let lr:f32=get("--lr","0.4").parse()?;
+    if !(1..=256).contains(&window)||!(0.0..=1.0).contains(&lr)||lr==0.{return Err("invalid credit window or learning rate".into());}
+    let credit=match get("--credit","full"){
+        "full"=>Credit::Full,"local"=>Credit::Local,"shared-local"=>Credit::SharedLocal,"selective"=>Credit::Selective,
+        _=>return Err("invalid credit policy".into())
+    };
+    let horizon=get("--horizon","1").parse()?;
+    let reset=get("--reset-shared","0").parse()?;
+    let forecast_decode=get("--forecast-decode","0").parse()?;
+    let rates=Rates{
+        encoder:get("--encoder-rate","1").parse()?,
+        decoder:get("--decoder-rate","1").parse()?,
+        forecast:get("--forecast-rate","1").parse()?,
+        recurrent:get("--recurrent-rate","1").parse()?,
+        router:get("--router-rate","1").parse()?,
+    };
+    if prior.is_some() && ["--seed","--populations","--eligible","--growth-window"].iter().any(|k|flags.contains_key(*k)){
+        return Err("resume inherits architecture settings from the checkpoint".into());
+    }
+    let mut trainer=Learner::with_policy(credit,horizon)?.with_shared_reset(reset)?.with_forecast_decode(forecast_decode)?.with_rates(rates)?;
     let train = read(&args[0])?;
     let validation = read(&args[1])?;
     let destination = Path::new(&args[2]);
@@ -85,20 +116,29 @@ pub(super) fn train_stream(args: &[String]) -> Result<()> {
     {
         return Err("training and validation episodes overlap".into());
     }
-    let mut model = if let Some(path) = args.get(3) {
+    let mut model = if let Some(path) = prior {
         Network::load(Path::new(path))?
     } else {
-        Network::new(Config::default())?
+        Network::new(Config{
+            seed:get("--seed","73").parse()?,
+            populations:get("--populations","16").parse()?,
+            initial:get("--eligible","2").parse()?,
+            growth_window:get("--growth-window","512").parse()?,
+            ..Config::default()
+        })?
     };
-    let mut trainer = Learner::default();
+    println!("policy credit={} window={window} horizon={horizon} lr={lr} shared_reset={reset} forecast_decode={forecast_decode} rates={rates:?}",
+        get("--credit","full"));
     let mut state = model.state();
-    let mut pairs = Vec::with_capacity(LEN);
+    let mut pairs = Vec::with_capacity(window);
     let start = Instant::now();
     let mut trained = 0;
+    let mut resets=0;
+    let mut updates=0;
     for sequence in train {
         state.reset();
         let mut previous = Signal::Start;
-        for chunk in sequence.chunks(LEN) {
+        for chunk in sequence.chunks(window) {
             if start.elapsed().as_secs() >= 60 {
                 return Err("stream training budget reached".into());
             }
@@ -106,7 +146,8 @@ pub(super) fn train_stream(args: &[String]) -> Result<()> {
             for &next in chunk {
                 pairs.push((std::mem::replace(&mut previous, next), next));
             }
-            trainer.train(&mut model, &mut state, &pairs, RATE)?;
+            let loss=trainer.train(&mut model,&mut state,&pairs,lr)?;
+            resets+=loss.shared_resets;updates+=loss.population_updates;
             trained += pairs.len();
         }
     }
@@ -137,7 +178,7 @@ pub(super) fn train_stream(args: &[String]) -> Result<()> {
     }
     model.save(destination)?;
     println!(
-        "trained={trained} train_seconds={elapsed:.6} eligible={} parameters={}",
+        "trained={trained} train_seconds={elapsed:.6} eligible={} parameters={} shared_resets={resets} population_updates={updates}",
         model.eligible(),
         model.parameter_count()
     );

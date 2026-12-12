@@ -20,8 +20,38 @@ pub enum Credit {
     Full,
     /// Differentiate each transition with its previous state held fixed.
     Local,
+    /// Stop shared temporal credit while retaining local population credit.
+    /// Direct objectives and population gradients are never skipped.
+    SharedLocal,
     /// Stop temporal credit and skip local updates on familiar transitions.
     Selective,
+}
+
+/// Optional component step multipliers. The joint gradient is clipped before
+/// these rates are applied. All ones preserve the ordinary optimizer.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct Rates {
+    pub encoder:f32,
+    pub decoder:f32,
+    pub forecast:f32,
+    pub recurrent:f32,
+    pub router:f32,
+}
+impl Default for Rates {
+    fn default()->Self{Self{encoder:1.,decoder:1.,forecast:1.,recurrent:1.,router:1.}}
+}
+impl Rates {
+    fn validate(self)->Result<()>{
+        if [self.encoder,self.decoder,self.forecast,self.recurrent,self.router].into_iter().all(|r|(0.0..=1.0).contains(&r)){Ok(())}
+        else{Err("component learning rate multipliers must be in [0,1]".into())}
+    }
+    fn at(self,i:usize)->f32{
+        if i<DECODE{self.encoder}
+        else if i<FORECAST{self.decoder}
+        else if i<BASE{self.forecast}
+        else if (KEY..KEY+D).contains(&((i-BASE)%LOCAL)){self.router}
+        else{self.recurrent}
+    }
 }
 
 /// Scratch belongs to one trainer. No activation history lives in a checkpoint.
@@ -31,6 +61,7 @@ pub struct Learner {
     horizon: usize,
     reset_interval: usize,
     forecast_decode: f32,
+    rates: Rates,
     cuts: Vec<bool>,
     steps: Vec<Step>,
     pub(super) grad: Vec<f32>,
@@ -82,6 +113,12 @@ impl Learner {
             return Err("forecast decoder weight must be in [0,1]".into());
         }
         self.forecast_decode = weight;
+        Ok(self)
+    }
+
+    pub fn with_rates(mut self,rates:Rates)->Result<Self>{
+        rates.validate()?;
+        self.rates=rates;
         Ok(self)
     }
 
@@ -199,12 +236,18 @@ impl Learner {
             1.
         };
         let eta = lr * factor / (n as f32).max(norm);
-        for (start, r) in shared().map(|r| (r.start, r)).chain(blocks()) {
-            for (w, d) in net.weights[start..start + r.len()]
-                .iter_mut()
-                .zip(&self.grad[r])
-            {
-                *w = (*w - eta * d).clamp(-8., 8.);
+        if self.rates==Rates::default(){
+            for (start, r) in shared().map(|r| (r.start, r)).chain(blocks()) {
+                for (w, d) in net.weights[start..start + r.len()].iter_mut().zip(&self.grad[r]) {
+                    *w = (*w - eta * d).clamp(-8., 8.);
+                }
+            }
+        }else{
+            for (start,r) in shared().map(|r|(r.start,r)).chain(blocks()){
+                for (i,(w,d)) in net.weights[start..start+r.len()].iter_mut().zip(&self.grad[r]).enumerate(){
+                    let rate=self.rates.at(start+i);
+                    if rate>0.{*w=(*w-eta*rate*d).clamp(-8.,8.);}
+                }
             }
         }
         net.progress(n, surprise);
@@ -389,7 +432,7 @@ impl Learner {
                         (d * (1.25 + 0.15 * t.prior[j]) + de[j]) * (1. - u[j] * u[j]);
                 }
             }
-            if self.cuts[index] || self.credit == Credit::Local {
+            if self.cuts[index] || matches!(self.credit,Credit::Local|Credit::SharedLocal) {
                 next_h = [0.; D];
                 next_prediction = [0.; D];
             }

@@ -3,7 +3,7 @@
 use super::transformer::Transformer;
 use super::*;
 use std::time::Duration;
-use synthera::substrate::{Credit, Frame, State};
+use synthera::substrate::{Credit, Frame, Rates, State};
 const ARMS: [&str; 7] = [
     "adaptive",
     "fixed",
@@ -13,7 +13,7 @@ const ARMS: [&str; 7] = [
     "tf1",
     "tf2",
 ];
-const RULE_ARMS: [&str; 7] = ["adaptive","fixed","reset","forecast","combined","tf1","tf2"];
+const RULE_ARMS: [&str; 9] = ["adaptive","fixed","reset","forecast","combined","shared-local","slow-recurrent","tf1","tf2"];
 const CAPACITY_ARMS: [&str; 7] = ["fixed","fixed16","stored1024","all64","all256","all1024","tf2"];
 const EXPOSURE: usize = 16 * 1024;
 const POOL: usize = 128 * 1024;
@@ -39,6 +39,8 @@ impl Candidate {
             | "fixed16" | "stored1024" | "all64" | "all256" | "all1024" => (Credit::Full, 1),
             "horizon" => (Credit::Full, 4),
             "local" => (Credit::Local, 1),
+            "shared-local" => (Credit::SharedLocal,1),
+            "slow-recurrent" => (Credit::Full,1),
             "selective" => (Credit::Selective, 1),
             "tf1" | "tf2" => {
                 return Ok(Self::Control(Box::new(Transformer::new(
@@ -66,7 +68,8 @@ impl Candidate {
         let s = n.state();
         let learner=Learner::with_policy(credit, horizon)?
             .with_shared_reset(if matches!(arm,"reset"|"combined"){8}else{0})?
-            .with_forecast_decode(if matches!(arm,"forecast"|"combined"){0.25}else{0.})?;
+            .with_forecast_decode(if matches!(arm,"forecast"|"combined"){0.25}else{0.})?
+            .with_rates(if arm=="slow-recurrent"{Rates{recurrent:0.5,..Rates::default()}}else{Rates::default()})?;
         Ok(Self::Fabric(n, learner, s))
     }
     fn train(&mut self, pairs: &Episode, rate: f32) -> Result<usize> {
@@ -303,12 +306,13 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
     let mut updates = 0;
     let mut timed = false;
     let (mut elapsed, mut spent) = (Duration::ZERO, Duration::ZERO);
+    let worker_start=Instant::now();
     let (mut clock, mut c) = (Instant::now(), cpu()?);
     for (i, e) in data.chunks_exact(LEN).enumerate() {
         updates += m.train(&inputs(task, e), rate)?;
         let n = (i + 1) * LEN;
         let current = spent + (cpu()? - c);
-        if current >= Duration::from_secs(5) {
+        if current >= Duration::from_secs(5) || worker_start.elapsed()>=Duration::from_secs(30) {
             return Err("worker time limit".into());
         }
         let budget = !timed && current >= BUDGET;
@@ -345,7 +349,11 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
         clock = Instant::now();
         c = cpu()?;
     }
-    Err("pool exhausted before CPU endpoint".into())
+    // A fast candidate may finish the whole finite corpus before the clock
+    // reaches the requested CPU endpoint. Report that missing endpoint rather
+    // than treating its equal-exposure results as a failed model.
+    eprintln!("warning: {task}/{arm}/{seed} exhausted training pool before CPU endpoint");
+    Ok(())
 }
 
 fn diagnostic_fields(s:&Score)->String{

@@ -9,7 +9,7 @@ mod learning;
 mod tests;
 #[cfg(windows)]
 pub use crate::train::DeviceNetwork;
-pub use learning::{Credit, Learner, Loss};
+pub use learning::{Credit, Learner, Loss, Rates};
 pub const D: usize = 16;
 pub type Frame = [f32; D];
 const M: usize = D * D;
