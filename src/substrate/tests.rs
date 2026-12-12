@@ -315,3 +315,28 @@ fn component_rates_and_shared_local_keep_direct_learning()->Result<()>{
     assert!(Learner::default().with_rates(Rates{router:1.1,..Rates::default()}).is_err());
     Ok(())
 }
+
+#[test]
+fn sparse_session_reset_matches_fresh_state()->Result<()>{
+    let n=Network::new(Config{populations:1024,initial:1024,growth_window:0,..Config::default()})?;
+    let mut reused=n.state();
+    let mut fresh=n.state();
+    for &symbol in b"observe a different sequence"{
+        n.observe(&mut reused,Signal::Symbol(symbol))?;
+    }
+    assert!(!reused.touched.is_empty());
+    assert_eq!(reused.touched.len(),reused.dirty.iter().filter(|&&v|v).count());
+    reused.reset();
+    assert!(reused.touched.is_empty());
+    assert!(reused.dirty.iter().all(|&v|!v));
+    for (a,b) in reused.traces.iter().zip(&fresh.traces){
+        assert_eq!(a.chemical,b.chemical);assert_eq!(a.protein,b.protein);
+    }
+    for &symbol in b"another observation"{
+        n.observe(&mut reused,Signal::Symbol(symbol))?;
+        n.observe(&mut fresh,Signal::Symbol(symbol))?;
+        assert_eq!(n.symbols(&reused),n.symbols(&fresh));
+        assert_eq!(reused.selected(),fresh.selected());
+    }
+    Ok(())
+}

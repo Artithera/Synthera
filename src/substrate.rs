@@ -95,6 +95,8 @@ struct Traces {
 #[derive(Clone)]
 pub struct State {
     traces: Vec<Traces>,
+    dirty:Vec<bool>,
+    touched:Vec<usize>,
     representation: Frame,
     prediction: Frame,
     selected: Option<usize>,
@@ -116,7 +118,14 @@ impl State {
         self.selected = None;
     }
     pub fn reset(&mut self) {
-        self.traces.fill(Traces::default());
+        if self.dirty.is_empty(){
+            self.traces.fill(Traces::default());
+        }else{
+            for g in self.touched.drain(..){
+                self.traces[g]=Traces::default();
+                self.dirty[g]=false;
+            }
+        }
         self.reset_shared();
     }
 }
@@ -148,6 +157,7 @@ struct Step {
     old: Traces,
     new: Traces,
     x: Frame,
+    encoded:Frame,
     error: Frame,
     v: Frame,
     fast: Frame,
@@ -199,6 +209,8 @@ impl Network {
     pub fn state(&self) -> State {
         State {
             traces: vec![Traces::default(); self.config.populations],
+            dirty:if self.config.populations>64{vec![false;self.config.populations]}else{Vec::new()},
+            touched:Vec::new(),
             representation: [0.; D],
             prediction: [0.; D],
             selected: None,
@@ -312,6 +324,10 @@ impl Network {
             [0.; D]
         };
         state.traces[group] = new;
+        if !state.dirty.is_empty()&&!state.dirty[group]{
+            state.dirty[group]=true;
+            state.touched.push(group);
+        }
         state.selected = Some(group);
         state.representation = h;
         state.prediction = forecast;
@@ -322,6 +338,7 @@ impl Network {
             old,
             new,
             x,
+            encoded:u,
             error,
             v,
             fast,

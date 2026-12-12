@@ -307,7 +307,14 @@ impl Learner {
             }
             // Stop the target gradient. A prediction also affects the next
             // residual, whose derivative is carried through this window.
-            let expected = net.encode(target);
+            let encoding=|i:usize|{
+                let target=pairs[i].1;
+                // Reuse the exact encoding already computed by the following
+                // transition if this is a contiguous observation stream.
+                self.steps.get(i+1).filter(|s|s.input==target)
+                    .map_or_else(||net.encode(target),|s|s.encoded)
+            };
+            let expected = encoding(index);
             // Reuse the one step map for a closed latent rollout. The future
             // observations enter only the loss, never routing or state.
             if self.horizon > 1 {
@@ -322,7 +329,7 @@ impl Learner {
                 let mut dz = [0.; D];
                 for i in (1..k).rev() {
                     if (i + 1).is_power_of_two() {
-                        let y = net.encode(pairs[index + i].1);
+                        let y = encoding(index+i);
                         loss.auxiliary_targets += 1;
                         for j in 0..D {
                             dz[j] += 0.5 * net.config.latent_weight * (z[i][j] - y[j]);
@@ -422,7 +429,7 @@ impl Learner {
                 gain * t.gain * (1. - t.gain),
                 &mut dx,
             );
-            let u = net.encode(t.input);
+            let u = t.encoded;
             for j in 0..D {
                 let d = dx[j] * (1. - t.x[j] * t.x[j]);
                 next_h[j] = prior[j] + d * (0.4 + 0.15 * u[j]);

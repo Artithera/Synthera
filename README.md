@@ -53,6 +53,8 @@ The next milestone is demonstrating that SESF's advantages grow with capacity an
 5. Measure long context learning, abstraction, retention and cross domain transfer against tuned Transformer and recurrent controls.
 6. Promote mechanisms only when replicated measurements establish better capability per unit of computation.
 
+The first implementation step in this phase adds rule diagnostics, causal reference predictors, independent population capacity controls, experimental shared memory corruption, forecast supervision and component learning rates. Use the [rule and capacity studies](docs/HORIZONS.md#next-research-phase-rule-learning-shared-credit-and-capacity) to evaluate them; no new candidate has earned promotion.
+
 The [active research roadmap](https://github.com/Artithera/Synthera/issues/9) tracks completed work, open questions, concrete experiments and advancement gates. [AGENTS.md](AGENTS.md) defines the engineering and resource constraints.
 
 ## Work with a shared neural state

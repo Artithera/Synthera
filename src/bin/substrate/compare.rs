@@ -206,7 +206,7 @@ pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
     let out=prepare(args,POOL)?;
     if kind!="original"{reference_report(out,tasks)?;}
     let mut csv = File::create(out.join("comparison.csv"))?;
-    writeln!(csv,"seed,task,arm,rate,endpoint,examples,metric,goal,met,accuracy,wall_ms,cpu_ms,eval_ms,peak_bytes,stored,active,eligible,credit_fraction,rmse2,rmse4,alphabet_mass,conditional_symbol_bits,conditional_symbol_accuracy,after_two_metric,after_two_accuracy,visited,effective_populations")?;
+    writeln!(csv,"seed,task,arm,rate,endpoint,examples,metric,goal,met,accuracy,wall_ms,cpu_ms,eval_ms,peak_bytes,stored,active,eligible,credit_fraction,rmse2,rmse4,alphabet_mass,conditional_symbol_bits,conditional_symbol_accuracy,after_two_metric,after_two_accuracy,visited,effective_populations,seen_replay_metric,seen_replay_accuracy,seen_alphabet_mass,seen_conditional_bits")?;
     let mut tuning = File::create(out.join("calibration.csv"))?;
     writeln!(tuning, "task,arm,rate,metric,wall_ms,cpu_ms")?;
     let start = Instant::now();
@@ -332,6 +332,10 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
         }
         let (stored, active, eligible) = m.counts(task);
         let diagnostic=diagnostic_fields(&s);
+        let replay=m.evaluate(task,&data[n.saturating_sub(VALID)..n])?;
+        let replay_count=n.min(VALID);
+        let replay_field=|v:f64|if replay.alphabet_count==0{String::new()}else{format!("{:.7}",v/replay.alphabet_count as f64)};
+        let seen=format!("{:.7},{:.7},{},{}",metric(&replay,replay_count),replay.accuracy(),replay_field(replay.alphabet_mass),replay_field(replay.alphabet_bits));
         let peak = train::estimated_peak_rss_bytes()
             .map(|p| p.to_string())
             .unwrap_or_default();
@@ -339,7 +343,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
             if !record {
                 continue;
             }
-            println!("{seed},{task},{arm},{rate},{label},{n},{loss:.7},{},{},{:.7},{:.4},{:.4},{eval:.4},{peak},{stored},{active},{eligible},{:.5},{two},{four},{diagnostic}",
+            println!("{seed},{task},{arm},{rate},{label},{n},{loss:.7},{},{},{:.7},{:.4},{:.4},{eval:.4},{peak},{stored},{active},{eligible},{:.5},{two},{four},{diagnostic},{seen}",
                 goal(task),loss<=goal(task),s.accuracy(),ms(elapsed),ms(spent),updates as f64/n as f64);
         }
         timed |= budget;
@@ -429,8 +433,8 @@ fn reference_report(out:&Path,tasks:&[&str])->Result<()> {
                             let total=row.iter().sum::<u32>() as f32;
                             for (x,&n) in p.iter_mut().zip(row){*x=n as f32/total;}
                         }else if name=="uniform16" || (name=="rule_family"&&predicted.is_none()){
-                            p.fill(0.001/256.);
-                            for x in &mut p[b'a' as usize..=b'p' as usize]{*x+=0.999/16.;}
+                            p.fill(0.);
+                            for x in &mut p[b'a' as usize..=b'p' as usize]{*x=1./16.;}
                         }
                         if let Some(x)=predicted{p.fill(0.001/256.);p[x as usize]+=0.999;}
                         s.symbol_at(task,t,b,&p);

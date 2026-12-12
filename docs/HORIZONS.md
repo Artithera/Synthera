@@ -68,3 +68,33 @@ For 16,384 prose bytes, adaptive training averaged 121.6 ms wall and 109.4 ms CP
 The substrate stores 18,960 weights and used 5,360 to 5,488 active weights per ordinary prose step at equal exposure. The controls stored 11,280 and 13,328 and used 6,432 and 8,480 respectively. The counts exclude activation arithmetic and attention over past states. The cost comparison uses process CPU time.
 
 A separate paired run used the original `worker` command with identical 16 KiB data, default adaptive settings and all three seeds. Comparing the previous release with this build, all 12 checkpoint SHA256 hashes matched. Mean training wall milliseconds changed from 65.8 to 50.2 on motion, 65.2 to 52.1 on math, 188.6 to 141.3 on symbols and 191.2 to 141.8 on prose. The new trainer skips unused adapter rows and packs local gradients by visited population. With one population visited out of 1,024 it needs 624 local gradient values instead of 638,976. This reduction concerns gradient storage only. Timings are short local measurements and vary with machine load.
+
+
+## Next research phase: rule learning, shared credit and capacity
+
+The original rule tests use single bit masks in training and unseen combinations at validation. Both symbol systems predict all 256 bytes. A high loss can therefore reflect poor probability mass on the relevant 16 symbols, poor discrimination within that alphabet, or both. The new diagnostic does not mask logits or supply a task label to the model.
+
+The two new bounded studies reuse the existing data preparation, three seeds, 32 observation episodes, 16,384 equal exposure endpoint and 125 ms CPU endpoint. Each worker has a five second training CPU limit and a 30 second cooperative wall limit; the parent checks its 180 second bound between workers. All arms remain opt in.
+
+```bash
+cargo build --release --locked --bin synthera-substrate
+S=./target/release/synthera-substrate.exe
+"$S" rule-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/rule-study-v1
+"$S" capacity-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/capacity-study-v1
+```
+
+Rule study: nine arms on symbols, math and prose (81 runs). Adaptive, fixed two and both Transformers are controls. Reset corrupts only shared representation and prediction every eight lifetime observations during training, leaving local traces and their gradients intact; validation never resets inside an episode. Forecast adds 0.25 times cross entropy through the existing symbol decoder applied to the forecast vector; it uses no extra parameters but costs another symbol projection. Combined enables both. Shared local cuts shared temporal gradients while preserving direct supervision and local population credit. Slow recurrent halves the local recurrent step after joint clipping, leaving other component rates unchanged. No candidate is promoted.
+
+Capacity study: fixed two and fixed sixteen eligible among sixteen stored, two eligible among 1,024 stored, all 64, all 256, all 1,024 eligible, and the two block Transformer control (84 runs across all four tasks). All fabric arms still activate one population per step and use the original 16 dimensional state. The stored1024 arm isolates stored capacity and sparse reset cost from eligibility. Comparing all eligible arms measures routing and learning changes together; it does not isolate representation width or establish scalability against larger Transformers. The Transformer is a fixed small control, not parameter matched at larger capacities.
+
+Additional comparison columns:
+
+* Alphabet mass, conditional symbol bits and conditional symbol accuracy distinguish vocabulary allocation from within-alphabet prediction. They are evaluator diagnostics only; primary loss remains unmasked over 256 classes.
+* After two metric and accuracy exclude the first two observations of each episode, when the unknown rule cannot yet be inferred from a transition.
+* Visited populations and effective populations (exponential of visit entropy) measure actual validation routing.
+* Seen replay metric, accuracy, mass and conditional bits rescore up to 4,096 already trained observations. These are deliberately in-sample diagnostics, never held out scores or model selection criteria.
+* references.csv includes uniform, persistence, fitted bigram (16,384 train observations), and task-specific causal rule-family references. The latter infer the mask or modular increment from two preceding observations; they know the rule family and are not learned general intelligence baselines. For uniform predictions exact accuracy uses a deterministic tie break, not random sampling.
+
+The timed comparison excludes replay scoring, calibration and validation from training measurements. If a candidate exhausts the finite pool before the CPU endpoint, its exposure rows remain valid and the missing CPU endpoint is reported. Never compare unmatched endpoints as equal compute.
+
+Two arithmetic-preserving optimizations reuse the already computed input encoding during reverse credit and for contiguous forecast targets, and reset only visited population traces for networks above 64 populations. They add bounded scratch (16 floats per training trace and dirty flags/visited IDs for large sessions). Checkpoint format and default training objective remain unchanged. Speed and checkpoint parity require new measurements; no current-run performance or compilation result is claimed.

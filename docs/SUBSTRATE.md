@@ -142,3 +142,17 @@ Windows 11, Core i7 7700 and GTX 1070. Each measurement includes 128 independent
 | Language | 17.100 | 2.821 | 0.000000775 | 17.86 |
 
 The largest output index agreed across all 12 checkpoints. For continuous channels that index has no task interpretation, so absolute error is the primary check. VRAM numbers are samples of local process usage, not true peaks. Separate mixed input tests exercise both output heads and resizing across calls.
+
+
+## Configurable stream training
+
+The original stream command remains valid. Optional flags make experiments available on custom streams without changing the model format:
+
+```bash
+"$S" train-stream train.txt validation.txt scaled.synthera --seed 73 --populations 256 --eligible 16 --growth-window 0 --credit-window 128 --lr 0.4
+"$S" train-stream next-train.txt next-valid.txt next.synthera scaled.synthera --credit-window 128 --lr 0.4
+```
+
+New models accept 1 to 1,024 populations, an eligible count within the stored count, a seed and a growth window (zero fixes eligibility). Credit windows accept 1 to 256 observations. Resume inherits architecture from the checkpoint and rejects architecture overrides. Training policies remain external to version 8; use the same flags for exact continuation.
+
+`--credit full|local|shared-local|selective`, `--horizon 1|2|4`, `--reset-shared N` (zero disables), `--forecast-decode W` (zero to one), and component multipliers `--encoder-rate`, `--decoder-rate`, `--forecast-rate`, `--recurrent-rate`, `--router-rate` (zero to one) are experimental. The joint gradient is clipped before component scaling. The reset policy clears shared context before a transition but retains local traces, and detaches shared gradients at the same boundary. Defaults reproduce the original objective. The CLI reports the selected training policy and local update/reset counts. See [HORIZONS.md](HORIZONS.md#next-research-phase-rule-learning-shared-credit-and-capacity) for matched research controls and limitations.
