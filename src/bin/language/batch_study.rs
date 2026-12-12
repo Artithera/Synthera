@@ -11,15 +11,30 @@ struct Arm {
     context: &'static str,
     updates: &'static str,
     rate: &'static str,
+    lr: &'static str,
+    momentum_scale: &'static str,
 }
 const ARMS: [Arm;7] = [
-    Arm { name:"serial", sequences:"1", context:"carry", updates:"128", rate:"none" },
-    Arm { name:"reset4", sequences:"4", context:"reset", updates:"512", rate:"none" },
-    Arm { name:"carry4", sequences:"4", context:"carry", updates:"512", rate:"none" },
-    Arm { name:"carry4-frequent", sequences:"4", context:"carry", updates:"128", rate:"none" },
-    Arm { name:"carry4-sqrt", sequences:"4", context:"carry", updates:"512", rate:"sqrt" },
-    Arm { name:"carry4-linear", sequences:"4", context:"carry", updates:"512", rate:"linear" },
-    Arm { name:"carry2-frequent", sequences:"2", context:"carry", updates:"128", rate:"none" },
+    Arm { name:"serial", sequences:"1", context:"carry", updates:"128", rate:"none", lr:"0.04", momentum_scale:"fixed" },
+    Arm { name:"reset4", sequences:"4", context:"reset", updates:"512", rate:"none", lr:"0.04", momentum_scale:"fixed" },
+    Arm { name:"carry4", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.04", momentum_scale:"fixed" },
+    Arm { name:"carry4-frequent", sequences:"4", context:"carry", updates:"128", rate:"none", lr:"0.04", momentum_scale:"fixed" },
+    Arm { name:"carry4-sqrt", sequences:"4", context:"carry", updates:"512", rate:"sqrt", lr:"0.04", momentum_scale:"fixed" },
+    Arm { name:"carry4-linear", sequences:"4", context:"carry", updates:"512", rate:"linear", lr:"0.04", momentum_scale:"fixed" },
+    Arm { name:"carry2-frequent", sequences:"2", context:"carry", updates:"128", rate:"none", lr:"0.04", momentum_scale:"fixed" },
+];
+// Keep batch size and context fixed to isolate rate and momentum.
+// Includes the serial and frequent update controls from the first pilot.
+const OPTIMIZER_ARMS: [Arm;10] = [
+    ARMS[0], ARMS[3],
+    Arm { name:"lr016-fixed", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.16", momentum_scale:"fixed" },
+    Arm { name:"lr020-fixed", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.20", momentum_scale:"fixed" },
+    Arm { name:"lr024-fixed", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.24", momentum_scale:"fixed" },
+    Arm { name:"lr032-fixed", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.32", momentum_scale:"fixed" },
+    Arm { name:"lr016-bytes", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.16", momentum_scale:"bytes" },
+    Arm { name:"lr020-bytes", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.20", momentum_scale:"bytes" },
+    Arm { name:"lr024-bytes", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.24", momentum_scale:"bytes" },
+    Arm { name:"lr032-bytes", sequences:"4", context:"carry", updates:"512", rate:"none", lr:"0.32", momentum_scale:"bytes" },
 ];
 #[derive(Debug)]
 struct ResultRow {
@@ -61,9 +76,10 @@ fn choose(rows:&[ResultRow])->Option<&ResultRow> {
         .max_by(|a,b|a.efficiency().total_cmp(&b.efficiency()))
 }
 
-pub(super) fn run(args:&[String])->Result<()> {
+pub(super) fn run(args:&[String], optimizer_study: bool)->Result<()> {
+    let arms = if optimizer_study { &OPTIMIZER_ARMS[..] } else { &ARMS[..] };
     if !(args.len()==3 || args.len()==5) {
-        return Err("batch-study TRAIN VALID NEW_DIRECTORY [train_KiB seed]".into());
+        return Err("batch-study|optimizer-study TRAIN VALID NEW_DIRECTORY [train_KiB seed]".into());
     }
     let kib:usize=if args.len()==5 {args[3].parse()?}else{32};
     let seed:u64=if args.len()==5 {args[4].parse()?}else{73};
@@ -73,12 +89,12 @@ pub(super) fn run(args:&[String])->Result<()> {
     if train==valid {return Err("duplicate training and validation paths".into());}
     let out=PathBuf::from(&args[2]);
     fs::create_dir(&out)?;
-    let mut csv=File::create(out.join("batch-study.csv"))?;
-    writeln!(csv,"arm,seed,sequences,context,update_bytes,lr_scale,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,improvement_per_second,effective_lr,total_wall_seconds")?;
+    let mut csv=File::create(out.join(if optimizer_study {"optimizer-study.csv"} else {"batch-study.csv"}))?;
+    writeln!(csv,"arm,seed,sequences,context,update_bytes,lr_scale,base_lr,momentum_scale,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,improvement_per_second,effective_lr,total_wall_seconds")?;
     let exe=env::current_exe()?;
     let mut rows=Vec::new();
     let start=Instant::now();
-    for arm in ARMS {
+    for &arm in arms {
         // Parent limit is cooperative between children; every child also
         // has a short independent language-experiment budget.
         budget(start,300)?;
@@ -91,27 +107,27 @@ pub(super) fn run(args:&[String])->Result<()> {
                 "--credit-window","128","--pathways","electric","--optimizer","sparse-momentum",
                 "--memory","off","--backend","auto","--sequences",arm.sequences,
                 "--sequence-context",arm.context,"--update-bytes",arm.updates,
-                "--lr-scale",arm.rate,"--budget-seconds","35"]).status()?;
+                "--lr-scale",arm.rate,"--lr",arm.lr,"--momentum-scale",arm.momentum_scale,"--budget-seconds","35"]).status()?;
         let total=clock.elapsed().as_secs_f64();
         if !status.success() {
-            writeln!(csv,"{},{seed},{},{},{},{},failed,,,,,,,,{total:.6}",arm.name,arm.sequences,arm.context,arm.updates,arm.rate)?;
+            writeln!(csv,"{},{seed},{},{},{},{},{},{},failed,,,,,,,,{total:.6}",arm.name,arm.sequences,arm.context,arm.updates,arm.rate,arm.lr,arm.momentum_scale)?;
             csv.flush()?;
             continue;
         }
         let row=read_row(&dir,arm.name)?;
-        writeln!(csv,"{},{seed},{},{},{},{},ok,{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{total:.6}",
-            arm.name,arm.sequences,arm.context,arm.updates,arm.rate,row.bytes,row.updates,row.seconds,row.initial,row.loss,row.efficiency(),row.rate)?;
+        writeln!(csv,"{},{seed},{},{},{},{},{},{},ok,{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{total:.6}",
+            arm.name,arm.sequences,arm.context,arm.updates,arm.rate,arm.lr,arm.momentum_scale,row.bytes,row.updates,row.seconds,row.initial,row.loss,row.efficiency(),row.rate)?;
         csv.flush()?;
         rows.push(row);
     }
     let mut report=File::create(out.join("selection.txt"))?;
-    writeln!(report,"seed={seed} train_kib={kib} completed={}/{} quality_tolerance_bpb=0.05",rows.len(),ARMS.len())?;
+    writeln!(report,"seed={seed} train_kib={kib} completed={}/{} quality_tolerance_bpb=0.05",rows.len(),arms.len())?;
     if let Some(best)=choose(&rows) {
-        let arm=ARMS.iter().find(|a|a.name==best.name).expect("known arm");
+        let arm=arms.iter().find(|a|a.name==best.name).expect("known arm");
         writeln!(report,"selected={} validation_bpb={:.6} improvement_per_train_second={:.6}",
             best.name,best.loss,best.efficiency())?;
-        writeln!(report,"--backend auto --sequences {} --sequence-context {} --update-bytes {} --lr-scale {}",
-            arm.sequences,arm.context,arm.updates,arm.rate)?;
+        writeln!(report,"--backend auto --sequences {} --sequence-context {} --update-bytes {} --lr-scale {} --lr {} --momentum-scale {}",
+            arm.sequences,arm.context,arm.updates,arm.rate,arm.lr,arm.momentum_scale)?;
         println!("Batch pilot selected {} (development validation only)",best.name);
     } else {
         writeln!(report,"selected=none reason=no_eligible_improving_candidate")?;

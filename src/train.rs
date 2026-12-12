@@ -213,6 +213,7 @@ struct Workspace {
     groups: Vec<Group>,
     velocity: Vec<f32>,
     sparse_momentum: bool,
+    momentum_decay: Option<f32>,
     group_velocity: Vec<Option<Group>>,
     gpu_adjoints: Option<gpu_head::Batch>,
     independent_sequences: bool,
@@ -470,6 +471,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let norm = norm_sq.sqrt() / window.len() as f64;
     let clip = if norm > 1.0 { (1.0 / norm) as f32 } else { 1.0 };
     let eta = learning_rate * clip / window.len() as f32;
+    let beta = work.momentum_decay.unwrap_or(0.9);
     let mut offset = 0;
     let mut apply = |weights: &mut [f32], grad: Option<&[f32]>| {
         if work.velocity.is_empty() {
@@ -480,7 +482,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             let velocity = &mut work.velocity[offset..offset+weights.len()];
             offset += weights.len();
             for (i, (w, v)) in weights.iter_mut().zip(velocity).enumerate() {
-                *v = 0.9 * *v + eta * grad.map_or(0., |d| d[i]);
+                *v = beta * *v + eta * grad.map_or(0., |d| d[i]);
                 *w -= *v;
             }
         }
@@ -500,7 +502,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 for ((weights, dw), velocity) in model.groups[g].arrays_mut().into_iter()
                     .zip(gradient.arrays_mut()).zip(velocity.arrays_mut()) {
                     for ((w, d), v) in weights.iter_mut().zip(dw.iter_mut()).zip(velocity) {
-                        *v = 0.9 * *v + eta * *d;
+                        *v = beta * *v + eta * *d;
                         *w -= *v;
                         *d = 0.;
                     }
@@ -627,6 +629,9 @@ pub enum SequenceContext { Reset, Carry }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateScale { None, Sqrt, Linear }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MomentumScale { Fixed, Bytes }
+
 /// Credit remains an upper bound on per-stream truncation. update_bytes
 /// optionally sets the total byte budget per optimizer step.
 #[derive(Clone, Copy, Debug)]
@@ -636,14 +641,29 @@ pub struct BatchOptions {
     pub update_bytes: Option<usize>,
     pub rate_scale: RateScale,
     pub reference_bytes: usize,
+    pub momentum_beta: f32,
+    pub momentum_scale: MomentumScale,
 }
 impl Default for BatchOptions {
     fn default() -> Self {
         Self { sequences: 1, context: SequenceContext::Reset, update_bytes: None,
-            rate_scale: RateScale::None, reference_bytes: 128 }
+            rate_scale: RateScale::None, reference_bytes: 128,
+            momentum_beta: 0.9, momentum_scale: MomentumScale::Fixed }
     }
 }
 impl BatchOptions {
+    /// Byte scaling preserves the nominal decay over equal byte exposure.
+    /// For sparse groups this remains event based: idle groups do not advance.
+    pub fn resolve_momentum(&self, batch_bytes: usize) -> Result<f32> {
+        if !self.momentum_beta.is_finite() || !(0.0..1.0).contains(&self.momentum_beta)
+            || self.reference_bytes == 0 || batch_bytes == 0 {
+            return Err("momentum beta must be in [0,1), and byte counts positive".into());
+        }
+        Ok(match self.momentum_scale {
+            MomentumScale::Fixed => self.momentum_beta,
+            MomentumScale::Bytes => self.momentum_beta.powf(batch_bytes as f32 / self.reference_bytes as f32),
+        })
+    }
     pub fn resolve(&self, credit: usize, lr: f32) -> Result<(usize, f32)> {
         if !(1..=8).contains(&self.sequences) || !(1..=4096).contains(&credit)
             || self.reference_bytes == 0 || self.reference_bytes > 4096 {
@@ -662,6 +682,7 @@ impl BatchOptions {
         if !effective.is_finite() || effective <= 0.0 || effective > 1.0 {
             return Err("scaled learning rate must be in (0,1]".into());
         }
+        self.resolve_momentum(total)?;
         Ok((total / self.sequences, effective))
     }
 }
@@ -913,6 +934,7 @@ fn train_observed_impl(
             model.config.groups, model.config.width, model.config.seed, future_word_weight));
         let mut work = Workspace::default();
         work.independent_sequences = sequences > 1;
+        work.momentum_decay = Some(options.resolve_momentum(credit_window * sequences)?);
         if momentum {
             work.sparse_momentum = sparse_momentum;
             let mut count = model.parameter_count();
@@ -1611,5 +1633,21 @@ mod persistent_stream_tests {
         })();
         fs::remove_dir_all(root)?;
         result
+    }
+}
+
+#[cfg(test)]
+mod momentum_scale_tests {
+    use super::*;
+    #[test]
+    fn byte_decay_matches_reference_horizon() -> Result<()> {
+        let mut options = BatchOptions::default();
+        assert_eq!(options.resolve_momentum(512)?, 0.9);
+        options.momentum_scale = MomentumScale::Bytes;
+        assert!((options.resolve_momentum(512)? - 0.6561).abs() < 1e-6);
+        assert!((options.resolve_momentum(32)?.powi(4)-0.9).abs()<1e-6);
+        options.momentum_beta=1.0;
+        assert!(options.resolve_momentum(128).is_err());
+        Ok(())
     }
 }

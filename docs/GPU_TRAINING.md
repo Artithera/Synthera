@@ -76,3 +76,15 @@ cargo build --release --locked --bins
 ```
 
 Seven short local runs, all sparse17m, 32 KiB by default, one epoch, same seed and development validation. Compare serial, reset four, carry four, carry four with frequent updates, sqrt and linear rate scaling, and carry two with frequent updates. Each uses the measured backend selector. Each child has a 35 second cooperative budget; the parent has a 300 second between-run limit. No automatic training workflow or promotion is triggered. Inspect `batch-study.csv` and `selection.txt`. Selection maximizes validation BPB improvement per measured training wall second among candidates within 0.05 BPB of the serial control at identical exposure and initial loss, with a positive gain. This is a practical tolerance, not a confidence interval. Failed arms remain visible and are excluded. The result is a suggested batch configuration for this development workload, not online dynamic batch sizing or evidence of mature capability. Validate with independent seeds and an untouched test corpus before adopting it.
+
+## Optimizer study
+
+The owner's seven-arm 32 KiB pilot (seed 73) recovered most of serial learning with four carried streams, 512 bytes per update, linear rate scaling (effective LR 0.16): validation 4.631205 BPB at 22,144 bytes/s versus serial 4.549121 at 8,854 bytes/s. This exceeded the pilot's 0.05 BPB quality tolerance. Four frequent updates reached 4.572513 at 10,792 bytes/s and two frequent updates reached 4.592905 at 10,763 bytes/s. All had zero correct contextual pairs. The evidence is a single short development run, not a mature scaling result.
+
+`--momentum-beta 0.9` is the unchanged reference. `--momentum-scale fixed|bytes` optionally changes the per-update coefficient to beta^(configured update bytes / reference bytes). At 512 vs 128 bytes, 0.9 becomes 0.6561. This matches nominal decay over equal byte exposure, not identical trajectories; sparse momentum still advances only when the group is touched. The rate and decay are independent, and partial batches use the configured coefficients. Lowering beta can reduce effective update magnitude, so test rather than assume a benefit.
+
+```bash
+./target/release/synthera-language.exe optimizer-study data/train/tinystories-v2.txt data/validation/tinystories-v2.txt experiments/optimizer-study 32 73
+```
+
+Ten short arms: serial and four-stream frequent controls, plus rates 0.16, 0.20, 0.24, 0.32 crossed with fixed and byte-adjusted momentum at 512 bytes/update. Same corpus, seed, architecture, backend auto, held-out development prefix, and quality guard as batch-study. No default changed. See optimizer-study.csv and selection.txt. Confirm selection on fresh seeds and separate test data. The parent budget is cooperative between children; each child has a 35-second cooperative limit. No cloud training.
