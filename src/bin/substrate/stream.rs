@@ -1,7 +1,7 @@
 //! Text interchange at the process boundary. No task or population labels.
 use super::*;
 use std::collections::{HashSet,BTreeMap};
-use synthera::substrate::{Credit,Rates};
+use synthera::substrate::{Architecture,Credit,Fabric,Rates,Trainer,checkpoint_width};
 use std::io::{BufRead, BufReader};
 
 fn read(path: &str) -> Result<Vec<Vec<Signal>>> {
@@ -70,13 +70,25 @@ fn fingerprint(seq: &[Signal]) -> [u8; 32] {
     hash.finalize()
 }
 
-pub(super) fn train_stream(args: &[String]) -> Result<()> {
+pub(super) fn train_stream(args:&[String])->Result<()>{
+    if args.len()<3{return Err("train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...]".into());}
+    let prior=args.get(3).filter(|x|!x.starts_with("--"));
+    let options=&args[if prior.is_some(){4}else{3}..];
+    let width=if let Some(path)=prior{checkpoint_width(Path::new(path))?}else{
+        options.chunks_exact(2).find(|p|p[0]=="--width").map(|p|p[1].parse::<usize>()).transpose()?.unwrap_or(16)
+    };
+    match width{
+        16=>train_width::<16>(args),32=>train_width::<32>(args),64=>train_width::<64>(args),128=>train_width::<128>(args),
+        _=>Err("unsupported width; expected 16, 32, 64 or 128".into())
+    }
+}
+fn train_width<const W:usize>(args: &[String]) -> Result<()> {
     if args.len()<3{return Err("train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...]".into());}
     let mut pos=3;
     let prior=args.get(pos).filter(|s|!s.starts_with("--"));
     if prior.is_some(){pos+=1;}
     let mut flags=BTreeMap::new();
-    let allowed=["--seed","--populations","--eligible","--growth-window","--credit-window","--credit","--horizon","--lr","--reset-shared","--forecast-decode","--encoder-rate","--decoder-rate","--forecast-rate","--recurrent-rate","--router-rate"];
+    let allowed=["--seed","--populations","--eligible","--growth-window","--credit-window","--credit","--horizon","--lr","--reset-shared","--forecast-decode","--encoder-rate","--decoder-rate","--forecast-rate","--recurrent-rate","--router-rate","--width","--relations","--routing","--growth","--smoothing","--forecast-stride"];
     if (args.len()-pos)%2!=0{return Err("expected option/value pairs".into());}
     for pair in args[pos..].chunks_exact(2){
         let key=pair[0].as_str();
@@ -100,10 +112,17 @@ pub(super) fn train_stream(args: &[String]) -> Result<()> {
         recurrent:get("--recurrent-rate","1").parse()?,
         router:get("--router-rate","1").parse()?,
     };
-    if prior.is_some() && ["--seed","--populations","--eligible","--growth-window"].iter().any(|k|flags.contains_key(*k)){
+    let architecture=Architecture{
+        relational:match get("--relations","off"){"on"=>true,"off"=>false,_=>return Err("relations must be on or off".into())},
+        hierarchical:match get("--routing","flat"){"hierarchical"=>true,"flat"=>false,_=>return Err("invalid routing".into())},
+        gradual_growth:match get("--growth","double"){"gradual"=>true,"double"=>false,_=>return Err("invalid growth policy".into())},
+    };
+    if prior.is_some() && ["--seed","--populations","--eligible","--growth-window","--width","--relations","--routing","--growth"].iter().any(|k|flags.contains_key(*k)){
         return Err("resume inherits architecture settings from the checkpoint".into());
     }
-    let mut trainer=Learner::with_policy(credit,horizon)?.with_shared_reset(reset)?.with_forecast_decode(forecast_decode)?.with_rates(rates)?;
+    let smoothing:f32=get("--smoothing","0").parse()?;
+    let stride:usize=get("--forecast-stride","1").parse()?;
+    let mut trainer=Trainer::<W>::with_policy(credit,horizon)?.with_shared_reset(reset)?.with_forecast_decode(forecast_decode)?.with_rates(rates)?.with_smoothing(smoothing)?.with_forecast_stride(stride)?;
     let train = read(&args[0])?;
     let validation = read(&args[1])?;
     let destination = Path::new(&args[2]);
@@ -117,16 +136,17 @@ pub(super) fn train_stream(args: &[String]) -> Result<()> {
         return Err("training and validation episodes overlap".into());
     }
     let mut model = if let Some(path) = prior {
-        Network::load(Path::new(path))?
+        Fabric::<W>::load(Path::new(path))?
     } else {
-        Network::new(Config{
+        Fabric::<W>::with_architecture(Config{
             seed:get("--seed","73").parse()?,
             populations:get("--populations","16").parse()?,
             initial:get("--eligible","2").parse()?,
             growth_window:get("--growth-window","512").parse()?,
             ..Config::default()
-        })?
+        },architecture)?
     };
+    println!("width={W} architecture={:?} smoothing={smoothing} forecast_stride={stride}",model.architecture());
     println!("policy credit={} window={window} horizon={horizon} lr={lr} shared_reset={reset} forecast_decode={forecast_decode} rates={rates:?}",
         get("--credit","full"));
     let mut state = model.state();
@@ -201,7 +221,13 @@ pub(super) fn predict(args: &[String]) -> Result<()> {
     if args.len() != 2 {
         return Err("predict-stream MODEL INPUT".into());
     }
-    let model = Network::load(Path::new(&args[0]))?;
+    match checkpoint_width(Path::new(&args[0]))?{
+        16=>predict_width::<16>(args),32=>predict_width::<32>(args),64=>predict_width::<64>(args),128=>predict_width::<128>(args),
+        _=>Err("unsupported width".into())
+    }
+}
+fn predict_width<const W:usize>(args:&[String])->Result<()>{
+    let model=Fabric::<W>::load(Path::new(&args[0]))?;
     let mut state = model.state();
     for episode in read(&args[1])? {
         state.reset();

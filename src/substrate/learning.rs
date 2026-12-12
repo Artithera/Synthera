@@ -11,6 +11,7 @@ pub struct Loss {
     pub population_updates: usize,
     pub shared_resets: usize,
     pub forecast_symbol_nats: f64,
+    pub forecast_updates:usize,
 }
 
 /// Credit affects training only. All policies use the same causal forward pass.
@@ -61,6 +62,8 @@ pub struct Trainer<const W:usize> {
     horizon: usize,
     reset_interval: usize,
     forecast_decode: f32,
+    forecast_stride:usize,
+    smoothing:f32,
     rates: Rates,
     cuts: Vec<bool>,
     steps: Vec<Step<W>>,
@@ -116,6 +119,18 @@ impl<const W:usize> Trainer<W> {
         Ok(self)
     }
 
+    /// Uniform label smoothing over the full symbol interface. It changes
+    /// training gradients only, not evaluation or the output vocabulary.
+    pub fn with_smoothing(mut self,weight:f32)->Result<Self>{
+        if !(0.0..=0.25).contains(&weight){return Err("smoothing must be in [0,0.25]".into());}
+        self.smoothing=weight;Ok(self)
+    }
+    /// Sample forecast decoder work deterministically by lifetime index.
+    /// Weights are rescaled in expectation; default one scores every symbol.
+    pub fn with_forecast_stride(mut self,stride:usize)->Result<Self>{
+        if !(1..=4).contains(&stride){return Err("forecast stride must be 1..=4".into());}
+        self.forecast_stride=stride;Ok(self)
+    }
     pub fn with_rates(mut self,rates:Rates)->Result<Self>{
         rates.validate()?;
         self.rates=rates;
@@ -259,6 +274,7 @@ impl<const W:usize> Trainer<W> {
         let mut loss = Loss::default();
         let mut next_h = [0.; W];
         let mut next_prediction = [0.; W];
+        let mut next_encoded=[0.;W];
         let w = &net.weights;
         let grad = &mut self.grad;
         for (index, (t, &(_, target))) in self.steps.iter().zip(pairs).enumerate().rev() {
@@ -268,7 +284,10 @@ impl<const W:usize> Trainer<W> {
                     let mut probs = net.distribution(&t.h);
                     loss.symbols += 1;
                     loss.nats -= f64::from(probs[b as usize].max(1e-30)).ln();
-                    probs[b as usize] -= 1.;
+                    if self.smoothing>0.{
+                        for p in &mut probs{*p-=self.smoothing/256.;}
+                        probs[b as usize]-=1.-self.smoothing;
+                    }else{probs[b as usize]-=1.;}
                     for (j, &d) in probs.iter().enumerate() {
                         grad[Layout::<W>::BIAS + j] += d;
                         let i = Layout::<W>::DECODE + j * W;
@@ -277,7 +296,7 @@ impl<const W:usize> Trainer<W> {
                 }
                 Signal::Channels(y) => {
                     loss.vectors += 1;
-                    let pred = project(&w[Layout::<W>::VECTOR..], &t.h);
+                    let pred:Frame=std::array::from_fn(|j|dot(&w[Layout::<W>::VECTOR+j*W..][..W],&t.h).tanh());
                     for j in 0..D {
                         let d = pred[j] - y[j];
                         loss.squared_error += f64::from(d * d) / D as f64;
@@ -293,13 +312,19 @@ impl<const W:usize> Trainer<W> {
                 }
                 Signal::Start => unreachable!(),
             }
-            if self.forecast_decode > 0. {
+            let stride=self.forecast_stride.max(1);
+            let mut hash=net.steps.wrapping_add(index as u64)^net.config.seed;
+            hash=(hash^(hash>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            hash=(hash^(hash>>27)).wrapping_mul(0x94d049bb133111eb);
+            hash^=hash>>31;
+            if self.forecast_decode > 0. && (stride==1||hash%stride as u64==0) {
                 if let Signal::Symbol(b) = target {
+                    loss.forecast_updates+=1;
                     let mut p = net.distribution(&t.forecast);
                     loss.forecast_symbol_nats -= f64::from(p[b as usize].max(1e-30)).ln();
                     p[b as usize] -= 1.;
                     for (j, &d) in p.iter().enumerate() {
-                        let d = d * self.forecast_decode;
+                        let d = d * self.forecast_decode * stride as f32;
                         grad[Layout::<W>::BIAS + j] += d;
                         let i = Layout::<W>::DECODE + j * W;
                         outer(&mut grad[i..], &w[i..], &t.forecast, d, &mut next_prediction);
@@ -373,6 +398,7 @@ impl<const W:usize> Trainer<W> {
                 next_h = [0.; W];
                 next_prediction = [0.; W];
                 self.adj[slot] = Traces::default();
+                next_encoded=[0.;W];
                 continue;
             }
             loss.population_updates += 1;
@@ -443,12 +469,15 @@ impl<const W:usize> Trainer<W> {
                 if let Some(row) = t.input.row() {
                     let direct=d*(1.25+0.15*t.prior[j])+de[j];
                     let extra=if t.related{0.25*d*(1.+t.previous[j])+0.5*prior[j]}else{0.};
-                    grad[row*W+j]+=(direct+extra)*(1.-u[j]*u[j]);
+                    let input_grad=if net.architecture.relational{direct+extra+next_encoded[j]}else{direct};
+                    grad[row*W+j]+=input_grad*(1.-u[j]*u[j]);
                 }
+                next_encoded[j]=if t.related{0.25*d*(u[j]-1.)-0.5*prior[j]}else{0.};
             }
             if self.cuts[index] || matches!(self.credit,Credit::Local|Credit::SharedLocal) {
                 next_h = [0.; W];
                 next_prediction = [0.; W];
+                next_encoded=[0.;W];
             }
             if self.credit == Credit::Local {
                 *adj = Traces::default();
@@ -477,7 +506,7 @@ impl<const W:usize> Fabric<W> {
         }
         // Inherit a trained transformation. Perturb only the competing key
         // so parent and child can specialize on different contexts.
-        let end = if self.architecture.gradual_growth{self.live+(self.live/4).max(1)}else{self.live*2}.min(self.config.populations);
+        let end = (if self.architecture.gradual_growth{self.live+(self.live/4).max(1)}else{self.live*2}).min(self.config.populations);
         let mut rng = Rng::new(self.config.seed ^ self.steps);
         for g in self.live..end {
             let parent = g - self.live;

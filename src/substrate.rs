@@ -17,6 +17,23 @@ pub type Network = Fabric<D>;
 pub type State = FabricState<D>;
 pub type Learner = Trainer<D>;
 
+/// Inspect only the header for CLI dispatch; load still verifies full integrity.
+pub fn checkpoint_width(path:&std::path::Path)->Result<usize>{
+    use std::io::Read;
+    let mut file=std::fs::File::open(path)?;
+    let mut header=[0u8;12];file.read_exact(&mut header)?;
+    let version=u32::from_le_bytes(header[8..12].try_into()?);
+    match (&header[..8],version){
+        (b"SYNTHR08",8)=>Ok(16),
+        (b"SYNTHR09",9)=>{
+            let mut raw=[0u8;4];file.read_exact(&mut raw)?;
+            let w=u32::from_le_bytes(raw) as usize;
+            if matches!(w,16|32|64|128){Ok(w)}else{Err("unsupported checkpoint width".into())}
+        }
+        _=>Err("expected continuous substrate checkpoint".into())
+    }
+}
+
 struct Layout<const W: usize>;
 impl<const W: usize> Layout<W> {
     const M: usize = W * W;
@@ -217,8 +234,9 @@ impl<const W:usize> Fabric<W> {
         if !matches!(W,16|32|64|128){return Err("substrate width must be 16, 32, 64 or 128".into());}
         let mut rng = Rng::new(config.seed);
         let mut weights = vec![0.; local_at::<W>(config.populations)];
+        let scale=if W==16{0.5}else{0.5*(16./W as f32).sqrt()};
         for w in &mut weights {
-            *w = (rng.float() - 0.5) * 0.5;
+            *w = (rng.float() - 0.5) * scale;
         }
         weights[Layout::<W>::BIAS..Layout::<W>::VECTOR].fill(0.);
         for block in weights[Layout::<W>::BASE..].chunks_exact_mut(Layout::<W>::LOCAL) {

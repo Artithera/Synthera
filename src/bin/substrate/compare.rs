@@ -3,7 +3,7 @@
 use super::transformer::Transformer;
 use super::*;
 use std::time::Duration;
-use synthera::substrate::{Credit, Frame, Rates, State};
+use synthera::substrate::{Architecture,Credit,Fabric,FabricState,Frame,Rates,Trainer};
 const ARMS: [&str; 7] = [
     "adaptive",
     "fixed",
@@ -15,6 +15,9 @@ const ARMS: [&str; 7] = [
 ];
 const RULE_ARMS: [&str; 9] = ["adaptive","fixed","reset","forecast","combined","shared-local","slow-recurrent","tf1","tf2"];
 const CAPACITY_ARMS: [&str; 7] = ["fixed","fixed16","stored1024","all64","all256","all1024","tf2"];
+const RELATION_ARMS:[&str;9]=["adaptive","fixed","combined","relational","relation-smooth","relation-forecast","smooth","forecast-sampled","tf2"];
+const WIDTH_ARMS:[&str;5]=["fixed","wide32","wide64","wide128","tf2"];
+const ROUTE_ARMS:[&str;7]=["fixed","all256","all1024","hier256","hier1024","grow-double","grow-gradual"];
 const EXPOSURE: usize = 16 * 1024;
 const POOL: usize = 128 * 1024;
 const BUDGET: Duration = Duration::from_millis(125);
@@ -28,49 +31,108 @@ fn inputs(task: &str, episode: &[u8]) -> Episode {
         (std::mem::replace(&mut x, y), y)
     })
 }
+trait FabricCandidate {
+    fn train(&mut self,pairs:&Episode,rate:f32)->Result<usize>;
+    fn reset(&mut self);
+    fn observe(&mut self,input:Signal)->Result<()>;
+    fn selected(&self)->usize;
+    fn channels(&self)->Frame;
+    fn symbols(&self)->[f32;256];
+    fn rollout(&self,task:&str,data:&[u8])->Result<[String;2]>;
+    fn counts(&self,task:&str)->(usize,usize,usize);
+    fn width(&self)->usize;
+    fn keys(&self)->usize;
+}
+struct Run<const W:usize>{net:Fabric<W>,learner:Trainer<W>,state:FabricState<W>}
+impl<const W:usize> FabricCandidate for Run<W>{
+    fn train(&mut self,pairs:&Episode,rate:f32)->Result<usize>{
+        self.state.reset();
+        Ok(self.learner.train(&mut self.net,&mut self.state,pairs,rate)?.population_updates)
+    }
+    fn reset(&mut self){self.state.reset();}
+    fn observe(&mut self,input:Signal)->Result<()>{self.net.observe(&mut self.state,input)}
+    fn selected(&self)->usize{self.state.selected().unwrap()}
+    fn channels(&self)->Frame{self.net.channels(&self.state)}
+    fn symbols(&self)->[f32;256]{self.net.symbols(&self.state)}
+    fn width(&self)->usize{W}
+    fn keys(&self)->usize{self.net.routing_keys()}
+    fn counts(&self,task:&str)->(usize,usize,usize){
+        let head=if continuous(task){D*W}else{W+256*(W+1)};
+        (self.net.parameter_count(),2*W*W+7*W+(self.net.routing_keys()-1)*W+W*W+head,self.net.eligible())
+    }
+    fn rollout(&self,task:&str,data:&[u8])->Result<[String;2]>{
+        let mut fields=[String::new(),String::new()];
+        if !continuous(task){return Ok(fields);}
+        let mut state=self.net.state();
+        let mut errors=[0f64;2];
+        for episode in data.chunks_exact(LEN){
+            state.reset();
+            let pairs=inputs(task,episode);
+            for(i,&(x,_))in pairs.iter().enumerate(){
+                self.net.observe(&mut state,x)?;
+                for(j,k)in [2,4].into_iter().enumerate(){
+                    if let Some((_,Signal::Channels(y)))=pairs.get(i+k-1){
+                        let p=self.net.predict_latent(&state,k)?;
+                        errors[j]+=0.5*f64::from((p[0]-y[0]).powi(2)+(p[1]-y[1]).powi(2));
+                    }
+                }
+            }
+        }
+        for(j,k)in [2,4].into_iter().enumerate(){
+            let count=(data.len()/LEN)*(LEN+1-k);
+            fields[j]=format!("{:.7}",(errors[j]/count as f64).sqrt());
+        }
+        Ok(fields)
+    }
+}
+fn fabric<const W:usize>(arm:&str,config:Config,architecture:Architecture,credit:Credit,horizon:usize)->Result<Candidate>{
+    let net=Fabric::<W>::with_architecture(config,architecture)?;
+    let state=net.state();
+    let learner=Trainer::<W>::with_policy(credit,horizon)?
+        .with_shared_reset(if matches!(arm,"reset"|"combined"){8}else{0})?
+        .with_forecast_decode(if matches!(arm,"forecast"|"combined"|"relation-forecast"|"forecast-sampled"){0.25}else{0.})?
+        .with_forecast_stride(if matches!(arm,"relation-forecast"|"forecast-sampled"){2}else{1})?
+        .with_smoothing(if matches!(arm,"smooth"|"relation-smooth"){0.05}else{0.})?
+        .with_rates(if arm=="slow-recurrent"{Rates{recurrent:0.5,..Rates::default()}}else{Rates::default()})?;
+    Ok(Candidate::Fabric(Box::new(Run{net,learner,state})))
+}
 enum Candidate {
-    Fabric(Network, Learner, State),
+    Fabric(Box<dyn FabricCandidate>),
     Control(Box<Transformer>),
 }
 impl Candidate {
-    fn new(arm: &str, seed: u64) -> Result<Self> {
-        let (credit, horizon) = match arm {
-            "adaptive" | "fixed" | "reset" | "forecast" | "combined"
-            | "fixed16" | "stored1024" | "all64" | "all256" | "all1024" => (Credit::Full, 1),
-            "horizon" => (Credit::Full, 4),
-            "local" => (Credit::Local, 1),
-            "shared-local" => (Credit::SharedLocal,1),
-            "slow-recurrent" => (Credit::Full,1),
-            "selective" => (Credit::Selective, 1),
-            "tf1" | "tf2" => {
-                return Ok(Self::Control(Box::new(Transformer::new(
-                    seed,
-                    if arm == "tf1" { 1 } else { 2 },
-                ))))
-            }
-            _ => return Err("unknown comparison".into()),
+    fn new(arm:&str,seed:u64)->Result<Self>{
+        let (credit,horizon)=match arm{
+            "tf1"|"tf2"=>return Ok(Self::Control(Box::new(Transformer::new(seed,if arm=="tf1"{1}else{2})))),
+            "horizon"=>(Credit::Full,4),
+            "local"=>(Credit::Local,1),
+            "shared-local"=>(Credit::SharedLocal,1),
+            "selective"=>(Credit::Selective,1),
+            _=>(Credit::Full,1),
         };
-        let mut config = Config {
-            seed,
-            ..Config::default()
+        let mut config=Config{seed,..Config::default()};
+        let architecture=Architecture{
+            relational:matches!(arm,"relational"|"relation-smooth"|"relation-forecast"),
+            hierarchical:matches!(arm,"hier256"|"hier1024"|"grow-double"|"grow-gradual"),
+            gradual_growth:arm=="grow-gradual",
         };
-        match arm {
-            "fixed" => config.growth_window=0,
-            "fixed16" => {config.initial=16;config.growth_window=0;},
-            "stored1024" => {config.populations=1024;config.growth_window=0;},
-            "all64"|"all256"|"all1024" => {
-                config.populations=match arm {"all64"=>64,"all256"=>256,_=>1024};
+        match arm{
+            "fixed"|"wide32"|"wide64"|"wide128" => config.growth_window=0,
+            "fixed16"=>{config.initial=16;config.growth_window=0;}
+            "stored1024"=>{config.populations=1024;config.growth_window=0;}
+            "all64"|"all256"|"all1024"|"hier256"|"hier1024"=>{
+                config.populations=match arm{"all64"=>64,"all256"|"hier256"=>256,_=>1024};
                 config.initial=config.populations;config.growth_window=0;
             }
+            "grow-double"|"grow-gradual"=>{config.populations=256;config.growth_window=2048;}
             _=>{}
         }
-        let n = Network::new(config)?;
-        let s = n.state();
-        let learner=Learner::with_policy(credit, horizon)?
-            .with_shared_reset(if matches!(arm,"reset"|"combined"){8}else{0})?
-            .with_forecast_decode(if matches!(arm,"forecast"|"combined"){0.25}else{0.})?
-            .with_rates(if arm=="slow-recurrent"{Rates{recurrent:0.5,..Rates::default()}}else{Rates::default()})?;
-        Ok(Self::Fabric(n, learner, s))
+        match arm{
+            "wide32"=>fabric::<32>(arm,config,architecture,credit,horizon),
+            "wide64"=>fabric::<64>(arm,config,architecture,credit,horizon),
+            "wide128"=>fabric::<128>(arm,config,architecture,credit,horizon),
+            _=>fabric::<16>(arm,config,architecture,credit,horizon),
+        }
     }
     fn train(&mut self, pairs: &Episode, rate: f32) -> Result<usize> {
         match self {
@@ -78,28 +140,23 @@ impl Candidate {
                 m.train(pairs, rate)?;
                 Ok(LEN)
             }
-            Self::Fabric(n, l, s) => {
-                s.reset();
-                Ok(l.train(n, s, pairs, rate)?.population_updates)
-            }
+            Self::Fabric(m)=>m.train(pairs,rate),
         }
     }
     fn evaluate(&mut self, task: &str, data: &[u8]) -> Result<Score> {
         let mut score = Score::default();
         for episode in data.chunks_exact(LEN) {
-            if let Self::Fabric(_, _, state) = self {
-                state.reset();
-            }
+            if let Self::Fabric(m)=self{m.reset();}
             let mut x = Signal::Start;
             for (t, &b) in episode.iter().enumerate() {
                 let y = sensor(task, b);
                 match self {
-                    Self::Fabric(n, _, s) => {
-                        n.observe(s, x)?;
-                        score.visit(s.selected().unwrap());
-                        match y {
-                            Signal::Channels(f) => vector(&mut score, n.channels(s), f, b,t),
-                            _ => score.symbol_at(task,t,b, &n.symbols(s)),
+                    Self::Fabric(m)=>{
+                        m.observe(x)?;
+                        score.visit(m.selected());
+                        match y{
+                            Signal::Channels(f)=>vector(&mut score,m.channels(),f,b,t),
+                            _=>score.symbol_at(task,t,b,&m.symbols()),
                         }
                     }
                     Self::Control(m) => {
@@ -115,35 +172,11 @@ impl Candidate {
         }
         Ok(score)
     }
-    // Separate from timed inference. Encoded symbol coordinates vary between
-    // trained networks, so compare rollouts only on physical sensor channels.
-    fn rollout(&self, task: &str, data: &[u8]) -> Result<[String; 2]> {
-        let mut fields = [String::new(), String::new()];
-        if let Self::Fabric(n, _, _) = self {
-            if continuous(task) {
-                let mut state = n.state();
-                let mut errors = [0f64; 2];
-                for episode in data.chunks_exact(LEN) {
-                    state.reset();
-                    let pairs = inputs(task, episode);
-                    for (i, &(x, _)) in pairs.iter().enumerate() {
-                        n.observe(&mut state, x)?;
-                        for (j, k) in [2, 4].into_iter().enumerate() {
-                            if let Some((_, Signal::Channels(y))) = pairs.get(i + k - 1) {
-                                let p = n.predict_latent(&state, k)?;
-                                errors[j] +=
-                                    0.5 * f64::from((p[0] - y[0]).powi(2) + (p[1] - y[1]).powi(2));
-                            }
-                        }
-                    }
-                }
-                for (j, k) in [2, 4].into_iter().enumerate() {
-                    let count = (data.len() / LEN) * (LEN + 1 - k);
-                    fields[j] = format!("{:.7}", (errors[j] / count as f64).sqrt());
-                }
-            }
-        }
-        Ok(fields)
+    fn rollout(&self,task:&str,data:&[u8])->Result<[String;2]>{
+        match self{Self::Fabric(m)=>m.rollout(task,data),_=>Ok([String::new(),String::new()])}
+    }
+    fn width_keys(&self)->(usize,usize){
+        match self{Self::Fabric(m)=>(m.width(),m.keys()),_=>(D,0)}
     }
     fn counts(&self, task: &str) -> (usize, usize, usize) {
         let head = if continuous(task) {
@@ -156,11 +189,7 @@ impl Candidate {
                 let common = (257 + LEN + 256 + 16 + D) * D;
                 (m.parameters(), m.parameters() - common + D + head, 0)
             }
-            Self::Fabric(n, _, _) => (
-                n.parameter_count(),
-                624 + (n.eligible() - 1) * D + D * D + head,
-                n.eligible(),
-            ),
+            Self::Fabric(m)=>m.counts(task),
         }
     }
 }
@@ -200,13 +229,16 @@ pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
         "original"=>(&ARMS,&TASKS),
         "rules"=>(&RULE_ARMS,&["symbols","math","language"]),
         "capacity"=>(&CAPACITY_ARMS,&TASKS),
+        "relation"=>(&RELATION_ARMS,&TASKS),
+        "width"=>(&WIDTH_ARMS,&TASKS),
+        "routing"=>(&ROUTE_ARMS,&TASKS),
         _=>return Err("invalid study kind".into()),
     };
     cpu()?;
     let out=prepare(args,POOL)?;
     if kind!="original"{reference_report(out,tasks)?;}
     let mut csv = File::create(out.join("comparison.csv"))?;
-    writeln!(csv,"seed,task,arm,rate,endpoint,examples,metric,goal,met,accuracy,wall_ms,cpu_ms,eval_ms,peak_bytes,stored,active,eligible,credit_fraction,rmse2,rmse4,alphabet_mass,conditional_symbol_bits,conditional_symbol_accuracy,after_two_metric,after_two_accuracy,visited,effective_populations,seen_replay_metric,seen_replay_accuracy,seen_alphabet_mass,seen_conditional_bits")?;
+    writeln!(csv,"seed,task,arm,rate,endpoint,examples,metric,goal,met,accuracy,wall_ms,cpu_ms,eval_ms,peak_bytes,stored,active,eligible,credit_fraction,rmse2,rmse4,alphabet_mass,conditional_symbol_bits,conditional_symbol_accuracy,after_two_metric,after_two_accuracy,visited,effective_populations,seen_replay_metric,seen_replay_accuracy,seen_alphabet_mass,seen_conditional_bits,width,routing_key_upper_bound")?;
     let mut tuning = File::create(out.join("calibration.csv"))?;
     writeln!(tuning, "task,arm,rate,metric,wall_ms,cpu_ms")?;
     let start = Instant::now();
@@ -285,7 +317,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
     let seed = args[3].parse()?;
     let rate = args[4].parse()?;
     if !TASKS.contains(&task)
-        || !(ARMS.contains(&arm)||RULE_ARMS.contains(&arm)||CAPACITY_ARMS.contains(&arm))
+        || !(ARMS.contains(&arm)||RULE_ARMS.contains(&arm)||CAPACITY_ARMS.contains(&arm)||RELATION_ARMS.contains(&arm)||WIDTH_ARMS.contains(&arm)||ROUTE_ARMS.contains(&arm))
         || !SEEDS.contains(&seed)
         || !GRID.contains(&rate)
     {
@@ -331,6 +363,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
             return Err("nonfinite validation score".into());
         }
         let (stored, active, eligible) = m.counts(task);
+        let (width,keys)=m.width_keys();
         let diagnostic=diagnostic_fields(&s);
         let replay=m.evaluate(task,&data[n.saturating_sub(VALID)..n])?;
         let replay_count=n.min(VALID);
@@ -343,7 +376,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
             if !record {
                 continue;
             }
-            println!("{seed},{task},{arm},{rate},{label},{n},{loss:.7},{},{},{:.7},{:.4},{:.4},{eval:.4},{peak},{stored},{active},{eligible},{:.5},{two},{four},{diagnostic},{seen}",
+            println!("{seed},{task},{arm},{rate},{label},{n},{loss:.7},{},{},{:.7},{:.4},{:.4},{eval:.4},{peak},{stored},{active},{eligible},{:.5},{two},{four},{diagnostic},{seen},{width},{keys}",
                 goal(task),loss<=goal(task),s.accuracy(),ms(elapsed),ms(spent),updates as f64/n as f64);
         }
         timed |= budget;

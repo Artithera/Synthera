@@ -537,6 +537,9 @@ fn run() -> Result<()> {
         Some("compare") => compare::study(&args[1..]),
         Some("rule-study") => compare::study_variant(&args[1..],"rules"),
         Some("capacity-study") => compare::study_variant(&args[1..],"capacity"),
+        Some("relational-study")=>compare::study_variant(&args[1..],"relation"),
+        Some("width-study")=>compare::study_variant(&args[1..],"width"),
+        Some("routing-study")=>compare::study_variant(&args[1..],"routing"),
         Some("compare-worker") => compare::worker(&args[1..]),
         Some("study") => study(&args[1..],false),
         Some("budget") => study(&args[1..],true),
@@ -568,7 +571,7 @@ fn run() -> Result<()> {
             println!("{:?}", String::from_utf8_lossy(&result));
             Ok(())
         }
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study TRAIN VALID NEW_DIRECTORY, generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study TRAIN VALID NEW_DIRECTORY, generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {
