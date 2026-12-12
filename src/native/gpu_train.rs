@@ -108,6 +108,8 @@ pub(crate) struct Kernel {
     staging: Com,
     view: Com,
     capacity: usize,
+    pending: usize,
+    peak_local: Option<u64>,
 }
 impl Kernel {
     pub fn new() -> Result<Self> {
@@ -132,7 +134,7 @@ impl Kernel {
                 device.0, addr, len, null_mut(), &mut shader.0), "GPU training compute shader")?;
         }
         Ok(Self { device, context, shader, storage: Com::default(), staging: Com::default(),
-            view: Com::default(), capacity: 0 })
+            view: Com::default(), capacity: 0, pending: 0, peak_local: None })
     }
 
     fn reserve(&mut self, items: usize) -> Result<()> {
@@ -151,11 +153,12 @@ impl Kernel {
                 self.device.0, a.0, null_mut(), &mut view.0), "GPU training view")?;
         }
         self.view = view; self.storage = a; self.staging = b; self.capacity = capacity;
+        self.sample_local();
         Ok(())
     }
 
-    pub fn run(&mut self, data: &mut [f32], groups: usize, records: usize, width: usize, inputs: usize) -> Result<()> {
-        if inputs == 0 || inputs >= data.len() || groups == 0 || groups > 256 ||
+    pub fn submit(&mut self, data: &[f32], groups: usize, records: usize, width: usize, inputs: usize) -> Result<()> {
+        if self.pending != 0 || inputs == 0 || inputs >= data.len() || groups == 0 || groups > 256 ||
             records == 0 || records > 512 || width == 0 || width > 512 {
             return Err("invalid GPU training dispatch".into());
         }
@@ -180,13 +183,49 @@ impl Kernel {
             // Copy only the output range to staging offset zero.
             method!(self.context,46,(Raw,u32,u32,u32,u32,Raw,u32,*const Region)->())(
                 self.context.0, self.staging.0, 0, 0, 0, 0, self.storage.0, 0, &output);
+        }
+        self.pending = data.len()-inputs;
+        Ok(())
+    }
+
+    pub fn finish(&mut self, output: &mut [f32]) -> Result<()> {
+        if self.pending == 0 || output.len() != self.pending {
+            return Err("invalid pending GPU training readback".into());
+        }
+        self.pending = 0;
+        unsafe {
             let mut mapped = Data { data: null_mut(), row: 0, depth: 0 };
             check(method!(self.context,14,(Raw,u32,u32,u32,*mut Data)->Status)(
                 self.context.0, self.staging.0, 0, 1, 0, &mut mapped), "GPU training map")?;
-            let output_len = data.len()-inputs;
-            data[inputs..].copy_from_slice(std::slice::from_raw_parts(mapped.data.cast::<f32>(), output_len));
+            output.copy_from_slice(std::slice::from_raw_parts(mapped.data.cast::<f32>(), output.len()));
             method!(self.context,15,(Raw,u32)->())(self.context.0, self.staging.0, 0);
         }
         Ok(())
     }
+
+    // Sample at buffer growth and at shutdown, not every optimizer window.
+    fn sample_local(&mut self) {
+        self.peak_local = self.peak_local.max(unsafe { local_bytes(&self.device) });
+    }
+}
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.sample_local();
+        eprintln!("GPU local process memory (sampled maximum, bytes): {:?}", self.peak_local);
+    }
+}
+
+// Same adapter query and SDK interface IDs as the existing projection example.
+unsafe fn local_bytes(device: &Com) -> Option<u64> {
+    let dxgi = [0x54ec77fau32, 0x44e61377, 0xfd88328c, 0x4cc8445f];
+    let iid3 = [0x645967a4u32, 0x43101392, 0x538098a7, 0xfd933ece];
+    let (mut d, mut a, mut a3) = (Com::default(), Com::default(), Com::default());
+    if method!(device,0,(*const u32,*mut Raw)->Status)(device.0, dxgi.as_ptr(), &mut d.0) < 0
+        || method!(d,7,(*mut Raw)->Status)(d.0, &mut a.0) < 0
+        || method!(a,0,(*const u32,*mut Raw)->Status)(a.0, iid3.as_ptr(), &mut a3.0) < 0 {
+        return None;
+    }
+    let mut info = [0u64; 4];
+    let status = method!(a3,14,(u32,u32,*mut u64)->Status)(a3.0, 0, 0, info.as_mut_ptr());
+    (status >= 0).then_some(info[1])
 }

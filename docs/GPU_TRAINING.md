@@ -50,3 +50,5 @@ done
 ```
 
 Use a fresh output directory. Compare identical sequence counts; the larger batch changes learning, not only throughput. Full GPU resident forward, optimizer, recurrent BPTT, asynchronous execution across independent optimizer windows and peak VRAM reporting remain future work. No GPU speedup is claimed without hardware measurements.
+
+Dispatch and output copy are queued before CPU bias reduction and active gradient pool preparation; mapping then waits only when the GPU results are needed. This is limited asynchronous overlap within a single window, not overlapping optimizer windows or fully asynchronous training. The backend prints the maximum of local process memory samples obtained at allocation growth and shutdown (DXGI Adapter3 if available); this is not true peak VRAM. Resident model weights and optimizer state, GPU forward prediction and recurrent backpropagation still require a different end to end device architecture.

@@ -216,6 +216,7 @@ struct Workspace {
     group_velocity: Vec<Option<Group>>,
     gpu_adjoints: Option<gpu_head::Batch>,
     independent_sequences: bool,
+    prepared_bias: Option<[f32; VOCAB]>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -241,7 +242,8 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
 
     let mut gg: Vec<Option<Group>> = vec![None; cfg.groups];
     let mut gr = vec![0.0f32; model.router.len()];
-    let mut gb = [0.0f32; VOCAB];
+    let prepared_bias = work.prepared_bias.take();
+    let mut gb = prepared_bias.unwrap_or([0.0f32; VOCAB]);
     let mut dv = vec![0.0f32; units];
     let mut dc = vec![0.0f32; units];
     let mut dp = vec![0.0f32; units];
@@ -277,7 +279,9 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             error[step.target as usize] -= 1.0;
             error
         };
-        for (g, delta) in gb.iter_mut().zip(dlogits) { *g += delta; }
+        if prepared_bias.is_none() {
+            for (g, delta) in gb.iter_mut().zip(dlogits) { *g += delta; }
+        }
         let features = if let Some(path) = &mut pathways {
             path.begin(&model.fabric, step, &mut dbus, detach);
             crate::model::fabric::compress(&step.old_bus)
@@ -642,7 +646,24 @@ impl HeadBackend {
         let start = Instant::now();
         let mut gpu = self.selected.unwrap_or(self.windows % 2 == 1);
         if gpu {
-            let result = gpu_head::Batch::compute(self.kernel.as_mut().expect("GPU selected without kernel"), model, window);
+            let kernel = self.kernel.as_mut().expect("GPU selected without kernel");
+            let result = gpu_head::Batch::submit(kernel, model, window).and_then(|mut batch| {
+                // Queue the dispatch/readback first, then do independent CPU
+                // reduction and gradient pool allocation while the device runs.
+                let mut bias = [0.0f32; VOCAB];
+                let mut touched = vec![false; model.config.groups];
+                for step in window.iter().rev() {
+                    let mut error = step.probabilities;
+                    error[step.target as usize] -= 1.0;
+                    for (g, delta) in bias.iter_mut().zip(error) { *g += delta; }
+                    for cell in &step.cells { touched[cell.index] = true; }
+                }
+                let count = touched.iter().filter(|&&x| x).count();
+                work.groups.resize_with(count.max(work.groups.len()), || Group::zero(model.config.width));
+                batch.finish(kernel)?;
+                work.prepared_bias = Some(bias);
+                Ok(batch)
+            });
             match result {
                 Ok(batch) => work.gpu_adjoints = Some(batch),
                 Err(error) if self.mode == TrainingBackend::Auto => {

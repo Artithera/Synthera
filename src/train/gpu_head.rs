@@ -11,7 +11,10 @@ pub(super) struct Kernel;
 #[cfg(not(windows))]
 impl Kernel {
     pub fn new() -> Result<Self> { Err("GPU training requires Windows Direct3D 11".into()) }
-    fn run(&mut self, _: &mut [f32], _: usize, _: usize, _: usize, _: usize) -> Result<()> {
+    fn submit(&mut self, _: &[f32], _: usize, _: usize, _: usize, _: usize) -> Result<()> {
+        Err("GPU training requires Windows Direct3D 11".into())
+    }
+    fn finish(&mut self, _: &mut [f32]) -> Result<()> {
         Err("GPU training requires Windows Direct3D 11".into())
     }
 }
@@ -24,6 +27,7 @@ pub(super) struct Batch {
     heads: Vec<Option<usize>>,
     states: Vec<Vec<usize>>,
     width: usize,
+    inputs: usize,
 }
 
 impl Batch {
@@ -83,14 +87,26 @@ impl Batch {
         for h in heads.iter_mut().flatten() { *h += input_floats; }
         for offset in states.iter_mut().flatten() { *offset += input_floats; }
         data.resize(input_floats + output_floats, 0.0);
-        Ok((Self { data, heads, states, width }, groups, max_records, input_floats))
+        Ok((Self { data, heads, states, width, inputs: input_floats }, groups, max_records, input_floats))
     }
 
-    pub(super) fn compute(kernel: &mut Kernel, model: &Model, window: &[Trace]) -> Result<Self> {
-        let (mut batch, groups, records, input_floats) = Self::pack(model, window)?;
+    pub(super) fn submit(kernel: &mut Kernel, model: &Model, window: &[Trace]) -> Result<Self> {
+        let (batch, groups, records, inputs) = Self::pack(model, window)?;
         if groups == 0 { return Err("empty GPU adjoint batch".into()); }
-        kernel.run(&mut batch.data, groups, records, model.config.width, input_floats)?;
-        if batch.data[input_floats..].iter().any(|x| !x.is_finite()) { return Err("nonfinite GPU adjoints".into()); }
+        kernel.submit(&batch.data, groups, records, model.config.width, inputs)?;
+        Ok(batch)
+    }
+
+    pub(super) fn finish(&mut self, kernel: &mut Kernel) -> Result<()> {
+        kernel.finish(&mut self.data[self.inputs..])?;
+        if self.data[self.inputs..].iter().any(|x| !x.is_finite()) { return Err("nonfinite GPU adjoints".into()); }
+        Ok(())
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn compute(kernel: &mut Kernel, model: &Model, window: &[Trace]) -> Result<Self> {
+        let mut batch = Self::submit(kernel, model, window)?;
+        batch.finish(kernel)?;
         Ok(batch)
     }
 
