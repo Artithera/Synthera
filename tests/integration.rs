@@ -58,8 +58,8 @@ fn v6_combined_pathways_momentum_resume_and_lazy_equivalence() {
     let mut bytes=fs::read(&path).unwrap();
     bytes[48]=255;
     fs::write(root.join("conflict.synthera"),&bytes).unwrap();
-    assert!(Model::load(&root.join("conflict.synthera")).err().unwrap().to_string().contains("choose electric or consolidate"));
-    bytes[49] |= 2; // Unknown flag above the retrieval bit.
+    assert!(Model::load(&root.join("conflict.synthera")).err().unwrap().to_string().contains("choose electric, consolidate or trace"));
+    bytes[49] |= 4; // Unknown flag above retrieval and trace readout.
     fs::write(root.join("invalid.synthera"),bytes).unwrap();
     assert!(Model::load(&root.join("invalid.synthera")).err().unwrap().to_string().contains("invalid SESF"));
     fs::remove_dir_all(root).unwrap();
@@ -376,5 +376,43 @@ fn distinct_routing_interval_survives_save_load_and_resume() {
     assert_eq!(continuation.routing_interval(), 1);
     assert_eq!(continuation.config.chunk, 8);
     assert!(continuation.trained_bytes > 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn direct_trace_checkpoint_and_temporal_initialization() {
+    use synthera::model::OnlineUpdate;
+    let root = workspace("direct-trace");
+    let corpus = root.join("train.txt");
+    let path = root.join("trace.synthera");
+    fs::write(&corpus, b"One bird flew east. Another bird flew west. ".repeat(8)).unwrap();
+    let mut model = Model::new(small_config()).unwrap();
+    model.initialize_temporal_bands().unwrap();
+    model.enable_pathways("trace").unwrap();
+    model.set_routing_interval(1).unwrap();
+    assert!(!model.has_memory());
+    assert_eq!(model.parameter_count(), small_config().parameter_count() + 16);
+    train(&mut model, &corpus, 1, 0.04).unwrap();
+    assert!(model.initialize_temporal_bands().is_err());
+    model.save(&path).unwrap();
+    let mut restored = Model::load(&path).unwrap();
+    let mut lazy = LazyModel::load(&path, 2).unwrap();
+    assert_eq!(restored.pathways(), "trace");
+    assert_eq!(lazy.checkpoint_version(), 6);
+    let (mut a, mut b, mut c) = (model.session(), restored.session(), lazy.session());
+    let mut input = START;
+    for byte in fs::read(&corpus).unwrap() {
+        let p = model.predict(&mut a, input);
+        assert_eq!(p, restored.predict(&mut b, input));
+        assert_eq!(p, lazy.predict(&mut c, input).unwrap());
+        assert!(lazy.resident_groups() <= 2);
+        for state in [&mut a, &mut b, &mut c] { state.observe(&p, byte); }
+        input = u16::from(byte);
+    }
+    assert_eq!(a.retrieval_count(), 0);
+    let mut state = restored.session();
+    assert!(restored.adapt_step(&mut state, START, b'a', 0.01).is_err());
+    restored.adapt_step_with_update(&mut state, START, b'a', 0.01, OnlineUpdate::ReadoutOnly).unwrap();
+    drop(lazy);
     fs::remove_dir_all(root).unwrap();
 }
