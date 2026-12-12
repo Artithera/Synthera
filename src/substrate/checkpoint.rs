@@ -62,7 +62,7 @@ impl<const W:usize> Fabric<W> {
         {
             return Err("invalid development state".into());
         }
-        let mut model = Self::with_architecture(config,architecture)?;
+        let mut model = Self::allocate(config,architecture)?;
         if size != (if version==8{80}else{88}) + 4 * model.weights.len() as u64 {
             return Err("invalid substrate checkpoint length".into());
         }

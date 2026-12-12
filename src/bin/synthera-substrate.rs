@@ -24,6 +24,8 @@ mod transformer;
 mod worlds;
 #[path = "substrate/transfer.rs"]
 mod transfer;
+#[path = "substrate/scale.rs"]
+mod scale;
 #[cfg(windows)]
 #[path = "substrate/readout.rs"]
 mod readout;
@@ -546,6 +548,7 @@ fn run() -> Result<()> {
         Some("width-study")=>compare::study_variant(&args[1..],"width"),
         Some("routing-study")=>compare::study_variant(&args[1..],"routing"),
         Some("transfer-study")=>transfer::study(&args[1..]),
+        Some("scale-check")=>scale::check(&args[1..]),
         #[cfg(windows)]
         Some("readout-study")=>readout::study(&args[1..]),
         Some("compare-worker") => compare::worker(&args[1..]),
@@ -558,7 +561,7 @@ fn run() -> Result<()> {
         Some("worker") => worker(&args[1..],false),
         Some("budget-worker") => worker(&args[1..],true),
         Some("generate") if args.len()==3=>stream::generate(&args[1],&args[2]),
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study TRAIN VALID NEW_DIRECTORY, transfer-study NEW_DIRECTORY, generate MODEL PROMPT, readout-study TRAIN VALID NEW_DIRECTORY [MODEL] or gpu-check MODEL FILE TASK (Windows)".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study TRAIN VALID NEW_DIRECTORY, transfer-study NEW_DIRECTORY, scale-check TRAIN VALID NEW_DIRECTORY [50m|500m] [KiB], generate MODEL PROMPT, readout-study TRAIN VALID NEW_DIRECTORY [MODEL] or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

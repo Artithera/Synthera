@@ -169,7 +169,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
+        println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked500m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off|validation --gpu-resident-heads on|off|packed --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
         println!("Development: --initial-banks N --grow-bytes N --shared-bytes N --shared-rate 1 --recurrent-rate 1 --head-rate 1 --router-rate 1 --balance-slow off|on|calibrate --gpu-forward off|on");
         println!("diagnose CHECKPOINT VALIDATION_FILE");
@@ -182,7 +182,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("synthera-language references TRAIN_FILE VALID_FILE NEW_DIRECTORY");
         println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
         println!("--init-run PRIOR_RESULTS initializes from its best completed checkpoint on new data; distinct from exact --resume-dir");
-        println!("synthera-language scale-check TRAIN_FILE VALID_FILE NEW_DIRECTORY [banked67m|banked250m|banked1b cpu|gpu|auto train_KiB]");
+        println!("synthera-language scale-check TRAIN_FILE VALID_FILE NEW_DIRECTORY [banked67m|banked250m|banked500m|banked1b cpu|gpu|auto train_KiB]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
@@ -214,7 +214,7 @@ fn run(args: &[String]) -> Result<()> {
         "smoke" => (8, 2, 32), "1m" => (16, 4, 128),
         "5m" => (32, 4, 320), "10m" => (64, 4, 320),
         "sparse4m" => (256, 1, 32), "sparse17m" => (256, 1, 128),
-        "banked67m" => (1024, 1, 128), "banked250m" => (3734, 1, 128), "banked1b" => (15000, 1, 128),
+        "banked67m" => (1024, 1, 128), "banked250m" => (3734, 1, 128), "banked500m" => (7469, 1, 128), "banked1b" => (15000, 1, 128),
         _ => return Err("invalid preset".into()),
     };
     let train_kib: usize = get("--train-kib", "64").parse()?;

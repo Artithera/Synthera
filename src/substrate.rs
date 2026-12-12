@@ -126,7 +126,7 @@ impl Default for Config {
 }
 impl Config {
     pub(crate) fn validate(self) -> Result<()> {
-        if !(1..=1024).contains(&self.populations)
+        if !(1..=16384).contains(&self.populations)
             || !(1..=self.populations).contains(&self.initial)
             || !(0.0..=1.0).contains(&self.latent_weight)
         {
@@ -232,10 +232,11 @@ impl<const W:usize> Fabric<W> {
     pub fn with_architecture(config:Config,architecture:Architecture)->Result<Self>{
         config.validate()?;
         if !matches!(W,16|32|64|128){return Err("substrate width must be 16, 32, 64 or 128".into());}
-        let mut rng = Rng::new(config.seed);
-        let mut weights = vec![0.; local_at::<W>(config.populations)];
+        let mut model=Self::allocate(config,architecture)?;
+        let mut rng=Rng::new(config.seed);
+        let weights=&mut model.weights;
         let scale=if W==16{0.5}else{0.5*(16./W as f32).sqrt()};
-        for w in &mut weights {
+        for w in weights.iter_mut() {
             *w = (rng.float() - 0.5) * scale;
         }
         weights[Layout::<W>::BIAS..Layout::<W>::VECTOR].fill(0.);
@@ -247,6 +248,16 @@ impl<const W:usize> Fabric<W> {
                 block[Layout::<W>::KEY + 4 * W + j] = -3.0;
             }
         }
+        Ok(model)
+    }
+    /// Allocate without randomized initialization for validated checkpoint loads.
+    pub(crate) fn allocate(config:Config,architecture:Architecture)->Result<Self>{
+        config.validate()?;
+        if !matches!(W,16|32|64|128){return Err("invalid substrate width".into());}
+        let count=local_at::<W>(config.populations);
+        let mut weights=Vec::new();
+        weights.try_reserve_exact(count).map_err(|e|format!("cannot allocate {} FP32 parameters: {e}",count))?;
+        weights.resize(count,0.);
         Ok(Self {
             config,
             architecture,
