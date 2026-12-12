@@ -1,4 +1,43 @@
 use super::*;
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a physical Direct3D 11 GPU"]
+fn mixed_device_batch_matches_cpu() -> Result<()> {
+    let model = Network::new(Config {
+        populations: 64,
+        initial: 64,
+        ..Default::default()
+    })?;
+    let mut gpu = DeviceNetwork::new(&model)?;
+    let seq = [
+        Signal::Start,
+        Signal::Symbol(255),
+        Signal::Channels([-0.5; D]),
+        Signal::Symbol(0),
+    ]
+    .repeat(16);
+    let mut a = vec![0.; seq.len() * D];
+    let mut b = vec![0.; seq.len() * 256];
+    gpu.channels(&seq, 8, &mut a)?;
+    gpu.symbols(&seq, 8, &mut b)?;
+    gpu.channels(&seq, 8, &mut a)?;
+    for (i, episode) in seq.chunks_exact(8).enumerate() {
+        let mut state = model.state();
+        for (j, &x) in episode.iter().enumerate() {
+            model.observe(&mut state, x)?;
+            let t = 8 * i + j;
+            for (p, q) in a[t * D..].iter().zip(model.channels(&state)) {
+                assert!((p - q).abs() < 1e-4);
+            }
+            for (p, q) in b[t * 256..].iter().zip(model.symbols(&state)) {
+                assert!((p - q).abs() < 1e-4);
+            }
+        }
+    }
+    assert!(gpu.channels(&seq, 0, &mut a).is_err());
+    Ok(())
+}
 fn fixture() -> Network {
     Network::new(Config {
         populations: 3,

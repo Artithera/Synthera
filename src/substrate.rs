@@ -8,6 +8,8 @@ mod learning;
 #[cfg(test)]
 mod tests;
 pub use learning::{Learner, Loss};
+#[cfg(windows)]
+pub use crate::train::DeviceNetwork;
 pub const D: usize = 16;
 pub type Frame = [f32; D];
 const M: usize = D * D;
@@ -17,11 +19,11 @@ const DECODE: usize = 257 * D;
 const BIAS: usize = DECODE + 256 * D;
 const VECTOR: usize = BIAS + 256;
 const FORECAST: usize = VECTOR + M;
-const BASE: usize = FORECAST + M;
+pub(crate) const BASE: usize = FORECAST + M;
 // Population layout: local projection, context projection, route key,
 // two learned retention gates and a multiplicative feedback coefficient.
 const KEY: usize = 2 * M;
-const LOCAL: usize = KEY + 7 * D;
+pub(crate) const LOCAL: usize = KEY + 7 * D;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Signal {
@@ -31,7 +33,7 @@ pub enum Signal {
 }
 
 impl Signal {
-    fn validate(self) -> Result<()> {
+    pub(crate) fn validate(self) -> Result<()> {
         if let Self::Channels(x) = self {
             if !x.iter().all(|v| (-1.0..=1.0).contains(v)) {
                 return Err(

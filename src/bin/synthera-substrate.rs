@@ -14,6 +14,8 @@ use synthera::{
 };
 #[path = "../benchmark_passages.rs"]
 mod benchmark_passages;
+#[path = "substrate/stream.rs"]
+mod stream;
 #[path = "substrate/worlds.rs"]
 mod worlds;
 use worlds::*;
@@ -149,11 +151,15 @@ fn prefix(path: &str, n: usize) -> Result<Vec<u8>> {
     File::open(path)?.read_exact(&mut data)?;
     Ok(data)
 }
-fn study(args: &[String]) -> Result<()> {
+fn study(args: &[String], budget: bool) -> Result<()> {
     if !(3..=4).contains(&args.len()) {
         return Err("study TRAIN VALID NEW_DIRECTORY [KiB]".into());
     }
-    let kib: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(16);
+    let kib: usize = args
+        .get(3)
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(if budget { 64 } else { 16 });
     if !(4..=64).contains(&kib) {
         return Err("study expects 4 to 64 KiB per condition".into());
     }
@@ -181,14 +187,15 @@ fn study(args: &[String]) -> Result<()> {
     let mut result = File::create(out.join("results.csv"))?;
     writeln!(result,"seed,arm,task,examples,stored,eligible,visited,bpb,rmse,accuracy,bigram_accuracy,copy_accuracy,source_before,source_after,train_s,cpu_s,eval_s,peak_bytes")?;
     let start = Instant::now();
+    let arms = if budget { &ARMS[..4] } else { &ARMS[..] };
     for (k, seed) in SEEDS.into_iter().enumerate() {
-        for i in 0..ARMS.len() {
+        for i in 0..arms.len() {
             if start.elapsed().as_secs() >= 240 {
                 return Err("parent study budget exhausted".into());
             }
-            let arm = ARMS[(i + k * 3) % ARMS.len()];
+            let arm = arms[(i + k * 3) % arms.len()];
             let status = Command::new(env::current_exe()?)
-                .arg("worker")
+                .arg(if budget { "budget-worker" } else { "worker" })
                 .arg(out)
                 .arg(arm)
                 .arg(seed.to_string())
@@ -232,7 +239,7 @@ fn controls(train: &[u8], valid: &[u8]) -> (f64, f64) {
     (bigram as f64 / VALID as f64, copy as f64 / VALID as f64)
 }
 
-fn worker(args: &[String]) -> Result<()> {
+fn worker(args: &[String], budget: bool) -> Result<()> {
     if args.len() != 4 {
         return Err("invalid worker request".into());
     }
@@ -270,11 +277,19 @@ fn worker(args: &[String]) -> Result<()> {
     }
     let mut model = Engine::new(arm, seed)?;
     let transfer = matches!(arm, "source" | "scrambled");
+    if budget && !ARMS[..4].contains(&arm) {
+        return Err("unsupported budget comparison".into());
+    }
     let joint = arm == "joint";
     // Ordered vs permuted source episodes contain exactly the same observations.
     if arm == "scrambled" {
         for series in &mut data[..2] {
             scramble(series);
+        }
+    }
+    for training in &data {
+        for evaluation in &valid {
+            audit(training, evaluation)?;
         }
     }
     let mut timing = (0., Some(0.));
@@ -283,6 +298,7 @@ fn worker(args: &[String]) -> Result<()> {
             continue;
         }
         let mut prior_accuracy = String::new();
+        let mut exposure = size;
         if !joint || index == 0 {
             model = Engine::new(arm, seed)?;
             timing = (0., Some(0.));
@@ -302,6 +318,19 @@ fn worker(args: &[String]) -> Result<()> {
                         (index, e)
                     };
                     model.fit(TASKS[which], &data[which][pos * LEN..(pos + 1) * LEN])?;
+                    if budget {
+                        let used = train::process_cpu_time()
+                            .zip(cpu)
+                            .and_then(|(t, c)| t.checked_sub(c))
+                            .ok_or("budget study requires a process CPU clock")?;
+                        if used >= std::time::Duration::from_millis(125) {
+                            exposure = (e + 1) * LEN;
+                            break;
+                        }
+                    }
+                }
+                if budget && exposure == size {
+                    return Err("data exhausted before a distinct budget endpoint".into());
                 }
                 timing.0 += now.elapsed().as_secs_f64();
                 timing.1 = timing
@@ -360,7 +389,7 @@ fn worker(args: &[String]) -> Result<()> {
         } else if transfer {
             size / 2
         } else {
-            size
+            exposure
         };
         let (bigram, copy) = controls(&data[index][..samples], &valid[index]);
         let (bpb, rmse) = if score.vectors == 0 {
@@ -375,7 +404,83 @@ fn worker(args: &[String]) -> Result<()> {
             .map(|x| x.to_string())
             .unwrap_or_default();
         let cpu = timing.1.map(|x| format!("{x:.6}")).unwrap_or_default();
-        writeln!(rows,"{seed},{arm},{task},{size},{stored},{eligible},{visited},{bpb},{rmse},{:.6},{bigram:.6},{copy:.6},{before},{after},{:.6},{cpu},{eval:.6},{peak}",score.accuracy(),timing.0)?;
+        writeln!(rows,"{seed},{arm},{task},{exposure},{stored},{eligible},{visited},{bpb},{rmse},{:.6},{bigram:.6},{copy:.6},{before},{after},{:.6},{cpu},{eval:.6},{peak}",score.accuracy(),timing.0)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn device_check(model: &str, file: &str, task: &str) -> Result<()> {
+    if !TASKS.contains(&task) {
+        return Err("choose motion, math, symbols or language".into());
+    }
+    let net = Network::load(Path::new(model))?;
+    let data = prefix(file, VALID)?;
+    let mut inputs = Vec::with_capacity(VALID);
+    for episode in data.chunks_exact(LEN) {
+        inputs.push(Signal::Start);
+        inputs.extend(episode[..LEN - 1].iter().map(|&b| sensor(task, b)));
+    }
+    let width = if continuous(task) { D } else { 256 };
+    let mut a = vec![0f32; VALID * width];
+    let mut b = a.clone();
+    let mut gpu = synthera::substrate::DeviceNetwork::new(&net)?;
+    let mut session = net.state();
+    let mut wall = [0.; 2];
+    let mut worst = 0f32;
+    let mut changed = 0;
+    for trial in 0..5 {
+        for i in 0..2 {
+            let which = (i + trial) % 2;
+            let start = Instant::now();
+            if which == 0 {
+                for (e, chunk) in inputs
+                    .chunks_exact(LEN)
+                    .zip(a.chunks_exact_mut(LEN * width))
+                {
+                    session.reset();
+                    for (&s, dst) in e.iter().zip(chunk.chunks_exact_mut(width)) {
+                        net.observe(&mut session, s)?;
+                        if width == D {
+                            dst.copy_from_slice(&net.channels(&session));
+                        } else {
+                            dst.copy_from_slice(&net.symbols(&session));
+                        }
+                    }
+                }
+            } else if width == D {
+                gpu.channels(&inputs, LEN, &mut b)?;
+            } else {
+                gpu.symbols(&inputs, LEN, &mut b)?;
+            }
+            if trial > 0 {
+                wall[which] += start.elapsed().as_secs_f64();
+            }
+        }
+        for (&p, &q) in a.iter().zip(&b) {
+            worst = worst.max((p - q).abs());
+        }
+        let choice = |p: &[f32]| {
+            p.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        changed = changed.max(
+            a.chunks_exact(width)
+                .zip(b.chunks_exact(width))
+                .filter(|(x, y)| choice(x) != choice(y))
+                .count(),
+        );
+    }
+    println!(
+        "{task} cpu_ms={:.3} gpu_ms={:.3} max_abs={worst:.9} differing_argmax={changed}",
+        wall[0] * 250.,
+        wall[1] * 250.
+    );
+    if worst > 0.0001 {
+        return Err("device predictions outside tolerance".into());
     }
     Ok(())
 }
@@ -383,8 +488,14 @@ fn worker(args: &[String]) -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("study") => study(&args[1..]),
-        Some("worker") => worker(&args[1..]),
+        Some("study") => study(&args[1..],false),
+        Some("budget") => study(&args[1..],true),
+        Some("train-stream") => stream::train_stream(&args[1..]),
+        Some("predict-stream") => stream::predict(&args[1..]),
+        #[cfg(windows)]
+        Some("gpu-check") if args.len() == 4 => device_check(&args[1], &args[2], &args[3]),
+        Some("worker") => worker(&args[1..],false),
+        Some("budget-worker") => worker(&args[1..],true),
         Some("generate") if args.len() == 3 => {
             let net = Network::load(&PathBuf::from(&args[1]))?;
             let mut s = net.state();
@@ -407,7 +518,7 @@ fn run() -> Result<()> {
             println!("{:?}", String::from_utf8_lossy(&result));
             Ok(())
         }
-        _ => Err("use study TRAIN VALID NEW_DIRECTORY [KiB] or generate MODEL PROMPT".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], generate MODEL PROMPT or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

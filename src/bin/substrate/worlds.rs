@@ -129,6 +129,15 @@ pub fn direction(net: &Network) -> Result<(usize, usize)> {
 
 #[test]
 fn separate_rules_and_order_control() {
+    for source in ["motion", "symbols", "math"] {
+        for target in ["motion", "symbols", "math"] {
+            let mut inputs = series(source, 16384, false);
+            let held = series(target, VALID, true);
+            audit(&inputs, &held).unwrap();
+            scramble(&mut inputs);
+            audit(&inputs, &held).unwrap();
+        }
+    }
     for t in ["motion", "math", "symbols"] {
         let mut train = series(t, 16384, false);
         let test = series(t, VALID, true);

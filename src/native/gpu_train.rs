@@ -204,9 +204,13 @@ void resident_step(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID) {
 #[path="gpu_forward.rs"]
 mod forward;
 pub(crate) use forward::Forward;
+#[path="gpu_substrate.rs"]
+mod substrate;
+pub use substrate::DeviceNetwork;
 
 fn compile(entry: &std::ffi::CStr) -> Result<Com> {
-    let source=if entry==c"forward_main"{&include_bytes!("forward.hlsl")[..]}else{HLSL};
+    let source=if entry==c"forward_main"{&include_bytes!("forward.hlsl")[..]}
+        else if entry==c"substrate_main"{&include_bytes!("substrate.hlsl")[..]}else{HLSL};
     let (mut blob, mut errors) = (Com::default(), Com::default());
     unsafe {
         let status = D3DCompile(source.as_ptr(), source.len(), null(), null_mut(), null_mut(),
@@ -238,6 +242,7 @@ fn create_shader(device: &Com, entry: &std::ffi::CStr) -> Result<Com> {
 #[test]
 fn tiled_shaders_compile_without_gpu() -> Result<()> {
     compile(c"forward_main")?;
+    compile(c"substrate_main")?;
     compile(c"head_main")?;
     compile(c"small_head_main")?;
     compile(c"state_main")?;

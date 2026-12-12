@@ -8,6 +8,8 @@ mod native;
 pub(super) use native::Kernel;
 #[cfg(windows)]
 pub(super) use native::Forward;
+#[cfg(windows)]
+pub use native::DeviceNetwork;
 #[cfg(not(windows))]
 pub(super) struct Kernel;
 #[cfg(not(windows))]
