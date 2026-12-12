@@ -277,7 +277,14 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
     let mut memory = model.memory.map(|_| crate::model::memory::Backward::new(window.len(), width));
     let mut pathways = (!model.fabric.weights.is_empty()).then(|| crate::model::fabric::Backward::new(&model.fabric));
 
-    let mut hierarchy= model.fabric.hierarchy().then(crate::model::hierarchy::Backward::default);
+    let chunk_mode=model.fabric.chunk_mode();
+    let mut chunk=chunk_mode.map(|_|crate::model::chunk::Backward::default());
+    let mut chunk_means=[0.;2];let mut chunk_counts=[0u32;2];
+    if chunk.is_some(){for step in window {if let Some(t)=&step.chunk {
+        for (k,p) in t.probabilities().into_iter().enumerate(){if let Some(p)=p{chunk_means[k]+=p;chunk_counts[k]+=1;}}
+    }}}
+    for k in 0..2 {chunk_means[k]/=chunk_counts[k].max(1) as f32;}
+    let mut hierarchy= (model.fabric.hierarchy() && chunk_mode.is_none()).then(crate::model::hierarchy::Backward::default);
     let mut means=[0.;2];
     if hierarchy.is_some(){for step in window {if let Some(t)=&step.hierarchy {
         for k in 0..2 {means[k]+=t.gates[k]/window.len() as f32;}
@@ -318,6 +325,10 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         if let (Some(h),Some(trace),Some(path))=(&mut hierarchy,&step.hierarchy,&mut pathways) {
             h.reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),trace,
                 step.input,&dlogits,&mut dbus,detach,model.fabric.fixed_hierarchy(),means);
+        }
+        if let (Some(c),Some(trace),Some(path),Some(mode))=(&mut chunk,&step.chunk,&mut pathways,chunk_mode) {
+            c.reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),trace,
+                step.input,&dlogits,&mut dbus,detach,mode,chunk_means);
         }
         // Cross entropy -> output heads, differentiable routing gains and state.
         for (slot, cell) in step.cells.iter().enumerate() {

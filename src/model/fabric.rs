@@ -19,8 +19,12 @@ const BANKED: u32 = 8192;
 const HIERARCHY:u32=16384;
 const HIERARCHY_FIXED:u32=32768;
 const HIERARCHY_HARD:u32=65536;
-const HIERARCHIES:u32=HIERARCHY|HIERARCHY_FIXED|HIERARCHY_HARD;
-const NAMES: [(&str, u32); 16] = [
+const CHUNK:u32=131072;
+const CHUNK_FIXED:u32=262144;
+const CHUNK_LOCAL:u32=524288;
+const CHUNKS:u32=CHUNK|CHUNK_FIXED|CHUNK_LOCAL;
+const HIERARCHIES:u32=HIERARCHY|HIERARCHY_FIXED|HIERARCHY_HARD|CHUNKS;
+const NAMES: [(&str, u32); 19] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -37,6 +41,9 @@ const NAMES: [(&str, u32); 16] = [
     ("hierarchy",HIERARCHY),
     ("hierarchy-fixed",HIERARCHY_FIXED),
     ("hierarchy-hard",HIERARCHY_HARD),
+    ("chunk",CHUNK),
+    ("chunk-fixed",CHUNK_FIXED),
+    ("chunk-local",CHUNK_LOCAL),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -163,7 +170,8 @@ impl Fabric {
             }
         }
         let hierarchy_offset=weights.len();
-        if flags&HIERARCHIES!=0 {weights.extend(super::hierarchy::initialize(cfg.seed));}
+        if flags&CHUNKS!=0 {weights.extend(super::chunk::initialize(cfg.seed));}
+        else if flags&HIERARCHIES!=0 {weights.extend(super::hierarchy::initialize(cfg.seed));}
         Ok(Self {
             flags,
             weights,
@@ -202,6 +210,10 @@ impl Fabric {
     pub fn hierarchy(&self)->bool {self.flags&HIERARCHIES!=0}
     pub fn fixed_hierarchy(&self)->bool {self.flags&HIERARCHY_FIXED!=0}
     pub fn hard_hierarchy(&self)->bool {self.flags&HIERARCHY_HARD!=0}
+    pub fn chunk_mode(&self)->Option<super::chunk::Mode>{
+        use super::chunk::Mode;
+        match self.flags&CHUNKS {CHUNK=>Some(Mode::Learned),CHUNK_FIXED=>Some(Mode::Fixed),CHUNK_LOCAL=>Some(Mode::Local),_=>None}
+    }
     pub fn hierarchy_weights(&self)->&[f32]{&self.weights[self.hierarchy_offset..]}
     pub fn hierarchy_gradient<'a>(&self,grad:&'a mut[f32])->&'a mut[f32]{&mut grad[self.hierarchy_offset..]}
     pub fn hierarchy_extension_of(&self,old:&Self)->bool {

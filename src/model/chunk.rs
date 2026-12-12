@@ -1,0 +1,242 @@
+//! Causal chunk content encoder. Dense coarse transforms run only at events,
+//! including during training. Boundary choices are detached; confidence
+//! smoothing and a mean-rate regularizer train the cosine router.
+use super::{Rng,INPUTS,VOCAB,sigmoid};
+const D:usize=32;
+const EMB:usize=INPUTS*D;
+const STAGE:usize=1+2*D+2*D*D;
+const HEAD:usize=EMB+2*STAGE;
+pub(crate) const PARAMS:usize=HEAD+VOCAB*D;
+const SCALE:f32=0.176776695;
+const TARGET:f32=0.25;
+const RATIO:f32=0.03;
+type V=[f32;D];
+#[derive(Clone,Copy,Default,Debug)]
+struct Stage {
+    prev:V,sum:V,h:V,smooth:V,count:usize,
+}
+#[derive(Clone,Default,Debug)]
+pub(crate) struct State {
+    x:V,stages:[Stage;2],
+    pub steps:u64,pub writes:[f64;2],pub boundaries:[u64;2],
+    pub decisions:[u64;2],
+}
+#[derive(Clone,Debug)]
+struct Event {
+    old:Stage,input:V,h:V,p:f32,event:bool,eligible:bool,
+}
+#[derive(Clone,Debug)]
+pub(crate) struct Trace {
+    old_x:V,x:V,features:V,
+    medium:Option<Event>,slow:Option<Event>,
+}
+impl Trace {
+    pub(crate) fn probabilities(&self)->[Option<f32>;2] {
+        [&self.medium,&self.slow].map(|t|t.as_ref().filter(|e|e.eligible).map(|e|e.p))
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum Mode { Learned,Fixed,Local }
+pub(crate) fn initialize(seed:u64)->Vec<f32>{
+    let mut rng=Rng::new(seed^0xb8ac_4213);
+    let mut w=vec![0.;PARAMS];
+    for x in &mut w[..EMB] {*x=(rng.float()-0.5)*0.6;}
+    for k in 0..2 {
+        let at=EMB+k*STAGE;
+        w[at]=-0.5;
+        for x in &mut w[at+1..at+1+2*D] {*x=1.+(rng.float()-0.5)*0.1;}
+        let a=at+1+2*D;
+        for x in &mut w[a..a+2*D*D] {*x=(rng.float()-0.5)*0.1;}
+        for j in 0..D {w[a+j*D+j]+=0.8;w[a+D*D+j*D+j]+=0.7;}
+    }
+    // Neutral residual head makes upgrading an existing checkpoint safe.
+    w
+}
+fn similarity(w:&[f32],x:&V,prev:&V)->(V,V,f32,f32,f32){
+    let mut q=[0.;D];let mut k=[0.;D];
+    let(mut qq,mut kk,mut dot)=(1e-6,1e-6,0.);
+    for j in 0..D {
+        q[j]=w[1+j]*x[j];k[j]=w[1+D+j]*prev[j];
+        qq+=q[j]*q[j];kk+=k[j]*k[j];dot+=q[j]*k[j];
+    }
+    let (qn,kn)=(qq.sqrt(),kk.sqrt());
+    (q,k,qn,kn,dot/(qn*kn))
+}
+fn step(w:&[f32],st:&mut Stage,input:&V,mode:Mode,max:usize)->Event {
+    let old=*st;
+    let eligible=old.count>=1;
+    let p=if mode==Mode::Fixed {TARGET}
+        else if eligible {sigmoid(w[0]+4.*(0.5-similarity(w,input,&old.prev).4))}
+        else {0.};
+    let event=if mode==Mode::Fixed {old.count>=4}
+        else {old.count>=max || (old.count>=2 && p>=0.5)};
+    let mut h=old.h;
+    if event {
+        let a=1+2*D;let inv=1./old.count as f32;
+        for j in 0..D {
+            let mut z=0.;
+            for i in 0..D {
+                z+=w[a+j*D+i]*old.sum[i]*inv+w[a+D*D+j*D+i]*old.h[i];
+            }
+            h[j]=z.tanh();
+        }
+        let alpha=0.5+0.5*p;
+        for j in 0..D {st.smooth[j]=old.smooth[j]+alpha*(h[j]-old.smooth[j]);}
+        st.h=h;st.sum=*input;st.count=1;
+    } else {
+        for j in 0..D {st.sum[j]+=input[j];}
+        st.count+=1;
+    }
+    st.prev=*input;
+    Event{old,input:*input,h,p,event,eligible}
+}
+pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
+    logits:&mut[f32;VOCAB],mode:Mode,record:bool)->Option<Box<Trace>> {
+    let old_x=st.x;let mut x=[0.;D];
+    for j in 0..D {
+        x[j]=(w[input as usize*D+j]+0.6*old_x[j]+0.2*old_x[(j+D-1)%D]+2.*bus[j%bus.len()]).tanh();
+    }
+    let mut medium=None;let mut slow=None;
+    if mode!=Mode::Local {
+        let m=step(&w[EMB..EMB+STAGE],&mut st.stages[0],&x,mode,12);
+        if m.event {
+            let value=st.stages[0].smooth;
+            slow=Some(step(&w[EMB+STAGE..HEAD],&mut st.stages[1],&value,mode,8));
+        }
+        medium=Some(m);
+    }
+    for (i,e) in [&medium,&slow].into_iter().enumerate() {
+        if let Some(e)=e {
+            if e.eligible {st.writes[i]+=f64::from(e.p);st.decisions[i]+=1;}
+            st.boundaries[i]+=u64::from(e.event);
+        }
+    }
+    let mut features=x;
+    for j in 0..D {features[j]+=0.5*st.stages[0].smooth[j]+0.5*st.stages[1].smooth[j];}
+    for (row,logit) in w[HEAD..].chunks_exact(D).zip(logits.iter_mut()) {
+        *logit+=SCALE*row.iter().zip(features).map(|(a,b)|a*b).sum::<f32>();
+    }
+    st.x=x;st.steps+=1;
+    record.then(||Box::new(Trace{old_x,x,features,medium,slow}))
+}
+#[derive(Clone,Copy,Default)]
+struct Adj {prev:V,sum:V,h:V,smooth:V}
+#[derive(Default)]
+pub(crate) struct Backward {x:V,stages:[Adj;2]}
+fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32)->V {
+    let d=*adj;let mut old=Adj::default();
+    let mut dx=[0.;D];let mut dp=0.;
+    for j in 0..D {dx[j]=d.prev[j]+d.sum[j];}
+    if e.event {
+        let alpha=0.5+0.5*e.p;
+        let a=1+2*D;let inv=1./e.old.count as f32;
+        for j in 0..D {
+            dp+=0.5*d.smooth[j]*(e.h[j]-e.old.smooth[j]);
+            old.smooth[j]=(1.-alpha)*d.smooth[j];
+            let dh=(d.h[j]+alpha*d.smooth[j])*(1.-e.h[j]*e.h[j]);
+            for i in 0..D {
+                let ai=a+j*D+i;let bi=a+D*D+j*D+i;
+                grad[ai]+=dh*e.old.sum[i]*inv;grad[bi]+=dh*e.old.h[i];
+                old.sum[i]+=dh*w[ai]*inv;old.h[i]+=dh*w[bi];
+            }
+        }
+    } else {old.sum=d.sum;old.h=d.h;old.smooth=d.smooth;}
+    if e.eligible && mode==Mode::Learned {
+        // Smoothing supplies the task gradient at actual boundaries. The
+        // mean-rate objective supplies a gradient at every eligible input.
+        dp+=2.*RATIO*(mean-TARGET);
+        let (q,k,qn,kn,cos)=similarity(w,&e.input,&e.old.prev);
+        let dz=dp*e.p*(1.-e.p);
+        grad[0]+=dz;
+        for j in 0..D {
+            let dq=-4.*dz*(k[j]/(qn*kn)-cos*q[j]/(qn*qn));
+            let dk=-4.*dz*(q[j]/(qn*kn)-cos*k[j]/(kn*kn));
+            grad[1+j]+=dq*e.input[j];grad[1+D+j]+=dk*e.old.prev[j];
+            dx[j]+=dq*w[1+j];old.prev[j]+=dk*w[1+D+j];
+        }
+    }
+    *adj=old;dx
+}
+impl Backward {
+    pub(crate) fn reverse(&mut self,w:&[f32],grad:&mut[f32],tr:&Trace,input:u16,
+        error:&[f32;VOCAB],dbus:&mut[f32],detach:bool,mode:Mode,means:[f32;2]){
+        if detach {*self=Self::default();}
+        let mut dx=self.x;
+        for (y,&e) in error.iter().enumerate(){
+            let at=HEAD+y*D;let d=e*SCALE;
+            for j in 0..D {
+                grad[at+j]+=d*tr.features[j];
+                let v=d*w[at+j];dx[j]+=v;
+                if mode!=Mode::Local {
+                    self.stages[0].smooth[j]+=0.5*v;self.stages[1].smooth[j]+=0.5*v;
+                }
+            }
+        }
+        if let Some(s)=&tr.slow {
+            let ds=reverse_step(&w[EMB+STAGE..HEAD],&mut grad[EMB+STAGE..HEAD],
+                s,&mut self.stages[1],mode,means[1]);
+            for j in 0..D {self.stages[0].smooth[j]+=ds[j];}
+        }
+        if let Some(m)=&tr.medium {
+            let dm=reverse_step(&w[EMB..EMB+STAGE],&mut grad[EMB..EMB+STAGE],
+                m,&mut self.stages[0],mode,means[0]);
+            for j in 0..D {dx[j]+=dm[j];}
+        }
+        let mut old=[0.;D];
+        for j in 0..D {
+            let d=dx[j]*(1.-tr.x[j]*tr.x[j]);
+            grad[input as usize*D+j]+=d;
+            old[j]+=0.6*d;old[(j+D-1)%D]+=0.2*d;
+            let lane=j%dbus.len();dbus[lane]+=2.*d;
+        }
+        self.x=old;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coarse_transforms_execute_only_on_events_and_trace_matches(){
+        let mut w=initialize(73);w[HEAD..].fill(0.01);
+        let(mut a,mut b)=(State::default(),State::default());
+        for i in 0..128 {
+            let(mut x,mut y)=([0.;VOCAB],[0.;VOCAB]);
+            let t=forward(&w,&mut a,(i%7) as u16,&[0.01;8],&mut x,Mode::Learned,true).unwrap();
+            forward(&w,&mut b,(i%7) as u16,&[0.01;8],&mut y,Mode::Learned,false);
+            assert_eq!(x,y);
+            let m=t.medium.unwrap();
+            if !m.event {assert_eq!(m.old.h,a.stages[0].h);assert_eq!(m.old.smooth,a.stages[0].smooth);}
+            assert_eq!(t.slow.is_some(),m.event);
+        }
+        assert!(a.boundaries[0]>0 && a.boundaries[0]<a.steps);
+        assert!(a.boundaries[1]>0 && a.boundaries[1]<a.boundaries[0]);
+        assert_eq!(a.boundaries,b.boundaries);
+    }
+    #[test]
+    fn fixed_event_gradients_match_finite_difference(){
+        let mut w=initialize(73);
+        for (i,x) in w[HEAD..].iter_mut().enumerate(){*x=((i%17) as f32-8.)*0.01;}
+        let inputs:Vec<u16>=(0..24).map(|i|65+(i%3) as u16).collect();
+        let loss=|w:&[f32]|{
+            let mut st=State::default();let mut total=0.;
+            for &input in &inputs {
+                let mut logits=[0.;VOCAB];
+                forward(w,&mut st,input,&[0.01;8],&mut logits,Mode::Fixed,false);
+                total+=logits[3];
+            }
+            total
+        };
+        let mut st=State::default();let mut traces=Vec::new();
+        for &input in &inputs {
+            traces.push(forward(&w,&mut st,input,&[0.01;8],&mut [0.;VOCAB],Mode::Fixed,true).unwrap());
+        }
+        let mut grad=vec![0.;PARAMS];let mut b=Backward::default();let mut error=[0.;VOCAB];error[3]=1.;
+        for (t,&input) in traces.iter().zip(&inputs).rev(){
+            b.reverse(&w,&mut grad,t,input,&error,&mut [0.;8],false,Mode::Fixed,[0.;2]);
+        }
+        for i in [65*D,66*D+7,EMB+1+2*D,EMB+STAGE+1+2*D,HEAD+3*D+2]{
+            let old=w[i];w[i]=old+0.002;let a=loss(&w);w[i]=old-0.002;let c=loss(&w);w[i]=old;
+            assert!(((a-c)/0.004-grad[i]).abs()<0.0003,"parameter {i}: {} vs {}",(a-c)/0.004,grad[i]);
+        }
+    }
+}

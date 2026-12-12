@@ -234,7 +234,7 @@ pub(super) fn grid(args:&[String])->Result<()> {
     Ok(())
 }
 
-pub(super) fn hierarchy(args:&[String])->Result<()> {
+pub(super) fn hierarchy(args:&[String],chunks:bool)->Result<()> {
     if !(3..=4).contains(&args.len()){return Err("hierarchy-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
     let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(32);
     if !(8..=128).contains(&kib){return Err("hierarchy-study permits 8 to 128 KiB".into());}
@@ -247,7 +247,7 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
     let out=PathBuf::from(&args[2]);fs::create_dir(&out)?;
     ngram::write_reference(&out,&data,&valid)?;
     let exe=env::current_exe()?;
-    let arms=[
+    let old_arms=[
         ("base128","electric,banked","4","128"),
         ("fixed128","electric,banked,hierarchy-fixed","4","128"),
         ("learned128","electric,banked,hierarchy","4","128"),
@@ -255,7 +255,17 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
         ("base512","electric,banked","1","512"),
         ("learned512","electric,banked,hierarchy","1","512"),
     ];
-    let mut csv=File::create(out.join("hierarchy-study.csv"))?;
+    let chunk_arms=[
+        ("base128","electric,banked","4","128"),
+        ("local128","electric,banked,chunk-local","4","128"),
+        ("fixed128","electric,banked,chunk-fixed","4","128"),
+        ("chunk128","electric,banked,chunk","4","128"),
+        ("base512","electric,banked","1","512"),
+        ("chunk512","electric,banked,chunk","1","512"),
+    ];
+    let arms=if chunks {&chunk_arms[..]}else{&old_arms[..]};
+    let filename=if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
+    let mut csv=File::create(out.join(filename))?;
     writeln!(csv,"arm,seed,sequences,credit,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,donor_gain32,donor_gain96,reordered_gain32,reordered_gain96,reasoning_pairs,total_wall_seconds")?;
     let start=Instant::now();
     let mut completed=0;
@@ -263,7 +273,7 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
         for i in 0..arms.len(){
             if start.elapsed()>=Duration::from_secs(300){break 'seeds;}
             let (name,pathways,seq,credit)=arms[(i+index)%arms.len()];
-            console::heading(&format!("HIERARCHY STUDY {} / 18 | {name} | SEED {seed}",index*arms.len()+i+1));
+            console::heading(&format!("{} STUDY {} / {} | {name} | SEED {seed}",if chunks {"CHUNK"}else{"HIERARCHY"},index*arms.len()+i+1,3*arms.len()));
             let dir=out.join(format!("{name}-{seed}"));
             let clock=Instant::now();
             let status=Command::new(&exe).arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
@@ -293,7 +303,7 @@ pub(super) fn hierarchy(args:&[String])->Result<()> {
             csv.flush()?;
         }
     }
-    console::field("Completed",format!("{completed} / 18"));
+    console::field("Completed",format!("{completed} / {}",3*arms.len()));
     console::field("Results",out.display());
     Ok(())
 }

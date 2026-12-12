@@ -299,6 +299,7 @@ mod tests {
                 let grad = memory.gradient(params, target, probability);
                 steps.push(Trace {
                     hierarchy: None,
+                    chunk:None,
                     slow: Vec::new(),
                     memory: Some(Box::new(grad)),
                     input,

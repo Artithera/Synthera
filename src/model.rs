@@ -10,6 +10,7 @@ pub(crate) mod memory;
 pub(crate) mod fabric;
 pub(crate) mod consolidation;
 pub(crate) mod hierarchy;
+pub(crate) mod chunk;
 
 pub const VOCAB: usize = 256;
 pub const INPUTS: usize = VOCAB + 1;
@@ -142,6 +143,7 @@ impl Plasticity {
 pub struct Session {
     fabric: fabric::State,
     hierarchy: hierarchy::State,
+    chunk: chunk::State,
     pool: Vec<Vec<CellTrace>>,
     v: Vec<f32>,
     pub(crate) c: Vec<f32>,
@@ -161,7 +163,7 @@ impl Session {
     pub fn new(config: &Config) -> Self {
         let units = config.groups * config.width;
         Self {
-            fabric: fabric::State::default(), hierarchy: hierarchy::State::default(), pool: Vec::new(),
+            fabric: fabric::State::default(), hierarchy: hierarchy::State::default(), chunk:chunk::State::default(), pool: Vec::new(),
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
             bus: vec![0.0; config.width],
             previous_bus: vec![0.0; config.width],
@@ -184,7 +186,8 @@ impl Session {
     pub fn routing_count(&self) -> u64 { self.fabric.decisions }
     pub fn group_updates(&self) -> u64 { self.fabric.updates }
     pub fn hierarchy_statistics(&self)->(u64,[f64;2],[u64;2]) {
-        (self.hierarchy.steps,self.hierarchy.writes,self.hierarchy.boundaries)
+        if self.chunk.steps>0 {(self.chunk.steps,self.chunk.writes,self.chunk.boundaries)}
+        else {(self.hierarchy.steps,self.hierarchy.writes,self.hierarchy.boundaries)}
     }
 
     pub(crate) fn recycle(&mut self, trace: Trace) { self.pool.push(trace.cells); }
@@ -242,6 +245,7 @@ impl CellTrace {
 
 pub(crate) struct Trace {
     pub hierarchy: Option<Box<hierarchy::Trace>>,
+    pub chunk: Option<Box<chunk::Trace>>,
     pub slow: Vec<f32>,
     pub memory: Option<Box<memory::Gradient>>,
     pub input: u16,
@@ -1071,7 +1075,10 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
             }
         }
     }
-    let hierarchy_trace=if fabric.hierarchy(){
+    let chunk_trace=if let Some(mode)=fabric.chunk_mode(){
+        chunk::forward(fabric.hierarchy_weights(),&mut session.chunk,input,&session.bus,&mut logits,mode,RECORD)
+    }else{None};
+    let hierarchy_trace=if fabric.hierarchy() && fabric.chunk_mode().is_none(){
         hierarchy::forward(fabric.hierarchy_weights(),&mut session.hierarchy,input,&session.bus,&mut logits,fabric.fixed_hierarchy(),fabric.hard_hierarchy(),RECORD)
     }else{None};
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1103,6 +1110,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     session.ticks += 1;
     Trace {
         hierarchy: hierarchy_trace,
+        chunk:chunk_trace,
         slow,
         memory: None,
         input,
