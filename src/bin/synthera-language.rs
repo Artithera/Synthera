@@ -151,6 +151,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="hierarchy-study") {return batch_study::hierarchy(&args[1..],0);}
     if args.first().is_some_and(|s|s=="chunk-study") {return batch_study::hierarchy(&args[1..],1);}
     if args.first().is_some_and(|s|s=="fabric-study") {return batch_study::hierarchy(&args[1..],2);}
+    if args.first().is_some_and(|s|s=="gpu-study") {return batch_study::gpu_study(&args[1..]);}
     if args.first().is_some_and(|s|s=="references") {return ngram::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
@@ -162,6 +163,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language hierarchy-study|chunk-study|fabric-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language gpu-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language references TRAIN_FILE VALID_FILE NEW_DIRECTORY");
         println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
         println!("--init-run PRIOR_RESULTS initializes from its best completed checkpoint on new data; distinct from exact --resume-dir");

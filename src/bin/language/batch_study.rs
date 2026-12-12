@@ -316,3 +316,36 @@ pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
     console::field("Results",out.display());
     Ok(())
 }
+
+pub(super) fn gpu_study(args:&[String])->Result<()> {
+    if !(3..=4).contains(&args.len()){return Err("gpu-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
+    let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(32);
+    if !(8..=128).contains(&kib){return Err("gpu-study size must be 8 to 128 KiB".into());}
+    let t=Path::new(&args[0]).canonicalize()?;let v=Path::new(&args[1]).canonicalize()?;
+    if t==v{return Err("duplicate paths".into());}
+    let out=PathBuf::from(&args[2]);fs::create_dir(&out)?;
+    let exe=env::current_exe()?;
+    let mut csv=File::create(out.join("gpu-study.csv"))?;
+    writeln!(csv,"arm,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,total_wall_seconds")?;
+    for (name,backend,resident) in [("cpu","cpu","off"),("hybrid","gpu","off"),("resident","gpu","on")]{
+        console::heading(&format!("250M GPU STUDY | {name}"));
+        let dir=out.join(name);let clock=Instant::now();
+        let status=Command::new(&exe).arg("--train").arg(&t).arg("--valid").arg(&v).arg("--out").arg(&dir)
+            .args(["--preset","banked250m","--train-kib",&kib.to_string(),"--valid-kib","4","--epochs","1",
+                "--seed","73","--credit-window","128","--sequences","4","--sequence-context","carry",
+                "--update-bytes","512","--pathways","electric,banked,chunk","--optimizer","sparse-momentum",
+                "--lr","0.32","--memory","off","--backend",backend,"--gpu-resident-heads",resident,
+                "--samples","off","--budget-seconds","180"]).status()?;
+        let wall=clock.elapsed().as_secs_f64();
+        if status.success(){
+            let r=read_row(&dir,name)?;
+            writeln!(csv,"{name},ok,{},{},{:.6},{:.6},{:.6},{:.6},{wall:.6}",r.bytes,r.updates,r.seconds,r.initial,r.loss,r.efficiency())?;
+            // Child checkpoints are not needed for the timing study. Keep
+            // reports/corpus hashes, remove only this newly created checkpoint.
+            fs::remove_file(dir.join("epoch-1.synthera"))?;
+        }else{writeln!(csv,"{name},failed,,,,,,,{wall:.6}")?;}
+        csv.flush()?;
+    }
+    console::field("Results",out.display());
+    Ok(())
+}

@@ -1750,3 +1750,26 @@ mod chunk_integration_tests {
         std::fs::remove_dir_all(dir)?;result
     }
 }
+
+#[cfg(test)]
+#[test]
+fn integrated_chunk_neutral_and_semantic_routes_bounded()->Result<()>{
+    let cfg=Config{groups:129,active:1,width:8,chunk:1,seed:73};
+    let mut base=Model::new(cfg.clone())?;base.enable_pathways("electric,banked")?;
+    let mut integrated=base.clone();integrated.enable_pathways("electric,banked,chunk-integrated")?;
+    assert_eq!(integrated.parameter_count()-base.parameter_count(),chunk::PARAMS+16);
+    let(mut a,mut b)=(base.session(),integrated.session());
+    for &byte in b"a shared representation"{
+        assert_eq!(base.predict(&mut a,u16::from(byte)),integrated.predict(&mut b,u16::from(byte)));
+    }
+    assert!(base.enable_pathways("electric,banked,chunk-semantic").is_err());
+    let mut semantic=Model::new(cfg)?;semantic.enable_pathways("electric,banked,chunk-semantic")?;
+    let mut session=semantic.session();let mut banks=[false;3];
+    for i in 0..64 {
+        semantic.predict(&mut session,(i%7) as u16);
+        assert_eq!(session.selected.len(),1);
+        banks[bank_of(session.selected[0],129)]=true;
+    }
+    assert!(banks.into_iter().all(|b|b));
+    Ok(())
+}

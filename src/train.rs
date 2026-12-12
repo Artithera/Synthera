@@ -1978,3 +1978,45 @@ mod chunk_training_tests {
         Ok(())
     }
 }
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore="requires a physical Direct3D 11 GPU"]
+fn hybrid_gpu_and_cpu_updates_agree()->Result<()>{
+    let mut cpu=Model::new(Config{groups:300,active:1,width:8,chunk:1,seed:73})?;
+    cpu.enable_pathways("electric,banked,chunk-integrated")?;
+    let mut gpu=cpu.clone();
+    let mut backend=HeadBackend::new(TrainingBackend::Gpu,true,RateSchedule::default(),0)?;
+    backend.kernel.as_mut().unwrap().enable_resident(300,8)?;
+    let work=|m:&Model|{
+        let mut w=Workspace::default();w.sparse_momentum=true;w.sparse_router=true;
+        w.group_velocity.resize_with(m.config.groups,||None);
+        w.velocity.resize(m.parameter_count()-m.config.groups*Group::floats(m.config.width)-m.router.len(),0.);
+        w
+    };
+    let(mut a,mut b)=(work(&cpu),work(&gpu));
+    let traces=|m:&Model,round:usize|{
+        let mut s=m.session();let mut input=START;let mut v=Vec::new();
+        // Alternate which head is GPU eligible; verify invalidated mirrors
+        // get refreshed when a previously cold head becomes hot.
+        for (g,n) in [(0,if round%2==0{8}else{2}),(1,if round%2==0{2}else{8}),(2,1)]{
+            for i in 0..n {
+                let byte=b'a'+i as u8;let t=m.trace_on_group(&mut s,input,byte,g);
+                s.observe(&t.probabilities,byte);v.push(t);input=u16::from(byte);
+            }
+        }
+        v
+    };
+    for round in 0..6 {
+        let x=traces(&cpu,round);let y=traces(&gpu,round);
+        update_objective::<true,{usize::MAX}>(&mut cpu,&x,0.04,None,&mut a).unwrap();
+        backend.update(&mut gpu,&y,0.04,None,&mut b)?;
+        for (u,v) in cpu.groups.iter().zip(&gpu.groups){
+            for (x,y) in u.arrays().into_iter().zip(v.arrays()){
+                assert!(x.iter().zip(y).all(|(a,b)|(a-b).abs()<3e-5));
+            }
+        }
+        assert!(cpu.fabric.weights.iter().zip(&gpu.fabric.weights).all(|(a,b)|(a-b).abs()<3e-5));
+    }
+    Ok(())
+}

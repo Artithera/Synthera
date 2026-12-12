@@ -299,3 +299,21 @@ fn ordered_pool_distinguishes_permutations(){
     assert_ne!(a.sum,b.sum);
     assert_eq!(w.len(),PARAMS);
 }
+
+#[cfg(test)]
+#[test]
+fn integrated_drive_and_bank_gradients_match_numeric(){
+    let mut w=initialize(73);extend(&mut w,8,3,Mode::Semantic,73);
+    w[PARAMS+2]=0.3;w[PARAMS+8+2]=-0.2;
+    let context=[0.15;D];let mut grad=vec![0.;w.len()];let mut prior=[0.;D];
+    drive_reverse(&w,&mut grad,8,2,65,&context,0.7,&mut prior);
+    bank_reverse(&w,&mut grad,8,1,65,&context,0.4,&mut prior);
+    let loss=|w:&[f32],c:&V|0.7*drive(w,8,2,65,c)+0.4*bank_score(w,8,1,65,c);
+    for i in [65*D+2,PARAMS+2,PARAMS+8+2,PARAMS+16+D+2]{
+        let old=w[i];w[i]=old+0.001;let a=loss(&w,&context);
+        w[i]=old-0.001;let b=loss(&w,&context);w[i]=old;
+        assert!(((a-b)/0.002-grad[i]).abs()<2e-5);
+    }
+    let mut c=context;c[2]+=0.001;let a=loss(&w,&c);c[2]-=0.002;let b=loss(&w,&c);
+    assert!(((a-b)/0.002-prior[2]).abs()<2e-5);
+}

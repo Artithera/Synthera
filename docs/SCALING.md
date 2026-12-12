@@ -63,3 +63,9 @@ The banked250m preset uses 3,734 groups of width 128 with one active group. It s
 ## Selective GPU head offload
 
 Large banked models (>256 groups) use CPU adjoints for groups with fewer than four records in the window and GPU adjoints for higher reuse groups, prioritizing the most frequently reused within the 32 MiB staging and resident cache limits. CPU-only groups do not transfer a full gradient matrix. The optimizer still normalizes the complete window together and clips a single global norm. Resident mirrors for CPU-updated groups are invalidated selectively. GPU and CPU calibration still chooses based on elapsed update time; all-CPU windows are legal even with GPU requested. CPU remains authoritative and the recurrent forward/backward operations remain on CPU. No hardware speedup is claimed until measured on the owner's GTX 1070. Small-model batches retain the existing selection policy unless staging bounds require a subset.
+
+A short opt-in hardware comparison uses fresh 250M chunk models, identical seed and corpus prefix, and CPU vs selective GPU vs resident selective GPU. It removes each successful child checkpoint after measuring it (reports remain), so it does not keep three large weights files. All children have 180-second cooperative budgets. Run after other training has finished:
+
+```bash
+./target/release/synthera-language.exe gpu-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/gpu-study 32
+```
