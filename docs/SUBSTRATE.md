@@ -1,5 +1,7 @@
 # A continuous substrate for Synthera
 
+See the [forecast and Transformer study](HORIZONS.md) for the current training workspace, optional temporal objectives and matched CPU measurements. The measurements below describe the initial implementation.
+
 The [experimental network](../src/substrate.rs) learns one recurrent transition from streams of observations. An observation is either a vector of 16 normalized numbers or one of 256 symbols. A stream may switch interfaces at any step. The experiment code knows the source of the observation. The router and recurrent populations receive no task label. Language remains a test of useful sequence learning.
 
 **Decision.** Keep the continuous model available separately. The initial results favor it on some tasks. They also show poor generalization to unfamiliar symbolic rules, substantial forgetting and no consistent advantage for growing the number of populations. The original SESF engine remains available with existing checkpoints.

@@ -4,7 +4,9 @@
 
 The **Sparse Electrochemical State Fabric (SESF)** uses sparse populations and persistent neural state. The experimental [continuous substrate](docs/SUBSTRATE.md) accepts numerical observations and discrete symbols through shared interfaces. Each population receives continuous activity and prior context. No neuron is assigned a subject or modality. The original byte engine remains the language baseline and powers Synthera Studio.
 
-**Current evidence.** At 125 ms of measured training CPU time, the adaptive substrate averaged **4.404 bits per byte** on held out mixed prose against **4.722** for the matched electric SESF control. It predicted motion more accurately but struggled with unseen symbolic transformations. Transfer depended on the seed and metric. Greedy text repeated phrases. These short experiments do not establish general intelligence or justify replacing the existing engine.
+**Current evidence.** Sparse gradient storage and revised projection loops reduced mean training wall time by **20% to 26%** across four short tasks. All 12 default checkpoints matched the previous build byte for byte. In a [comparison with small Transformers](docs/HORIZONS.md), the substrate performed better on motion and worse on modular arithmetic. Language results depended on the budget. All models struggled with unfamiliar symbolic rules. Greedy text still repeats phrases.
+
+The substrate can now predict encoded observations one, two and four steps ahead using the same learned map. Longer supervision improved future motion forecasts but increased training cost and hurt immediate motion accuracy. It remains optional.
 
 [Continuous substrate](docs/SUBSTRATE.md) · [Development and GPU results](docs/DEVELOPMENT.md) · [Language results](#research-results) · [Run Synthera](#run-synthera) · [Research library](#research-library)
 
