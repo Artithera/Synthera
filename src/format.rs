@@ -109,6 +109,7 @@ pub(crate) fn open(path: &Path) -> Result<Header> {
         return Err("selective retrieval requires memory weights".into());
     }
     for x in &mut fabric.weights { *x = reader.float()?; }
+    fabric.validate_sources(&config)?;
     let memory = if version == 5 || flags & fabric::RETRIEVAL != 0 {
         let mut weights = [0.0; memory::PARAMS];
         for x in &mut weights { *x = reader.float()?; }

@@ -407,8 +407,8 @@ impl Model {
             || session.bus.len() != self.config.width {
             return Err("invalid online input or session dimensions".into());
         }
-        if self.fabric.trace_readout() && update == OnlineUpdate::All {
-            return Err("trace pathway requires backpropagation for full adaptation; use readout-only or bias-only".into());
+        if (self.fabric.trace_readout() || self.fabric.mesh()) && update == OnlineUpdate::All {
+            return Err("trace and mesh pathways require backpropagation for full adaptation; use readout-only or bias-only".into());
         }
         let count = self.trained_bytes.checked_add(1).ok_or("training byte count overflow")?;
         session.enable_plasticity();
@@ -960,6 +960,10 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
         });
         // Read the left neighbor's old voltage even after overwriting it in
         // place. The first neuron wraps to the group's last old voltage.
+        if fabric.mesh() {
+            session.fabric.old_group.resize(width, 0.0);
+            session.fabric.old_group.copy_from_slice(&session.v[range.clone()]);
+        }
         let mut neighbor = session.v[range.end - 1];
         for j in 0..width {
             let i = begin + j;
@@ -975,6 +979,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 + (b.lateral[j] + fast_lateral) * neighbor
                 + b.relay[j] * session.previous_bus[j]
                 + fabric.extra(&session.fabric, g, j);
+            let drive = if fabric.mesh() { drive + fabric.mesh_drive(g, j, &session.fabric.old_group, &session.previous_bus) } else { drive };
             let activation = (drive * (1.0 + excitability)).tanh();
             let gate = sigmoid(b.gate[j] + 0.12 * old_p + 0.20 * session.surprise);
             let new_v = old_v + gate * (activation - old_v);

@@ -29,7 +29,7 @@ Bits per byte (BPB) measures how much probability the model assigns to the actua
 
 ### Can the model reuse familiar patterns without retrieval?
 
-The [SESF 2.0 study](docs/SESF2.md) keeps every input and prediction at byte resolution. The [direct trace readout experiment](docs/SESF_TRACE.md) tests whether cheaper access to existing recurrent states can improve learning without retrieval. A learned cascade combines electrical, chemical and protein traces. A separate option adjusts the number of active groups using the surprise of the last observed byte. Neither needs a history search or a tokenizer.
+The [SESF 2.0 study](docs/SESF2.md) keeps every input and prediction at byte resolution. The [direct trace readout experiment](docs/SESF_TRACE.md) tests whether cheaper access to existing recurrent states can improve learning without retrieval. Its completed results and the next [sparse connectivity study](docs/SESF_MESH.md) shift the research focus to neural communication. A learned cascade combines electrical, chemical and protein traces. A separate option adjusts the number of active groups using the surprise of the last observed byte. Neither needs a history search or a tokenizer.
 
 On the 256 KiB TinyStories study, adaptive consolidation used **1.48 groups per byte** for familiar contexts and **1.62** for unfamiliar ones. It spent less work on familiar patterns, but the extra trace updates cost more than they saved. On new combinations of familiar parts the simpler voltage control scored **3.959 BPB**, ahead of consolidation at **4.006**.
 

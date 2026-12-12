@@ -391,6 +391,10 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 previous_bus_gradient[j] += drive_grad * params.relay[j];
                 if let Some(path) = &mut pathways {
                     path.drive(&model.fabric, step, g, j, drive_grad, &features);
+                    if model.fabric.mesh() {
+                        path.mesh_drive(&model.fabric, g, j, drive_grad, &cell.old_v, &step.old_bus,
+                            &mut prior_v, &mut previous_bus_gradient);
+                    }
                 }
 
                 grad.embed[step.input as usize * width + j] += drive_grad;
@@ -607,6 +611,7 @@ pub fn train_observed(
                         if let Some(norm) = update_objective::<true, { usize::MAX }>(model, &window, lr, auxiliary.as_mut(), &mut work) {
                             optimizer.record(norm);
                         }
+                        model.fabric.rewire(&model.config, model.trained_bytes + 1, &mut work.velocity);
                         for step in window.drain(..) {session.recycle(step);}
                     }
                     input = target as u16;
@@ -975,5 +980,51 @@ mod trace_readout_tests {
             let gradient = f64::from(weight(&model) - weight(&next)) * 10.0 * norm.max(1.0);
             assert!((gradient - numerical).abs() < 0.0002);
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_learning_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_matches_electric_at_initialization_and_unrolled_gradient() {
+        let cfg = crate::model::Config { groups: 1, active: 1, width: 4, chunk: 1, seed: 101 };
+        let mut control = Model::new(cfg).unwrap();
+        let mut model = control.clone();
+        control.enable_pathways("electric").unwrap();
+        model.enable_pathways("electric,mesh,bind").unwrap();
+        let (mut a, mut b) = (control.session(), model.session());
+        for input in std::iter::once(START).chain(b"abaccaba".iter().map(|&x| u16::from(x))) {
+            assert_eq!(control.predict(&mut a, input), model.predict(&mut b, input));
+        }
+        for w in &mut model.groups[0].head { *w *= 16.0; }
+        model.fabric.weights.fill(0.17);
+        let trace = |m: &Model| {
+            let mut state = m.session();
+            let mut input = START;
+            b"abaccaba".iter().map(|&byte| {
+                let step = m.trace(&mut state, input, byte);
+                input = u16::from(byte);
+                step
+            }).collect::<Vec<_>>()
+        };
+        let loss = |m: &Model| trace(m).iter().map(|s| {
+            -f64::from(s.probabilities[s.target as usize]).ln()
+        }).sum::<f64>() / 8.0;
+        let mut next = model.clone();
+        let norm = update(&mut next, &trace(&model), 0.1).unwrap();
+        let mut nonzero = 0;
+        for i in 0..model.fabric.weights.len() {
+            let mut alt = model.clone();
+            alt.fabric.weights[i] += 0.002;
+            let high = loss(&alt);
+            alt.fabric.weights[i] -= 0.004;
+            let numerical = (high - loss(&alt)) / 0.004;
+            let gradient = f64::from(model.fabric.weights[i] - next.fabric.weights[i]) * 10.0 * norm.max(1.0);
+            assert!((gradient - numerical).abs() < 0.0004, "{i}: {gradient} vs {numerical}");
+            nonzero += usize::from(gradient.abs() > 0.0001);
+        }
+        assert!(nonzero > 0);
     }
 }

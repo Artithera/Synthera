@@ -43,6 +43,16 @@ const TRACE_STUDY: [&str; 6] = [
     "consolidate-one-momentum",
     "standard",
 ];
+const MESH_STUDY: [&str; 8] = [
+    "electric-one-momentum",
+    "mesh-one-momentum",
+    "mesh-bind-one-momentum",
+    "mesh-rewire-one-momentum",
+    "electric-long-one-momentum",
+    "mesh-long-one-momentum",
+    "electric-momentum",
+    "mesh-momentum",
+];
 const HEADER:&str="arm,seed,comparison,trained_bytes,budget_ms,clock,train_seconds,train_cpu_seconds,train_bytes_per_s,bpb,bigram_bpb,accuracy,validation_seconds,validation_cpu_seconds,validation_bytes_per_s,first_prediction_us,routes,retrievals,historical_correct,historical_questions,historical_pairs,historical_total,historical_margin,binding,revision,order,causal,transfer,retention,paired_wins,valid_utf8,samples,repeat8_fraction,copied32,load_ms,generation_bytes_per_s,generation_cpu_seconds,peak_process_bytes,first_bigram_hit_ms,groups_per_byte";
 const VALID: usize = 4096;
 
@@ -50,7 +60,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if args.len() == 7 {
         let arm = args[5].as_str();
         let seed = args[6].parse()?;
-        if !(ARMS.contains(&arm) || STUDY.contains(&arm) || TRACE_STUDY.contains(&arm)) || !SEEDS.contains(&seed) {
+        if !(ARMS.contains(&arm) || STUDY.contains(&arm) || TRACE_STUDY.contains(&arm) || MESH_STUDY.contains(&arm)) || !SEEDS.contains(&seed) {
             return Err("unknown comparison".into());
         }
         return worker(&args[..5], arm, seed);
@@ -58,10 +68,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let (args, arms) = match args {
         [a @ .., study] if a.len() == 5 && study == "intrinsic" => (a, &STUDY[..]),
         [a @ .., study] if a.len() == 5 && study == "trace" => (a, &TRACE_STUDY[..]),
+        [a @ .., study] if a.len() == 5 && study == "mesh" => (a, &MESH_STUDY[..]),
         a if matches!(a.len(), 3 | 5) => (a, &ARMS[..]),
         _ => {
             return Err(
-                "compare TRAIN VALID NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace]]".into(),
+                "compare TRAIN VALID NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh]]".into(),
             )
         }
     };
@@ -176,7 +187,10 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     match variant {
         "scales" | "context" | "relay" | "refresh" | "selective" | "electric" | "consolidate"
         | "recruit" => model.enable_pathways(variant)?,
-        "electric-one" | "electric-bands-one" => model.enable_pathways("electric")?,
+        "electric-one" | "electric-bands-one" | "electric-long-one" => model.enable_pathways("electric")?,
+        "mesh" | "mesh-one" | "mesh-long-one" => model.enable_pathways("electric,mesh")?,
+        "mesh-bind-one" => model.enable_pathways("electric,mesh,bind")?,
+        "mesh-rewire-one" => model.enable_pathways("electric,mesh,rewire")?,
         "trace-one" | "trace-bands-one" => model.enable_pathways("trace")?,
         "electric-recruit" => model.enable_pathways("electric,recruit")?,
         "intrinsic" => model.enable_pathways("consolidate,recruit")?,
@@ -186,7 +200,7 @@ fn worker(args: &[String], arm: &str, seed: u64) -> Result<()> {
     }
     if variant.contains("-bands-") { model.initialize_temporal_bands()?; }
     let learning = train::Learning {
-        credit: if arm == "credit64" { 64 } else { 128 },
+        credit: if arm == "credit64" { 64 } else if variant.contains("-long-") { 256 } else { 128 },
         auxiliary: if arm == "auxiliary" { 0.3 } else { 0. },
         momentum: arm == "momentum" || arm.ends_with("-momentum"),
     };

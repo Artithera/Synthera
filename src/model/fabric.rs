@@ -12,7 +12,10 @@ const CONSOLIDATE: u32 = 64;
 const RECRUIT: u32 = 128;
 pub(crate) const RETRIEVAL: u32 = 256;
 const TRACE_READOUT: u32 = 512;
-const NAMES: [(&str, u32); 9] = [
+const MESH: u32 = 1024;
+const BIND: u32 = 2048;
+const REWIRE: u32 = 4096;
+const NAMES: [(&str, u32); 12] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -22,6 +25,9 @@ const NAMES: [(&str, u32); 9] = [
     ("consolidate", CONSOLIDATE),
     ("recruit", RECRUIT),
     ("trace", TRACE_READOUT),
+    ("mesh", MESH),
+    ("bind", BIND),
+    ("rewire", REWIRE),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -33,6 +39,8 @@ pub(crate) struct Fabric {
     route_offset: usize,
     link_offset: usize,
     composition_offset: usize,
+    mesh_offset: usize,
+    source_offset: usize,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -50,6 +58,7 @@ pub(super) struct State {
     pub last_loss: f32,
     pub novelty: f32,
     pub readout: Vec<f32>,
+    pub old_group: Vec<f32>,
     pub updates: u64,
     candidates: Vec<usize>,
 }
@@ -83,7 +92,7 @@ impl Fabric {
     }
 
     pub fn new(cfg: &Config, flags: u32) -> Result<Self> {
-        if flags == 0 || flags & !(255 | TRACE_READOUT) != 0 {
+        if flags == 0 || flags & !(255 | TRACE_READOUT | MESH | BIND | REWIRE) != 0 {
             return Err("invalid SESF pathway flags".into());
         }
         let mut weights = Vec::new();
@@ -116,12 +125,34 @@ impl Fabric {
             // Direct linear access to the existing traces; initially identical to electric.
             weights.resize(weights.len() + 2 * cfg.width, 0.);
         }
+        if flags & (BIND | REWIRE) != 0 && flags & MESH == 0 {
+            return Err("bind and rewire require mesh".into());
+        }
+        if flags & MESH != 0 && cfg.width < 4 {
+            return Err("mesh requires width of at least four".into());
+        }
+        let mesh_offset = weights.len();
+        let units = cfg.groups * cfg.width;
+        if flags & MESH != 0 {
+            let stride = if flags & BIND != 0 { 5 } else { 4 };
+            weights.resize(weights.len() + stride * units, 0.0);
+        }
+        let source_offset = weights.len();
+        if flags & REWIRE != 0 {
+            for i in 0..units {
+                let j = i % cfg.width;
+                weights.extend([((j + 1) % cfg.width) as f32,
+                    ((j + cfg.width / 2) % cfg.width) as f32]);
+            }
+        }
         Ok(Self {
             flags,
             weights,
             route_offset,
             link_offset,
             composition_offset,
+            mesh_offset,
+            source_offset,
         })
     }
     pub fn spec(&self) -> String {
@@ -164,6 +195,75 @@ impl Fabric {
     }
     pub fn trace_gradient<'a>(&self, j: usize, d: &'a mut [f32]) -> &'a mut [f32] {
         &mut d[self.composition_offset + 2 * j..][..2]
+    }
+    pub fn mesh(&self) -> bool {
+        self.flags & MESH != 0
+    }
+    fn binding(&self) -> bool {
+        self.flags & BIND != 0
+    }
+    fn rewires(&self) -> bool {
+        self.flags & REWIRE != 0
+    }
+    fn mesh_stride(&self) -> usize {
+        if self.binding() { 5 } else { 4 }
+    }
+    fn mesh_sources(&self, width: usize, group: usize, j: usize) -> [usize; 2] {
+        if self.rewires() {
+            let at = self.source_offset + 2 * (group * width + j);
+            [self.weights[at] as usize, self.weights[at + 1] as usize]
+        } else {
+            [(j + 1) % width, (j + width / 2) % width]
+        }
+    }
+    pub(crate) fn validate_sources(&self, cfg: &Config) -> Result<()> {
+        if self.rewires() {
+            for (i, pair) in self.weights[self.source_offset..].chunks_exact(2).enumerate() {
+                let j = i % cfg.width;
+                let neighbor = (j + cfg.width - 1) % cfg.width;
+                if pair.iter().any(|&x| !x.is_finite() || x < 0.0
+                    || x >= cfg.width as f32 || x.fract() != 0.0
+                    || x as usize == j || x as usize == neighbor) || pair[0] == pair[1] {
+                    return Err("invalid mesh source index".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn mesh_drive(&self, group: usize, j: usize, old: &[f32], bus: &[f32]) -> f32 {
+        let width = old.len();
+        let [a, b] = self.mesh_sources(width, group, j);
+        let at = self.mesh_offset + (group * width + j) * self.mesh_stride();
+        let w = &self.weights[at..at + self.mesh_stride()];
+        let x = old[a];
+        let y = old[b];
+        let u = bus[(j + 1) % width];
+        let v = bus[(j + width / 2) % width];
+        let mut drive = w[0] * x + w[1] * y + w[2] * u + w[3] * v;
+        if self.binding() { drive += w[4] * 16.0 * x * y; }
+        drive
+    }
+    // Rewire only weak local edges at bounded optimizer boundaries. Indices
+    // are checkpointed in the fabric vector, never differentiated.
+    pub(crate) fn rewire(&mut self, cfg: &Config, bytes: u64, velocity: &mut [f32]) {
+        if !self.rewires() || bytes == 0 || bytes % 4096 != 0 { return; }
+        let stride = self.mesh_stride();
+        let round = bytes / 4096;
+        for g in 0..cfg.groups {
+            let j = ((round as usize).wrapping_add(g.wrapping_mul(7))) % cfg.width;
+            let at = self.mesh_offset + (g * cfg.width + j) * stride;
+            let k = usize::from(self.weights[at + 1].abs() < self.weights[at].abs());
+            let current = self.mesh_sources(cfg.width, g, j);
+            if self.weights[at + k].abs() > 0.02 { continue; }
+            let neighbor = (j + cfg.width - 1) % cfg.width;
+            let start = ((round as usize).wrapping_mul(13).wrapping_add(g.wrapping_mul(17)).wrapping_add(j)) % cfg.width;
+            if let Some(source) = (0..cfg.width).map(|d| (start + d) % cfg.width)
+                .find(|&s| s != j && s != neighbor && !current.contains(&s)) {
+                self.weights[self.source_offset + 2 * (g * cfg.width + j) + k] = source as f32;
+                self.weights[at + k] = 0.0;
+                if !velocity.is_empty() { velocity[at + k] = 0.0; }
+            }
+        }
     }
     pub fn composition(&self, j: usize) -> &[f32] {
         &self.weights[self.composition_offset + 10 * j..][..10]
@@ -340,6 +440,29 @@ impl Backward {
             let gate = f.weights[i].tanh();
             self.grad[i] += delta * features[c] * (1. - gate * gate);
             self.compressed[c] += delta * gate;
+        }
+    }
+    pub fn mesh_drive(&mut self, f: &Fabric, group: usize, j: usize, delta: f32,
+                      old: &[f32], bus: &[f32], prior: &mut [f32], previous: &mut [f32]) {
+        let width = old.len();
+        let [a, b] = f.mesh_sources(width, group, j);
+        let u = (j + 1) % width;
+        let v = (j + width / 2) % width;
+        let at = f.mesh_offset + (group * width + j) * f.mesh_stride();
+        let w = &f.weights[at..at + f.mesh_stride()];
+        let d = &mut self.grad[at..at + f.mesh_stride()];
+        d[0] += delta * old[a];
+        d[1] += delta * old[b];
+        d[2] += delta * bus[u];
+        d[3] += delta * bus[v];
+        prior[a] += delta * w[0];
+        prior[b] += delta * w[1];
+        previous[u] += delta * w[2];
+        previous[v] += delta * w[3];
+        if f.binding() {
+            d[4] += delta * 16.0 * old[a] * old[b];
+            prior[a] += delta * w[4] * 16.0 * old[b];
+            prior[b] += delta * w[4] * 16.0 * old[a];
         }
     }
     pub fn finish(&self, previous: &mut [f32]) {

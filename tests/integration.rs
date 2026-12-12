@@ -59,7 +59,7 @@ fn v6_combined_pathways_momentum_resume_and_lazy_equivalence() {
     bytes[48]=255;
     fs::write(root.join("conflict.synthera"),&bytes).unwrap();
     assert!(Model::load(&root.join("conflict.synthera")).err().unwrap().to_string().contains("choose electric, consolidate or trace"));
-    bytes[49] |= 4; // Unknown flag above retrieval and trace readout.
+    bytes[49] |= 32; // Unknown flag above all implemented pathways.
     fs::write(root.join("invalid.synthera"),bytes).unwrap();
     assert!(Model::load(&root.join("invalid.synthera")).err().unwrap().to_string().contains("invalid SESF"));
     fs::remove_dir_all(root).unwrap();
@@ -413,6 +413,38 @@ fn direct_trace_checkpoint_and_temporal_initialization() {
     let mut state = restored.session();
     assert!(restored.adapt_step(&mut state, START, b'a', 0.01).is_err());
     restored.adapt_step_with_update(&mut state, START, b'a', 0.01, OnlineUpdate::ReadoutOnly).unwrap();
+    drop(lazy);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mesh_rewiring_checkpoint_and_lazy_prediction() {
+    use synthera::train::{train_configured, Learning};
+    let root = workspace("mesh");
+    let corpus = root.join("train.txt");
+    let path = root.join("mesh.synthera");
+    fs::write(&corpus, b"Blue birds fly east. Red birds fly west. ".repeat(120)).unwrap();
+    let mut model = Model::new(small_config()).unwrap();
+    assert!(model.enable_pathways("rewire").is_err());
+    model.enable_pathways("electric,mesh,bind,rewire").unwrap();
+    assert!(!model.has_memory());
+    model.set_routing_interval(1).unwrap();
+    train_configured(&mut model, &corpus, 1, 0.04,
+        Learning { credit: 128, auxiliary: 0.0, momentum: true }, |_| Ok(())).unwrap();
+    model.save(&path).unwrap();
+    let eager = Model::load(&path).unwrap();
+    let mut lazy = LazyModel::load(&path, 2).unwrap();
+    assert_eq!(eager.pathways(), "electric,mesh,bind,rewire");
+    let (mut a, mut b) = (eager.session(), lazy.session());
+    let mut input = START;
+    for byte in b"New birds fly together." {
+        let p = eager.predict(&mut a, input);
+        assert_eq!(p, lazy.predict(&mut b, input).unwrap());
+        assert!(lazy.resident_groups() <= 2);
+        a.observe(&p, *byte);
+        b.observe(&p, *byte);
+        input = u16::from(*byte);
+    }
     drop(lazy);
     fs::remove_dir_all(root).unwrap();
 }

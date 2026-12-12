@@ -136,8 +136,8 @@ fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum --curriculum off|mixed");
-        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace");
-        println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace]]");
+        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire");
+        println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh]]");
         return Ok(());
     }
     let mut flags = std::collections::BTreeMap::new();
