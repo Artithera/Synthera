@@ -330,6 +330,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             c.reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),trace,
                 step.input,&dlogits,&mut dbus,detach,mode,chunk_means);
         }
+        let mut prior_chunk=[0.;crate::model::chunk::D];
         // Cross entropy -> output heads, differentiable routing gains and state.
         for (slot, cell) in step.cells.iter().enumerate() {
             let g = cell.index;
@@ -378,6 +379,11 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             let index = step.input as usize * cfg.groups + g;
             let delta = d_gain * cell.gain * (1.0 - cell.gain * 0.5);
             router_grad(index,delta);
+            if chunk_mode==Some(crate::model::chunk::Mode::Semantic) {
+                let tr=step.chunk.as_ref().unwrap();let path=pathways.as_mut().unwrap();
+                crate::model::chunk::bank_reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),width,
+                    crate::model::bank_of(g,cfg.groups),step.input,tr.prior_context(),delta,&mut prior_chunk);
+            }
             if let Some(path) = &mut pathways { path.gain(&model.fabric, g, delta, &features); }
         }
 
@@ -461,6 +467,10 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                     }
                 }
 
+                if chunk_mode.is_some_and(crate::model::chunk::Mode::integrated) {
+                    let tr=step.chunk.as_ref().unwrap();let path=pathways.as_mut().unwrap();
+                    crate::model::chunk::drive_reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),width,j,step.input,tr.prior_context(),drive_grad,&mut prior_chunk);
+                }
                 grad.embed[step.input as usize * width + j] += drive_grad;
                 grad.electrical[j] += drive_grad * cell.old_v[j];
                 grad.chemical[j] += drive_grad * cell.old_c[j];
@@ -471,6 +481,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             }
             dv[base..base + width].copy_from_slice(&prior_v);
         }
+        if chunk_mode.is_some_and(crate::model::chunk::Mode::integrated) {chunk.as_mut().unwrap().add_prior_context(&prior_chunk);}
         if let Some(path) = &pathways { path.finish(&mut previous_bus_gradient); }
         std::mem::swap(&mut dbus, &mut previous_bus_gradient);
     }

@@ -2,7 +2,7 @@
 //! including during training. Boundary choices are detached; confidence
 //! smoothing and a mean-rate regularizer train the cosine router.
 use super::{Rng,INPUTS,VOCAB,sigmoid};
-const D:usize=32;
+pub(crate) const D:usize=32;
 const EMB:usize=INPUTS*D;
 const STAGE:usize=1+2*D+2*D*D;
 const HEAD:usize=EMB+2*STAGE;
@@ -10,7 +10,7 @@ pub(crate) const PARAMS:usize=HEAD+VOCAB*D;
 const SCALE:f32=0.176776695;
 const TARGET:f32=0.25;
 const RATIO:f32=0.03;
-type V=[f32;D];
+pub(crate) type V=[f32;D];
 #[derive(Clone,Copy,Default,Debug)]
 struct Stage {
     prev:V,sum:V,h:V,smooth:V,count:usize,
@@ -27,7 +27,7 @@ struct Event {
 }
 #[derive(Clone,Debug)]
 pub(crate) struct Trace {
-    x:V,features:V,
+    x:V,features:V,prior_context:V,
     medium:Option<Event>,slow:Option<Event>,
 }
 impl Trace {
@@ -36,7 +36,51 @@ impl Trace {
     }
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(crate) enum Mode { Learned,Fixed,Local }
+pub(crate) enum Mode { Learned,Fixed,Local,Ordered,Integrated,Semantic }
+impl Mode {
+    pub(crate) fn ordered(self)->bool {matches!(self,Self::Ordered|Self::Integrated|Self::Semantic)}
+    pub(crate) fn integrated(self)->bool {matches!(self,Self::Integrated|Self::Semantic)}
+    fn learned(self)->bool {self!=Self::Fixed && self!=Self::Local}
+}
+impl State {
+    pub(crate) fn context(&self)->V {
+        std::array::from_fn(|j|self.x[j]+0.5*self.stages[0].smooth[j]+0.5*self.stages[1].smooth[j])
+    }
+}
+impl Trace {
+    pub(crate) fn prior_context(&self)->&V {&self.prior_context}
+}
+pub(crate) fn embedding(w:&[f32],input:u16)->&[f32] {&w[input as usize*D..(input as usize+1)*D]}
+fn lane(j:usize,pos:usize,mode:Mode)->usize {if mode.ordered(){(j+pos*7)%D}else{j}}
+pub(crate) fn extend(w:&mut Vec<f32>,width:usize,banks:usize,mode:Mode,seed:u64){
+    if !mode.integrated(){return;}
+    w.resize(PARAMS+2*width,0.);
+    if mode==Mode::Semantic {
+        let mut rng=Rng::new(seed^0x8a7b5913);
+        w.extend((0..banks*D).map(|_|(rng.float()-0.5)*0.2));
+    }
+}
+pub(crate) fn bank_score(w:&[f32],width:usize,bank:usize,input:u16,context:&V)->f32 {
+    let at=PARAMS+2*width+bank*D;
+    let e=embedding(w,input);
+    w[at..at+D].iter().zip(e.iter().zip(context)).map(|(k,(a,b))|k*(a+b)).sum::<f32>()*SCALE
+}
+pub(crate) fn drive(w:&[f32],width:usize,j:usize,input:u16,context:&V)->f32 {
+    w[PARAMS+j]*embedding(w,input)[j%D]+w[PARAMS+width+j]*context[j%D]
+}
+pub(crate) fn drive_reverse(w:&[f32],grad:&mut[f32],width:usize,j:usize,input:u16,context:&V,delta:f32,prior:&mut V){
+    let lane=j%D;let e=input as usize*D+lane;
+    grad[PARAMS+j]+=delta*w[e];grad[PARAMS+width+j]+=delta*context[lane];
+    grad[e]+=delta*w[PARAMS+j];prior[lane]+=delta*w[PARAMS+width+j];
+}
+pub(crate) fn bank_reverse(w:&[f32],grad:&mut[f32],width:usize,bank:usize,input:u16,context:&V,delta:f32,prior:&mut V){
+    let at=PARAMS+2*width+bank*D;
+    for j in 0..D {
+        let e=input as usize*D+j;
+        grad[at+j]+=delta*SCALE*(w[e]+context[j]);
+        let d=delta*SCALE*w[at+j];grad[e]+=d;prior[j]+=d;
+    }
+}
 pub(crate) fn initialize(seed:u64)->Vec<f32>{
     let mut rng=Rng::new(seed^0xb8ac_4213);
     let mut w=vec![0.;PARAMS];
@@ -84,7 +128,8 @@ fn step(w:&[f32],st:&mut Stage,input:&V,mode:Mode,max:usize)->Event {
         for j in 0..D {st.smooth[j]=old.smooth[j]+alpha*(h[j]-old.smooth[j]);}
         st.h=h;st.sum=*input;st.count=1;
     } else {
-        for j in 0..D {st.sum[j]+=input[j];}
+        // Position-dependent permutation preserves order at linear cost.
+        for j in 0..D {st.sum[lane(j,old.count,mode)]+=input[j];}
         st.count+=1;
     }
     st.prev=*input;
@@ -92,6 +137,7 @@ fn step(w:&[f32],st:&mut Stage,input:&V,mode:Mode,max:usize)->Event {
 }
 pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
     logits:&mut[f32;VOCAB],mode:Mode,record:bool)->Option<Box<Trace>> {
+    let prior_context=if mode.integrated(){st.context()}else{[0.;D]};
     let old_x=st.x;let mut x=[0.;D];
     for j in 0..D {
         x[j]=(w[input as usize*D+j]+0.6*old_x[j]+0.2*old_x[(j+D-1)%D]+2.*bus[j%bus.len()]).tanh();
@@ -113,11 +159,11 @@ pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
     }
     let mut features=x;
     for j in 0..D {features[j]+=0.5*st.stages[0].smooth[j]+0.5*st.stages[1].smooth[j];}
-    for (row,logit) in w[HEAD..].chunks_exact(D).zip(logits.iter_mut()) {
+    for (row,logit) in w[HEAD..PARAMS].chunks_exact(D).zip(logits.iter_mut()) {
         *logit+=SCALE*row.iter().zip(features).map(|(a,b)|a*b).sum::<f32>();
     }
     st.x=x;st.steps+=1;
-    record.then(||Box::new(Trace{x,features,medium,slow}))
+    record.then(||Box::new(Trace{x,features,prior_context,medium,slow}))
 }
 #[derive(Clone,Copy,Default)]
 struct Adj {prev:V,sum:V,h:V,smooth:V}
@@ -126,7 +172,7 @@ pub(crate) struct Backward {x:V,stages:[Adj;2]}
 fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32)->V {
     let d=*adj;let mut old=Adj::default();
     let mut dx=[0.;D];let mut dp=0.;
-    for j in 0..D {dx[j]=d.prev[j]+d.sum[j];}
+    for j in 0..D {dx[j]=d.prev[j]+d.sum[lane(j,if e.event{0}else{e.old.count},mode)];}
     if e.event {
         let alpha=0.5+0.5*e.p;
         let a=1+2*D;let inv=1./e.old.count as f32;
@@ -141,7 +187,7 @@ fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32
             }
         }
     } else {old.sum=d.sum;old.h=d.h;old.smooth=d.smooth;}
-    if e.eligible && mode==Mode::Learned {
+    if e.eligible && mode.learned() {
         // Smoothing supplies the task gradient at actual boundaries. The
         // mean-rate objective supplies a gradient at every eligible input.
         dp+=2.*RATIO*(mean-TARGET);
@@ -158,20 +204,21 @@ fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32
     *adj=old;dx
 }
 impl Backward {
+    pub(crate) fn add_prior_context(&mut self,prior:&V){
+        for j in 0..D {self.x[j]+=prior[j];self.stages[0].smooth[j]+=0.5*prior[j];self.stages[1].smooth[j]+=0.5*prior[j];}
+    }
     pub(crate) fn reverse(&mut self,w:&[f32],grad:&mut[f32],tr:&Trace,input:u16,
         error:&[f32;VOCAB],dbus:&mut[f32],detach:bool,mode:Mode,means:[f32;2]){
         if detach {*self=Self::default();}
         let mut dx=self.x;
-        for (y,&e) in error.iter().enumerate(){
-            let at=HEAD+y*D;let d=e*SCALE;
-            for j in 0..D {
-                grad[at+j]+=d*tr.features[j];
-                let v=d*w[at+j];dx[j]+=v;
-                if mode!=Mode::Local {
-                    self.stages[0].smooth[j]+=0.5*v;self.stages[1].smooth[j]+=0.5*v;
-                }
-            }
+        let mut shared=[0.;D];
+        // Contiguous output rows; accumulate a single shared adjoint.
+        for ((row,drow),&e) in w[HEAD..PARAMS].chunks_exact(D).zip(grad[HEAD..PARAMS].chunks_exact_mut(D)).zip(error) {
+            let d=e*SCALE;
+            for (g,&x) in drow.iter_mut().zip(&tr.features){*g+=d*x;}
+            for ((a,b),&v) in dx.iter_mut().zip(&mut shared).zip(row){let z=d*v;*a+=z;*b+=z;}
         }
+        if mode!=Mode::Local {for j in 0..D {self.stages[0].smooth[j]+=0.5*shared[j];self.stages[1].smooth[j]+=0.5*shared[j];}}
         if let Some(s)=&tr.slow {
             let ds=reverse_step(&w[EMB+STAGE..HEAD],&mut grad[EMB+STAGE..HEAD],
                 s,&mut self.stages[1],mode,means[1]);
@@ -239,4 +286,16 @@ mod tests {
             assert!(((a-c)/0.004-grad[i]).abs()<0.0003,"parameter {i}: {} vs {}",(a-c)/0.004,grad[i]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_pool_distinguishes_permutations(){
+    let w=initialize(73);let mut a=Stage::default();let mut b=Stage::default();
+    let mut x=[0.;D];x[0]=1.;let mut y=[0.;D];y[1]=1.;
+    // Test the ordered accumulator directly, independently of the router.
+    for j in 0..D {a.sum[j]+=x[j];b.sum[j]+=y[j];}
+    for j in 0..D {a.sum[lane(j,1,Mode::Ordered)]+=y[j];b.sum[lane(j,1,Mode::Ordered)]+=x[j];}
+    assert_ne!(a.sum,b.sum);
+    assert_eq!(w.len(),PARAMS);
 }

@@ -865,6 +865,22 @@ fn route_banked(config: &Config, router: &[f32], session: &mut Session, input: u
     let key = (u64::from(session.fabric.previous_input)*257+u64::from(input))
         .wrapping_mul(0x9e3779b97f4a7c15);
     let bank = ((key ^ (key >> 32)) % banks as u64) as usize;
+    route_bank(config,router,session,input,bank,banks);
+}
+
+pub(crate) fn bank_of(group:usize,groups:usize)->usize {
+    ((group+1)*groups.div_ceil(64)-1)/groups
+}
+fn route_semantic(config:&Config,router:&[f32],session:&mut Session,input:u16,w:&[f32]){
+    let banks=config.groups.div_ceil(64);
+    let context=session.chunk.context();
+    // Deterministic sparse exploration, independent of the prediction target.
+    let bank=if session.ticks%16==0 {((session.ticks/16)%banks as u64) as usize}
+        else {(0..banks).map(|b|(b,chunk::bank_score(w,config.width,b,input,&context)))
+            .max_by(|a,b|a.1.total_cmp(&b.1).then_with(||b.0.cmp(&a.0))).unwrap().0};
+    route_bank(config,router,session,input,bank,banks);
+}
+fn route_bank(config:&Config,router:&[f32],session:&mut Session,input:u16,bank:usize,banks:usize){
     let begin = bank*config.groups/banks;
     let end = (bank+1)*config.groups/banks;
     let row = &router[input as usize*config.groups..][..config.groups];
@@ -963,6 +979,8 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
         Vec::new()
     };
     let mut logits = *bias;
+    let integrated=fabric.chunk_mode().is_some_and(chunk::Mode::integrated);
+    let shared_context=if integrated {session.chunk.context()}else{[0.;chunk::D]};
     let active=session.selected.len();
     cells.truncate(active);
     let scale = ((active * width) as f32).sqrt().recip();
@@ -971,8 +989,11 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
         let b = group(g);
         let begin = g * width;
         let range = begin..begin + width;
+        let semantic_gain=if fabric.chunk_mode()==Some(chunk::Mode::Semantic){
+            chunk::bank_score(fabric.hierarchy_weights(),width,bank_of(g,config.groups),input,&shared_context)
+        }else{0.};
         let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]
-            + session.fabric.offsets.get(g).copied().unwrap_or(0.));
+            + session.fabric.offsets.get(g).copied().unwrap_or(0.)+semantic_gain);
         let mut record = RECORD.then(|| {
             if slot == cells.len() {
                 cells.push(CellTrace {
@@ -1012,7 +1033,8 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 + b.protein[j] * old_p
                 + (b.lateral[j] + fast_lateral) * neighbor
                 + b.relay[j] * session.previous_bus[j]
-                + fabric.extra(&session.fabric, g, j);
+                + fabric.extra(&session.fabric, g, j)
+                + if integrated {chunk::drive(fabric.hierarchy_weights(),width,j,input,&shared_context)}else{0.};
             let drive = if fabric.mesh() { drive + fabric.mesh_drive(g, j, &session.fabric.old_group, &session.previous_bus) } else { drive };
             let activation = (drive * (1.0 + excitability)).tanh();
             let gate = sigmoid(b.gate[j] + 0.12 * old_p + 0.20 * session.surprise);
