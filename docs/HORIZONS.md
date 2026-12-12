@@ -124,3 +124,26 @@ Run each study in a fresh directory. The first three reuse the matched exposure 
 The transfer study uses a new episodic binding task. Each episode demonstrates two distinct arbitrary key/value pairs and then queries one key. Held out pairs reverse the parity relationship used to construct training pairs; both counterfactual examples have the same query, but swap demonstrated values. No task labels enter the network. The evaluator compares both candidate outputs and separately reports exact predictions. Continuous sources use one active channel per observation; symbolic targets use distinct learned symbol embeddings. Six arms compare target only, equal total exposure target only, ordered or scrambled continuous pretraining, and ordered or scrambled pretraining with relation features. Each arm uses 1,024 target episodes and where applicable 1,024 source or extra target episodes. The source histogram is unchanged by scrambling. The report measures paired query success before and after target training, source retention and unseen symbol remapping as a separate diagnostic. The remapped symbol embeddings and outputs have not been trained, so failure cannot alone establish a lack of abstract knowledge. Training time excludes intervening evaluation. This is a bounded proof of concept (18 runs, cooperative 60 second parent limit), not broad general intelligence validation.
 
 All new mechanisms remain experimental. No new quality, speed, compilation, Linux or physical GPU claim is made until tests and studies are run. Preserve the previous checkpoints and use the default model as a control.
+
+
+## Latest measured results and decisions
+
+The uploaded Windows comparison CSVs for revision 6017874 / 5e5f1d0 contain 252 relation, width and routing worker runs (108 + 60 + 84) and 18 transfer runs. At 16,384 observations, hierarchical routing at 1,024 eligible populations reduced mean training time from 184.45 to 66.13 ms on motion, 166.60 to 60.94 ms on mathematics, 230.00 to 126.76 ms on symbols and 223.19 to 121.32 ms on language. Language BPB worsened from 4.2316 to 4.3180. Width 128 required 1,817.63 ms versus 127.55 ms at width 16 for a small prose loss improvement (4.1800 versus 4.3316). Symbolic loss worsened from 7.7622 to 11.8908. Relational sampled forecast reached 4.1152 prose BPB in 136.04 ms versus adaptive 4.2860 in 110.34 ms; it substantially worsened unseen-symbol loss. The reversed-correlation binding benchmark yielded zero exact target accuracy across all arms; no demonstrated transfer. No variant replaces the default.
+
+The physical GPU frozen readout test passed. CPU 66.0194 ms versus GPU 82.4688 ms (initialization 1513.3509 ms), both 6.688318 BPB, maximum probability error 2.68e-7, sampled VRAM 10.05 MiB, upload 1,222,592 bytes and readback 17,408 bytes over 64 dispatches. That is the serial baseline, not evidence of a GPU training speed advantage.
+
+## Next experiments
+
+```bash
+S=./target/release/synthera-substrate.exe
+T=data/diverse-v2/train/mixed.txt
+V=data/diverse-v2/validation/mixed.txt
+"$S" next-study "$T" "$V" experiments/next-v1
+"$S" language-long-study "$T" "$V" experiments/language-long-v1
+"$S" transfer-study experiments/transfer-v2
+"$S" readout-study "$T" "$V" experiments/readout-v2
+```
+
+Next study: eight arms (96 workers), fixed, relation forecast, transient binding, rank-four width 32 and 64, hierarchical and balanced 1,024, and conservative growth. Use the same exposure and CPU endpoints. The longer language study uses four arms and three seeds, up to 128 KiB and one second CPU endpoint (if reached) with 16 KiB exposure checkpoints; compare fixed, combined, relation forecast and the two block Transformer. Each uses the same ordered corpus prefix. These are short bounded studies, not training of a large language model.
+
+Transfer v2 separates familiar-distribution examples (may repeat training mappings), held-out within-distribution combinations (partition invariant under counterfactual swap), and reversed correlations. It adds binding-enabled ordered and scrambled pretraining controls. The remapped symbol test still uses unseen embeddings, and is secondary. All new experiments remain unvalidated until run.

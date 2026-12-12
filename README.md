@@ -293,3 +293,6 @@ Use `synthera-language batch-study TRAIN VALID NEW_DIRECTORY` for a short local 
 See [Scaling research](docs/SCALING.md) for the experimental `banked1b` preset, `scale-check`, `optimizer-grid`, learning schedules and optional GPU resident head cache. The billion parameter shape keeps FP32 weights in host RAM and is not a validated quality or throughput claim.
 
 Experimental shared context and dynamic hierarchy: [research notes, controls and local study](docs/HIERARCHY.md). Existing checkpoints and default pathways remain unchanged.
+
+
+**Next scaling milestone:** approximately 500M stored parameters. The original byte trainer provides `banked500m`; the continuous substrate has a separate 499,994,752-coefficient CPU smoke check. See [500M scale checks](docs/SCALING.md#500-million-parameter-pilots), [parallel GPU readout](docs/SUBSTRATE.md#parallel-resident-readout) and [next experiments](docs/HORIZONS.md#next-experiments). Neither model has been trained at this capacity yet. Full recurrent GPU training remains a research priority.

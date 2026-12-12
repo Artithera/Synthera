@@ -183,3 +183,23 @@ cargo test --release --locked resident_readout_matches_cpu -- --ignored --nocapt
 ```
 
 The optional fourth study argument is an existing width 16 default architecture checkpoint with fixed eligibility. The study trains 16 KiB in 512 observation batches and evaluates 4 KiB. It records initialization and synchronized training times separately, probability parity, upload and readback bytes and dispatch count. It is a frozen readout comparison, not a benchmark of full neural training. Physical GPU correctness and performance remain unverified for this revision.
+
+
+## Experimental binding, factorization and population maturity
+
+`--binding on` enables a transient distributed association matrix. It reads the current encoded observation before writing the previous-to-current association with a decayed normalized delta update. The retrieved activity enters the learned recurrent context projection. The associative state is not a token cache, is not saved as model weights, and resets with shared context. Its reads and writes are detached for weight gradient computation. This is an experimental mechanism, not demonstrated abstract reasoning.
+
+`--factorized on` replaces each local and context dense matrix multiply with two rank-four linear projections. The backward pass differentiates both factors. The legacy matrix spans remain allocated in v9, with unused coefficients zero initialized and unused by inference; effective trainable parameter count and active projection count exclude this padding. It reduces arithmetic, not stored file size or gradient buffer span yet. Width 32 and 64 factorized candidates are compared against the validated width 16 baseline.
+
+`--balanced on` adds a modest log visit penalty during fine routing competition, without changing the gain's derivative through the selected key. `--growth mature` requires four times the configured stage exposure and a 15% forecast-error decrease before recruiting one population. This more conservative gate is still a proxy for maturity, not a verified capability threshold.
+
+The population limit is now 16,384. Width 128 at that limit can require over 2 GiB of FP32 storage. Allocation uses a fallible reservation; checkpoint loads check exact size before allocating and skip random initialization. See [500M scale checks](SCALING.md#500-million-parameter-pilots).
+
+## Parallel resident readout
+
+The optimized Windows readout trainer uses 16 observation gradient tiles (up to 32 independent groups per batch), followed by a reduction and globally clipped update. The serial shader is retained as a control. Pure symbol batches send one float per input instead of 17; mixed observations use the existing representation. Each update now uses three dispatches rather than two, with about 544 KiB of extra gradient scratch at the maximum batch. The final readback is unchanged at 17,408 bytes. The benchmark reports CPU, serial GPU and parallel GPU times, initialization, transfer counts and prediction parity. The parallel path is experimental, and full recurrent GPU credit remains an open milestone.
+
+```bash
+cargo test --release --locked parallel_readout_matches_serial_and_cpu_partial_batch -- --ignored --nocapture
+./target/release/synthera-substrate.exe readout-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/readout-v2
+```

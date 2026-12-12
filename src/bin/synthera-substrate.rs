@@ -563,7 +563,7 @@ fn run() -> Result<()> {
         Some("worker") => worker(&args[1..],false),
         Some("budget-worker") => worker(&args[1..],true),
         Some("generate") if args.len()==3=>stream::generate(&args[1],&args[2]),
-        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study TRAIN VALID NEW_DIRECTORY, transfer-study NEW_DIRECTORY, scale-check TRAIN VALID NEW_DIRECTORY [50m|500m] [KiB], generate MODEL PROMPT, readout-study TRAIN VALID NEW_DIRECTORY [MODEL] or gpu-check MODEL FILE TASK (Windows)".into()),
+        _ => Err("use train-stream TRAIN VALID NEW_MODEL [PRIOR_MODEL] [--option VALUE ...], predict-stream MODEL INPUT, study TRAIN VALID NEW_DIRECTORY [KiB], budget TRAIN VALID NEW_DIRECTORY [KiB], compare TRAIN VALID NEW_DIRECTORY, rule-study TRAIN VALID NEW_DIRECTORY, capacity-study/relational-study/width-study/routing-study/next-study/language-long-study TRAIN VALID NEW_DIRECTORY, transfer-study NEW_DIRECTORY, scale-check TRAIN VALID NEW_DIRECTORY [50m|500m] [KiB], generate MODEL PROMPT, readout-study TRAIN VALID NEW_DIRECTORY [MODEL] or gpu-check MODEL FILE TASK (Windows)".into()),
     }
 }
 fn main() {

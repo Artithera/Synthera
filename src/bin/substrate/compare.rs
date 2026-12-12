@@ -19,6 +19,7 @@ const RELATION_ARMS:[&str;9]=["adaptive","fixed","combined","relational","relati
 const WIDTH_ARMS:[&str;5]=["fixed","wide32","wide64","wide128","tf2"];
 const ROUTE_ARMS:[&str;7]=["fixed","all256","all1024","hier256","hier1024","grow-double","grow-gradual"];
 const NEXT_ARMS:[&str;8]=["fixed","relation-forecast","binding","factor32","factor64","hier1024","balanced1024","grow-mature"];
+const LONG_ARMS:[&str;4]=["fixed","combined","relation-forecast","tf2"];
 const EXPOSURE: usize = 16 * 1024;
 const POOL: usize = 128 * 1024;
 const BUDGET: Duration = Duration::from_millis(125);
@@ -238,6 +239,7 @@ pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
         "width"=>(&WIDTH_ARMS,&TASKS),
         "routing"=>(&ROUTE_ARMS,&TASKS),
         "next"=>(&NEXT_ARMS,&TASKS),
+        "language-long"=>(&LONG_ARMS,&["language"]),
         _=>return Err("invalid study kind".into()),
     };
     cpu()?;
@@ -295,6 +297,7 @@ pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
                     .arg(arm)
                     .arg(seed.to_string())
                     .arg(rate.to_string())
+                    .arg(if kind=="language-long"{"long"}else{"short"})
                     .output()?;
                 if !result.status.success() {
                     return Err(format!(
@@ -315,9 +318,14 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 pub(super) fn worker(args: &[String]) -> Result<()> {
-    if args.len() != 5 {
+    if !matches!(args.len(),5|6){
         return Err("invalid comparison worker".into());
     }
+    let long=match args.get(5).map(String::as_str).unwrap_or("short"){
+        "short"=>false,"long"=>true,_=>return Err("invalid comparison endpoint".into())
+    };
+    let exposure_limit=if long{POOL}else{EXPOSURE};
+    let cpu_budget=if long{Duration::from_secs(1)}else{BUDGET};
     let root = Path::new(&args[0]);
     let (task, arm) = (args[1].as_str(), args[2].as_str());
     let seed = args[3].parse()?;
@@ -353,8 +361,8 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
         if current >= Duration::from_secs(5) || worker_start.elapsed()>=Duration::from_secs(30) {
             return Err("worker time limit".into());
         }
-        let budget = !timed && current >= BUDGET;
-        let exposure = n <= EXPOSURE && n % 4096 == 0;
+        let budget = !timed && current >= cpu_budget;
+        let exposure = n <= exposure_limit && n % (if long{16384}else{4096}) == 0;
         if !(exposure || budget) {
             continue;
         }
@@ -386,7 +394,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
                 goal(task),loss<=goal(task),s.accuracy(),ms(elapsed),ms(spent),updates as f64/n as f64);
         }
         timed |= budget;
-        if timed && n >= EXPOSURE {
+        if timed && n >= exposure_limit {
             return Ok(());
         }
         clock = Instant::now();
@@ -395,7 +403,7 @@ pub(super) fn worker(args: &[String]) -> Result<()> {
     // A fast candidate may finish the whole finite corpus before the clock
     // reaches the requested CPU endpoint. Report that missing endpoint rather
     // than treating its equal-exposure results as a failed model.
-    eprintln!("warning: {task}/{arm}/{seed} exhausted training pool before CPU endpoint");
+    if !timed{eprintln!("warning: {task}/{arm}/{seed} exhausted training pool before CPU endpoint");}
     Ok(())
 }
 

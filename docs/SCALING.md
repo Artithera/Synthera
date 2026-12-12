@@ -73,3 +73,24 @@ A short opt-in hardware comparison uses fresh 250M chunk models, identical seed 
 ## Compact resident gradient transfers
 
 `--gpu-resident-heads packed` is an opt-in approximation of the existing resident FP32 path. The device accumulates FP32 gradients, packs pairs of scaled binary16 head gradients into a separate buffer, and writes back the same rounded FP32 values for the device optimizer replay. State adjoints remain FP32. The host expands the packed data before its global norm and authoritative optimizer step; nonfinite gradients reject the update, and automatic mode can fall back to CPU. Staging selection includes the extra compact region. Head-gradient readback bytes are halved, but total transfer savings and speed require measurement. Binary16 rounding can affect convergence; this is not exact FP32 parity. The host still needs current FP32 output heads for per-byte recurrence, so completely eliminating gradient readback requires a new device-side forward path, not just a different optimizer. The four-arm GPU study now includes this packed candidate with existing FP32 resident control. No full-device training or measured speedup claimed.
+
+
+## 500 million parameter pilots
+
+The original banked byte engine now accepts the `banked500m` preset, with 7,469 groups of width 128 and one active group. This is approximately 500 million stored FP32 parameters (about 1.86 GiB of weights, excluding runtime buffers). It uses the existing banked trainer and checkpoint format. Test allocation, short training and validation before saving a large model:
+
+```bash
+T=data/diverse-v2/train/mixed.txt
+V=data/diverse-v2/validation/mixed.txt
+./target/release/synthera-language.exe scale-check "$T" "$V" experiments/byte500m-check banked500m auto 1
+```
+
+The general continuous substrate has a separate scale check, with width 128, 14,850 stored populations (499,994,752 FP32 coefficients) and initially only two eligible. It uses the hierarchical architecture and fixed eligibility for the smoke check. CPU training only, no large checkpoint written. This tests allocation and sparse update overhead, not successful use of every stored population or model intelligence. Wider dense computation was inefficient in the prior width study; do not assume this shape is the preferred production architecture.
+
+```bash
+S=./target/release/synthera-substrate.exe
+"$S" scale-check "$T" "$V" experiments/fabric50m-check 50m 1
+"$S" scale-check "$T" "$V" experiments/fabric500m-check 500m 1
+```
+
+Run each command explicitly on a machine with enough available RAM, and use new directories. The checks are bounded to 1–8 KiB and cooperative 120 second limits; allocation itself is not interruptible. No full-size model has been trained by this revision. Large stream checkpoints can be created explicitly with `--width 128 --populations 14850 --eligible 2 --routing hierarchical`; do not confuse initialized or dormant coefficients with learned capacity. Use small pilot results to decide whether to recruit more populations or change the representation. The original byte engine and continuous engine are distinct checkpoint families.
