@@ -14,7 +14,7 @@ mod future_word;
 #[path = "train/gpu_head.rs"]
 mod gpu_head;
 #[cfg(windows)]
-pub use gpu_head::DeviceNetwork;
+pub use gpu_head::{DeviceNetwork,DeviceReadout};
 
 #[derive(Clone, Default, Debug)]
 pub struct Metrics {

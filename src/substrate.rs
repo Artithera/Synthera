@@ -8,7 +8,7 @@ mod learning;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
-pub use crate::train::DeviceNetwork;
+pub use crate::train::{DeviceNetwork,DeviceReadout};
 pub use learning::{Credit, Trainer, Loss, Rates};
 pub const D: usize = 16;
 pub type Frame = [f32; D];
@@ -48,9 +48,9 @@ impl<const W: usize> Layout<W> {
 }
 pub(crate) const BASE:usize=Layout::<D>::BASE;
 pub(crate) const LOCAL:usize=Layout::<D>::LOCAL;
-#[cfg(test)] const DECODE:usize=Layout::<D>::DECODE;
+pub(crate) const DECODE:usize=Layout::<D>::DECODE;
 #[cfg(test)] const BIAS:usize=Layout::<D>::BIAS;
-#[cfg(test)] const VECTOR:usize=Layout::<D>::VECTOR;
+pub(crate) const VECTOR:usize=Layout::<D>::VECTOR;
 #[cfg(test)] const FORECAST:usize=Layout::<D>::FORECAST;
 #[cfg(test)] const KEY:usize=Layout::<D>::KEY;
 #[cfg(test)] const M:usize=Layout::<D>::M;
@@ -328,6 +328,36 @@ impl<const W:usize> Fabric<W> {
             z = project(&self.weights[Layout::<W>::FORECAST..Layout::<W>::BASE], &z);
         }
         Ok(z)
+    }
+    /// Frozen recurrence readout update, matching the optional GPU trainer.
+    /// No growth, retention, plasticity or recurrent parameters are updated.
+    pub fn fit_symbol_readout(&mut self,inputs:&[Signal],targets:&[u8],steps:usize,lr:f32)->Result<()>{
+        if self.config.growth_window!=0 || !(1..=256).contains(&steps) || inputs.is_empty()
+            || inputs.len()>512 || inputs.len()!=targets.len() || inputs.len()%steps!=0
+            || !(0.0..=1.0).contains(&lr) || lr==0. {
+            return Err("invalid frozen readout batch or model must use fixed eligibility".into());
+        }
+        let total=self.steps.checked_add(inputs.len() as u64).ok_or("readout exposure overflow")?;
+        for &x in inputs{x.validate()?;}
+        let mut grad=vec![0.;Layout::<W>::VECTOR-Layout::<W>::DECODE];
+        let mut state=self.state();
+        for (i,(&x,&target)) in inputs.iter().zip(targets).enumerate(){
+            if i%steps==0{state.reset();}
+            self.observe(&mut state,x)?;
+            let mut p=self.symbols(&state);p[target as usize]-=1.;
+            for(j,&d)in p.iter().enumerate(){
+                grad[256*W+j]+=d;
+                for k in 0..W{grad[j*W+k]+=d*state.representation[k];}
+            }
+        }
+        let norm=grad.iter().map(|x|x*x).sum::<f32>().sqrt();
+        if !norm.is_finite(){return Err("nonfinite readout gradient".into());}
+        let eta=lr/(inputs.len() as f32).max(norm);
+        for (w,d) in self.weights[Layout::<W>::DECODE..Layout::<W>::VECTOR].iter_mut().zip(grad){
+            *w=(*w-eta*d).clamp(-8.,8.);
+        }
+        self.steps=total;
+        Ok(())
     }
     pub fn symbols(&self, state: &FabricState<W>) -> [f32; 256] {
         self.distribution(&state.representation)
