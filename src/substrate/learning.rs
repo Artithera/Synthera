@@ -9,6 +9,8 @@ pub struct Loss {
     pub latent_error: f64,
     pub auxiliary_targets: usize,
     pub population_updates: usize,
+    pub shared_resets: usize,
+    pub forecast_symbol_nats: f64,
 }
 
 /// Credit affects training only. All policies use the same causal forward pass.
@@ -27,6 +29,9 @@ pub enum Credit {
 pub struct Learner {
     credit: Credit,
     horizon: usize,
+    reset_interval: usize,
+    forecast_decode: f32,
+    cuts: Vec<bool>,
     steps: Vec<Step>,
     pub(super) grad: Vec<f32>,
     adj: Vec<Traces>,
@@ -58,6 +63,28 @@ impl Learner {
         })
     }
 
+    /// Experimental training only shared context corruption. A zero interval
+    /// disables it. The episode state and its local traces remain intact.
+    /// Cadence counts lifetime observations, so episode-boundary resume is exact.
+    pub fn with_shared_reset(mut self, interval: usize) -> Result<Self> {
+        if interval != 0 && !(2..=4096).contains(&interval) {
+            return Err("shared reset interval must be zero or 2..=4096".into());
+        }
+        self.reset_interval = interval;
+        Ok(self)
+    }
+
+    /// Supervise the forecast with the existing symbol adapter as an additional
+    /// objective. No domain labels, extra weights or inference work are needed.
+    /// The weight is an explicit research policy, not part of a checkpoint.
+    pub fn with_forecast_decode(mut self, weight: f32) -> Result<Self> {
+        if !(0.0..=1.0).contains(&weight) {
+            return Err("forecast decoder weight must be in [0,1]".into());
+        }
+        self.forecast_decode = weight;
+        Ok(self)
+    }
+
     /// Each pair is an observation and its desired next observation. Outputs
     /// may have a different interface from inputs. Reset State between episodes.
     pub fn train(
@@ -68,7 +95,7 @@ impl Learner {
         lr: f32,
     ) -> Result<Loss> {
         net.check(state)?;
-        if self.horizon > 1 && net.config.latent_weight == 0. {
+        if (self.horizon > 1 || self.forecast_decode > 0.) && net.config.latent_weight == 0. {
             return Err("longer horizons require latent prediction".into());
         }
         if !(1..=256).contains(&pairs.len()) || !(0.0..=1.0).contains(&lr) || lr == 0. {
@@ -86,6 +113,7 @@ impl Learner {
             }
         }
         self.steps.clear();
+        self.cuts.clear();
         self.touched.clear();
         self.grad.truncate(BASE);
         self.grad.resize(BASE, 0.);
@@ -96,7 +124,12 @@ impl Learner {
         self.rows.clear();
         let mut used = [false; 257];
         let (mut symbols, mut vectors) = (false, false);
-        for &(a, b) in pairs {
+        for (index, &(a, b)) in pairs.iter().enumerate() {
+            let cut = self.reset_interval != 0
+                && (net.steps + index as u64) % self.reset_interval as u64 == 0
+                && state.selected.is_some();
+            if cut { state.reset_shared(); }
+            self.cuts.push(cut);
             if let Some(i) = a.row() {
                 if !used[i] {
                     used[i] = true;
@@ -124,7 +157,8 @@ impl Learner {
         for r in adapters.iter().flatten() {
             self.grad[r.clone()].fill(0.);
         }
-        let loss = self.reverse(net, pairs);
+        let mut loss = self.reverse(net, pairs);
+        loss.shared_resets = self.cuts.iter().filter(|&&cut| cut).count();
         for &g in &self.touched {
             self.slots[g] = usize::MAX;
         }
@@ -214,6 +248,19 @@ impl Learner {
                     }
                 }
                 Signal::Start => unreachable!(),
+            }
+            if self.forecast_decode > 0. {
+                if let Signal::Symbol(b) = target {
+                    let mut p = net.distribution(&t.forecast);
+                    loss.forecast_symbol_nats -= f64::from(p[b as usize].max(1e-30)).ln();
+                    p[b as usize] -= 1.;
+                    for (j, &d) in p.iter().enumerate() {
+                        let d = d * self.forecast_decode;
+                        grad[BIAS + j] += d;
+                        let i = DECODE + j * D;
+                        outer(&mut grad[i..], &w[i..], &t.forecast, d, &mut next_prediction);
+                    }
+                }
             }
             // Stop the target gradient. A prediction also affects the next
             // residual, whose derivative is carried through this window.
@@ -342,9 +389,11 @@ impl Learner {
                         (d * (1.25 + 0.15 * t.prior[j]) + de[j]) * (1. - u[j] * u[j]);
                 }
             }
-            if self.credit == Credit::Local {
+            if self.cuts[index] || self.credit == Credit::Local {
                 next_h = [0.; D];
                 next_prediction = [0.; D];
+            }
+            if self.credit == Credit::Local {
                 *adj = Traces::default();
             }
         }

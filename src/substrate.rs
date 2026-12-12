@@ -109,11 +109,15 @@ impl State {
     pub fn selected(&self) -> Option<usize> {
         self.selected
     }
-    pub fn reset(&mut self) {
-        self.traces.fill(Traces::default());
+    /// Forget shared context and its prediction without discarding local memory.
+    pub fn reset_shared(&mut self) {
         self.representation = [0.; D];
         self.prediction = [0.; D];
         self.selected = None;
+    }
+    pub fn reset(&mut self) {
+        self.traces.fill(Traces::default());
+        self.reset_shared();
     }
 }
 #[derive(Clone)]

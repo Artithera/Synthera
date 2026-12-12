@@ -243,3 +243,60 @@ fn checkpoint_preserves_continuation_at_episode_boundaries() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn shared_reset_preserves_local_traces_and_cuts_only_shared_credit() -> Result<()> {
+    let mut n=fixture();
+    let mut state=n.state();
+    n.observe(&mut state,Signal::Symbol(4))?;
+    let traces=state.traces.clone();
+    state.reset_shared();
+    assert_eq!(state.selected(),None);
+    assert_eq!(state.representation(), &[0.;D]);
+    assert_eq!(state.predicted_latent(), &[0.;D]);
+    for (a,b) in traces.iter().zip(&state.traces) {
+        assert_eq!(a.chemical,b.chemical);
+        assert_eq!(a.protein,b.protein);
+    }
+    let mut learner=Learner::default().with_shared_reset(4)?;
+    let result=learner.train(&mut n,&mut state,&episode(),0.01)?;
+    assert_eq!(result.shared_resets,3);
+    assert_eq!(result.population_updates,14);
+    assert!(Learner::default().with_shared_reset(1).is_err());
+    Ok(())
+}
+
+#[test]
+fn forecast_decoder_gradient_matches_finite_difference() -> Result<()> {
+    let mut n=fixture();
+    let pairs:Vec<_>=(0..8).map(|i|(Signal::Symbol(i%3),Signal::Symbol((i+1)%3))).collect();
+    let mut learner=Learner::default().with_forecast_decode(0.25)?;
+    let mut copy=n.clone();
+    let result=learner.train(&mut copy,&mut n.state(),&pairs,0.01)?;
+    assert!(result.forecast_symbol_nats>0.);
+    let score=|n:&Network| -> Result<f64> {
+        let mut state=n.state();
+        let mut loss=0.;
+        for &(a,b) in &pairs {
+            n.observe(&mut state,a)?;
+            let target=match b {Signal::Symbol(x)=>x as usize,_=>unreachable!()};
+            loss-=f64::from(n.symbols(&state)[target]).ln();
+            loss-=0.25*f64::from(n.distribution(state.predicted_latent())[target]).ln();
+            let y=n.encode(b);
+            for j in 0..D {loss+=0.5*f64::from(n.config.latent_weight)*f64::from(state.prediction[j]-y[j]).powi(2);}
+        }
+        Ok(loss)
+    };
+    // These parameters do not change the stopped embedding targets.
+    for k in [DECODE+D+2,BIAS+1,FORECAST+2,BASE+3] {
+        let old=n.weights[k];let eps=0.003;
+        n.weights[k]=old+eps;let plus=score(&n)?;
+        n.weights[k]=old-eps;let minus=score(&n)?;
+        n.weights[k]=old;
+        let exact=f64::from(learner.grad[k]);
+        let numeric=(plus-minus)/f64::from(2.*eps);
+        assert!((numeric-exact).abs()<0.003+0.003*exact.abs(),"{k}: {numeric} vs {exact}");
+    }
+    assert!(Learner::default().with_forecast_decode(f32::NAN).is_err());
+    Ok(())
+}
