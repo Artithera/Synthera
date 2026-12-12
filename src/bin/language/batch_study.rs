@@ -234,15 +234,17 @@ pub(super) fn grid(args:&[String])->Result<()> {
     Ok(())
 }
 
-pub(super) fn hierarchy(args:&[String],chunks:bool)->Result<()> {
-    if !(3..=4).contains(&args.len()){return Err("hierarchy-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
-    let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(32);
-    if !(8..=128).contains(&kib){return Err("hierarchy-study permits 8 to 128 KiB".into());}
+pub(super) fn hierarchy(args:&[String],study:u8)->Result<()> {
+    let large=study==2;let chunks=study==1;
+    if !(3..=4).contains(&args.len()){return Err("hierarchy-study|chunk-study|fabric-study TRAIN VALID NEW_DIRECTORY [train_KiB]".into());}
+    let kib:usize=args.get(3).map(|s|s.parse()).transpose()?.unwrap_or(if large{256}else{32});
+    let max=if large{1024}else{128};
+    if !(8..=max).contains(&kib){return Err("study size outside permitted range".into());}
     let train_path=Path::new(&args[0]).canonicalize()?;
     let valid_path=Path::new(&args[1]).canonicalize()?;
     if train_path==valid_path{return Err("duplicate paths".into());}
     let data=prefix(&train_path,kib*1024)?;
-    let valid=prefix(&valid_path,4096)?;
+    let valid=prefix(&valid_path,if large{16384}else{4096})?;
     reasoning::audit(&data,&valid)?;
     let out=PathBuf::from(&args[2]);fs::create_dir(&out)?;
     ngram::write_reference(&out,&data,&valid)?;
@@ -263,24 +265,31 @@ pub(super) fn hierarchy(args:&[String],chunks:bool)->Result<()> {
         ("base512","electric,banked","1","512"),
         ("chunk512","electric,banked,chunk","1","512"),
     ];
-    let arms=if chunks {&chunk_arms[..]}else{&old_arms[..]};
-    let filename=if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
+    let fabric_arms=[
+        ("base128","electric,banked","4","128"),
+        ("chunk128","electric,banked,chunk","4","128"),
+        ("ordered128","electric,banked,chunk-ordered","4","128"),
+        ("integrated128","electric,banked,chunk-integrated","4","128"),
+        ("semantic128","electric,banked,chunk-semantic","4","128"),
+    ];
+    let arms=if large{&fabric_arms[..]}else if chunks {&chunk_arms[..]}else{&old_arms[..]};
+    let filename=if large{"fabric-study.csv"}else if chunks {"chunk-study.csv"}else{"hierarchy-study.csv"};
     let mut csv=File::create(out.join(filename))?;
     writeln!(csv,"arm,seed,sequences,credit,status,trained_bytes,updates,train_seconds,initial_bpb,validation_bpb,bpb_per_second,donor_gain32,donor_gain96,reordered_gain32,reordered_gain96,reasoning_pairs,total_wall_seconds")?;
     let start=Instant::now();
     let mut completed=0;
     'seeds:for (index,seed) in [73u64,101,199].into_iter().enumerate(){
         for i in 0..arms.len(){
-            if start.elapsed()>=Duration::from_secs(300){break 'seeds;}
+            if start.elapsed()>=Duration::from_secs(if large{1800}else{300}){break 'seeds;}
             let (name,pathways,seq,credit)=arms[(i+index)%arms.len()];
-            console::heading(&format!("{} STUDY {} / {} | {name} | SEED {seed}",if chunks {"CHUNK"}else{"HIERARCHY"},index*arms.len()+i+1,3*arms.len()));
+            console::heading(&format!("{} STUDY {} / {} | {name} | SEED {seed}",if large{"FABRIC"}else if chunks {"CHUNK"}else{"HIERARCHY"},index*arms.len()+i+1,3*arms.len()));
             let dir=out.join(format!("{name}-{seed}"));
             let clock=Instant::now();
             let status=Command::new(&exe).arg("--train").arg(&train_path).arg("--valid").arg(&valid_path).arg("--out").arg(&dir)
-                .args(["--preset","sparse17m","--train-kib",&kib.to_string(),"--valid-kib","4","--epochs","1",
+                .args(["--preset","sparse17m","--train-kib",&kib.to_string(),"--valid-kib",if large{"16"}else{"4"},"--epochs","1",
                     "--seed",&seed.to_string(),"--credit-window",credit,"--sequences",seq,"--sequence-context","carry",
                     "--update-bytes","512","--pathways",pathways,"--optimizer","sparse-momentum","--lr","0.80",
-                    "--memory","off","--backend","cpu","--reasoning","on","--samples","on","--budget-seconds","45"]).status()?;
+                    "--memory","off","--backend","cpu","--reasoning","on","--samples","on","--budget-seconds",if large{"180"}else{"45"}]).status()?;
             let wall=clock.elapsed().as_secs_f64();
             if status.success(){
                 let row=read_row(&dir,name)?;

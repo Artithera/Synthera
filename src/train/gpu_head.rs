@@ -20,6 +20,7 @@ impl Kernel {
     pub fn enable_resident(&mut self,_:usize,_:usize)->Result<()> {Err("resident GPU heads require Windows".into())}
     pub fn resident_enabled(&self)->bool {false}
     pub fn invalidate_resident(&mut self) {}
+    fn invalidate_cpu_groups(&mut self,_:&[usize],_:&[usize]) {}
     fn prepare_head(&mut self,_:usize,_:&[usize],_:&[f32],_:Option<&[f32]>)->Result<usize> {Err("resident GPU heads require Windows".into())}
     pub fn replay_resident(&mut self,_:usize,_:f32,_:f32)->Result<()> {Ok(())}
 }
@@ -35,20 +36,39 @@ pub(super) struct Batch {
     inputs: usize,
 }
 
+// Rank by reuse, then fit the exact staging and resident-cache bounds.
+// Large banked models frequently touch many one-record heads: keep these
+// on CPU rather than transfer a full matrix for a single outer product.
+fn choose_groups(counts:&[usize],width:usize,hybrid:bool,resident:bool)->Vec<usize>{
+    let mut order:Vec<_>=counts.iter().enumerate().filter_map(|(g,&n)|
+        (n>=if hybrid{4}else{1}).then_some(g)).collect();
+    order.sort_unstable_by_key(|&g|(std::cmp::Reverse(counts[g]),g));
+    let head=VOCAB*width;
+    let cap=if resident {256.min((16*1024*1024)/(2*head))}else{256};
+    let mut used=1;let mut chosen=Vec::new();
+    for g in order {
+        let n=counts[g];
+        let cost=HEADER+head*(if resident{1}else{2})+n*(2+width+VOCAB+width+width.div_ceil(8));
+        if chosen.len()==cap || used+cost>MAX_FLOATS {continue;}
+        used+=cost;chosen.push(g);
+    }
+    chosen.sort_unstable();chosen
+}
+
 impl Batch {
     #[cfg(test)]
     fn pack(model:&Model,window:&[Trace])->Result<(Self,usize,usize,usize)> {
-        Self::pack_mode(model,window,None)
+        Self::pack_mode(model,window,None,None)
     }
-    fn pack_mode(model: &Model, window: &[Trace], resident_offsets:Option<&[Option<usize>]>) -> Result<(Self, usize, usize, usize)> {
+    fn pack_mode(model: &Model, window: &[Trace], resident_offsets:Option<&[Option<usize>]>, selected:Option<&[usize]>) -> Result<(Self, usize, usize, usize)> {
         let width = model.config.width;
         let head_size = VOCAB * width;
         let mut records = vec![Vec::new(); model.config.groups];
-        let mut states: Vec<Vec<usize>> = window.iter().map(|t| vec![0; t.cells.len()]).collect();
+        let mut states: Vec<Vec<usize>> = window.iter().map(|t| vec![usize::MAX; t.cells.len()]).collect();
         for (t, step) in window.iter().enumerate().rev() {
             for (slot, cell) in step.cells.iter().enumerate() { records[cell.index].push((t,slot)); }
         }
-        let mut order: Vec<_> = (0..records.len()).filter(|&g| !records[g].is_empty()).collect();
+        let mut order: Vec<_> = (0..records.len()).filter(|&g| !records[g].is_empty() && selected.is_none_or(|s|s.binary_search(&g).is_ok())).collect();
         order.sort_unstable_by_key(|&g| (records[g].len(), g));
         let groups = order.len();
         let gain_tiles = width.div_ceil(8);
@@ -98,26 +118,30 @@ impl Batch {
             h[4] += input_floats as f32;
         }
         for h in heads.iter_mut().flatten() { *h += input_floats; }
-        for offset in states.iter_mut().flatten() { *offset += input_floats; }
+        for offset in states.iter_mut().flatten() { if *offset!=usize::MAX {*offset += input_floats;} }
         data.resize(input_floats + output_floats, 0.0);
         Ok((Self { data, heads, states, width, inputs: input_floats }, groups, max_records, input_floats))
     }
 
-    pub(super) fn submit(kernel: &mut Kernel, model: &Model, window: &[Trace], velocity:&[Option<Group>]) -> Result<Self> {
+    pub(super) fn submit(kernel: &mut Kernel, model: &Model, window: &[Trace], velocity:&[Option<Group>]) -> Result<Option<Self>> {
+        let mut counts=vec![0usize;model.config.groups];
+        for step in window {for cell in &step.cells {counts[cell.index]+=1;}}
+        let touched:Vec<_>=counts.iter().enumerate().filter_map(|(g,&n)|(n>0).then_some(g)).collect();
+        let selected=choose_groups(&counts,model.config.width,model.config.groups>256,kernel.resident_enabled());
+        if selected.is_empty(){return Ok(None);}
         let offsets=if kernel.resident_enabled() {
-            let mut touched:Vec<_>=window.iter().flat_map(|t|t.cells.iter().map(|c|c.index)).collect();
-            touched.sort_unstable();touched.dedup();
             let mut offsets=vec![None;model.config.groups];
-            for &g in &touched {
-                offsets[g]=Some(kernel.prepare_head(g,&touched,&model.groups[g].head,
+            for &g in &selected {
+                offsets[g]=Some(kernel.prepare_head(g,&selected,&model.groups[g].head,
                     velocity.get(g).and_then(|v|v.as_ref()).map(|v|v.head.as_slice()))?);
             }
             Some(offsets)
         }else{None};
-        let (batch, groups, records, inputs) = Self::pack_mode(model, window, offsets.as_deref())?;
-        if groups == 0 { return Err("empty GPU adjoint batch".into()); }
-        kernel.submit(&batch.data, groups, records, model.config.width, inputs)?;
-        Ok(batch)
+        let (batch,groups,records,inputs)=Self::pack_mode(model,window,offsets.as_deref(),Some(&selected))?;
+        kernel.submit(&batch.data,groups,records,model.config.width,inputs)?;
+        // CPU-only heads change on the host; invalidate precisely those mirrors.
+        kernel.invalidate_cpu_groups(&touched,&selected);
+        Ok(Some(batch))
     }
 
     pub(super) fn finish(&mut self, kernel: &mut Kernel) -> Result<()> {
@@ -128,7 +152,7 @@ impl Batch {
 
     #[cfg(all(test, windows))]
     pub(super) fn compute(kernel: &mut Kernel, model: &Model, window: &[Trace]) -> Result<Self> {
-        let mut batch = Self::submit(kernel, model, window, &[])?;
+        let mut batch = Self::submit(kernel, model, window, &[])?.ok_or("no GPU candidate")?;
         batch.finish(kernel)?;
         Ok(batch)
     }
@@ -137,6 +161,8 @@ impl Batch {
         let offset = self.heads[group].take()?;
         Some(&self.data[offset..offset + VOCAB * self.width])
     }
+
+    pub(super) fn has_state(&self,step:usize,slot:usize)->bool {self.states[step][slot]!=usize::MAX}
 
     pub(super) fn state(&self, step: usize, slot: usize) -> (&[f32], f32) {
         let offset = self.states[step][slot];
@@ -245,4 +271,25 @@ mod mixed_bucket_tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selective_gpu_packing_keeps_cold_records_on_cpu()->Result<()>{
+    use crate::model::{Config,START};
+    let model=Model::new(Config{groups:3,active:1,width:8,chunk:1,seed:73})?;
+    let mut s=model.session();
+    let mut window=Vec::new();
+    for (g,n) in [(0,1),(1,6),(2,3)] {
+        for _ in 0..n {window.push(model.trace_on_group(&mut s,START,b'a',g));}
+    }
+    let selected=choose_groups(&[1,6,3],8,true,false);
+    assert_eq!(selected,vec![1]);
+    let (batch,groups,records,_)=Batch::pack_mode(&model,&window,None,Some(&selected))?;
+    assert_eq!((groups,records),(1,6));
+    for (i,t) in window.iter().enumerate(){assert_eq!(batch.has_state(i,0),t.cells[0].index==1);}
+    assert!(batch.heads[0].is_none()&&batch.heads[2].is_none());
+    let chosen=choose_groups(&vec![4;1024],128,true,true);
+    assert!(chosen.len()<=256);
+    Ok(())
 }

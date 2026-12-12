@@ -280,6 +280,14 @@ impl Kernel {
     pub fn invalidate_resident(&mut self) {
         if let Some(cache)=&mut self.resident {cache.valid.fill(false);}
     }
+    pub fn invalidate_cpu_groups(&mut self,touched:&[usize],selected:&[usize]) {
+        if let Some(cache)=&mut self.resident {
+            for (slot,group) in cache.slots.iter().enumerate(){
+                if group.is_some_and(|g|touched.binary_search(&g).is_ok()&&selected.binary_search(&g).is_err()) {cache.valid[slot]=false;}
+            }
+        }
+    }
+
     pub fn prepare_head(&mut self, group:usize, touched:&[usize], weights:&[f32],
                         velocity:Option<&[f32]>)->Result<usize> {
         let cache=self.resident.as_mut().ok_or("resident cache not enabled")?;

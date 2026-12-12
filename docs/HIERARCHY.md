@@ -51,3 +51,21 @@ Three optional controls share a stored 20,642-parameter shape: `chunk-local` use
 ```
 
 The same 18-run design compares base/local/fixed/learned at four streams and base/learned at one stream with longer credit. Retains original study command and results. Reports BPB gain per training second, paired context and reasoning, and the matched n-gram references. Each chunk run also writes `chunk-events.csv` with measured event counts per byte, conditional gate means and decision counts. These are event rates, not measured FLOP savings or semantic boundaries. The independent corpus builder now preserves whole delimited stories or contiguous source blocks instead of mixing individual sentences; use a new output directory. No expensive training is initiated automatically. Validate unit tests and matched studies before upgrading the 250M checkpoint.
+
+## Integrated fabric experiment
+
+The 18-run chunk study suggested that a shared byte encoder explained most of the matched-exposure improvement, but fixed and learned chunks were nearly tied and all but one reasoning run scored zero. New opt-in controls isolate order-sensitive pooling, shared recurrent drives, and learned bank selection:
+
+- `chunk-ordered`: position-dependent lane permutations in both accumulators preserve sequence order without extra dense operations. This is a bounded compressed representation, not injective encoding of arbitrary strings.
+- `chunk-integrated`: adds trainable zero-initialized per-lane scales connecting the same shared byte embedding and previous hierarchical state to every group's recurrent drive. Gradients reach the embedding and previous chunk state. The existing group-specific embedding remains as a residual.
+- `chunk-semantic`: adds learned 32-dimensional bank prototypes scored against current shared byte embedding and preceding context. Selection uses the highest score with periodic deterministic exploration (one in 16 routing ticks at cadence one); the chosen score enters the differentiable group gain. Hard bank selection is detached; this is a learned context router, not evidence that its banks represent semantic concepts. Group choice within the selected bank remains unchanged.
+
+Original flags and checkpoint prediction behavior remain unchanged. The ordered and integrated pathways can extend a plain electric/banked model with neutral initial predictions; semantic routing changes which groups execute, so cannot be attached to an existing model via a neutral upgrade. The new shared decoder backward pass reduces repeated state-adjoint accumulation; floating point rounding may differ in subsequent training.
+
+Run after the existing 250M experiment, from the mixed corpus:
+
+```bash
+./target/release/synthera-language.exe fabric-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/fabric-study 256
+```
+
+Five configurations, three seeds, 256 KiB default (up to 1024 KiB), one pass on identical unique source bytes, 16 KiB development data. Per-child budget 180 seconds; cooperative parent stops launching after 1800 seconds. Baselines and reasoning/context/generation metrics remain. No new default or measured performance claim.

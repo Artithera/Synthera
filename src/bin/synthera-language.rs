@@ -148,8 +148,9 @@ fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s|s=="batch-study") {return batch_study::run(&args[1..],false);}
     if args.first().is_some_and(|s|s=="optimizer-study") {return batch_study::run(&args[1..],true);}
     if args.first().is_some_and(|s|s=="optimizer-grid") {return batch_study::grid(&args[1..]);}
-    if args.first().is_some_and(|s|s=="hierarchy-study") {return batch_study::hierarchy(&args[1..],false);}
-    if args.first().is_some_and(|s|s=="chunk-study") {return batch_study::hierarchy(&args[1..],true);}
+    if args.first().is_some_and(|s|s=="hierarchy-study") {return batch_study::hierarchy(&args[1..],0);}
+    if args.first().is_some_and(|s|s=="chunk-study") {return batch_study::hierarchy(&args[1..],1);}
+    if args.first().is_some_and(|s|s=="fabric-study") {return batch_study::hierarchy(&args[1..],2);}
     if args.first().is_some_and(|s|s=="references") {return ngram::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="scale-check") {return scale_check::run(&args[1..]);}
     if args.first().is_some_and(|s|s=="prepare-corpus") {return diverse_corpus::run(&args[1..]);}
@@ -160,7 +161,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
-        println!("synthera-language hierarchy-study|chunk-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
+        println!("synthera-language hierarchy-study|chunk-study|fabric-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
         println!("synthera-language references TRAIN_FILE VALID_FILE NEW_DIRECTORY");
         println!("synthera-language prepare-corpus DATA_DIRECTORY NEW_DIRECTORY [train_KiB [PRIVATE_STYLE_FILE]]");
         println!("--init-run PRIOR_RESULTS initializes from its best completed checkpoint on new data; distinct from exact --resume-dir");
@@ -184,7 +185,9 @@ fn run(args: &[String]) -> Result<()> {
     };
     let train_path = Path::new(required("--train")?);
     let valid_path = Path::new(required("--valid")?);
-    if train_path.canonicalize()? == valid_path.canonicalize()? {
+    let train_resolved=train_path.canonicalize().map_err(|e|format!("training file {}: {e}",train_path.display()))?;
+    let valid_resolved=valid_path.canonicalize().map_err(|e|format!("validation file {}: {e}",valid_path.display()))?;
+    if train_resolved == valid_resolved {
         return Err("training and validation paths must be distinct".into());
     }
     let out = PathBuf::from(required("--out")?);

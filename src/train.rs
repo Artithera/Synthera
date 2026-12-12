@@ -347,7 +347,7 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                 d
             }else{let base=base_of(g); &mut dv[base..base+width]};
             let values=cell.readout();
-            if let Some(batch) = &mut gpu {
+            if let Some(batch) = gpu.as_mut().filter(|b|b.has_state(index,slot)) {
                 // Head gradients have already been accumulated in reverse temporal order.
                 if let Some(head) = batch.take_head(g) { grad.head.copy_from_slice(head); }
                 let (scaled, gain) = batch.state(index, slot);
@@ -878,7 +878,8 @@ impl HeadBackend {
         let mut gpu = self.selected.unwrap_or(if resident_calibration {self.windows>=4}else{self.windows%2==1});
         if gpu {
             let kernel = self.kernel.as_mut().expect("GPU selected without kernel");
-            let result = gpu_head::Batch::submit(kernel, model, window, &work.group_velocity).and_then(|mut batch| {
+            let result = gpu_head::Batch::submit(kernel, model, window, &work.group_velocity).and_then(|batch| {
+                let Some(mut batch)=batch else{return Ok(None);};
                 // Queue the dispatch/readback first, then do independent CPU
                 // reduction and gradient pool allocation while the device runs.
                 let mut bias = [0.0f32; VOCAB];
@@ -893,10 +894,11 @@ impl HeadBackend {
                 work.groups.resize_with(count.max(work.groups.len()), || Group::zero(model.config.width));
                 batch.finish(kernel)?;
                 work.prepared_bias = Some(bias);
-                Ok(batch)
+                Ok(Some(batch))
             });
             match result {
-                Ok(batch) => work.gpu_adjoints = Some(batch),
+                Ok(Some(batch)) => work.gpu_adjoints = Some(batch),
+                Ok(None) => gpu=false,
                 Err(error) if self.mode == TrainingBackend::Auto => {
                     // The batch has not mutated model weights or optimizer state.
                     eprintln!("  [Backend] GPU batch failed: {error}; using CPU");
@@ -927,8 +929,8 @@ impl HeadBackend {
                 self.elapsed[index] += start.elapsed();
             }
             if self.windows == 7 {
-                let cpu = self.elapsed[0].as_secs_f64() / self.samples[0] as f64;
-                let gpu = self.elapsed[1].as_secs_f64() / self.samples[1] as f64;
+                let cpu = if self.samples[0]>0 {self.elapsed[0].as_secs_f64()/self.samples[0] as f64}else{f64::INFINITY};
+                let gpu = if self.samples[1]>0 {self.elapsed[1].as_secs_f64()/self.samples[1] as f64}else{f64::INFINITY};
                 // Require a margin to offset noise and device overhead.
                 let choose_gpu = gpu < cpu * 0.9;
                 self.selected = Some(choose_gpu);

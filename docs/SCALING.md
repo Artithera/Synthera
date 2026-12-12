@@ -59,3 +59,7 @@ Compare displayed GPU upload/readback bytes, cache hits/misses, wall time, valid
 ### Intermediate 250M language model
 
 The banked250m preset uses 3,734 groups of width 128 with one active group. It stores 249,972,886 FP32 parameters (~0.93 GiB). The same preset is available in scale-check. The 17M optimizer results are a starting hypothesis, not validated hyperparameters for this routing shape. Begin with a short local language run and inspect validation BPB, memory and throughput before scaling exposure. No default changes.
+
+## Selective GPU head offload
+
+Large banked models (>256 groups) use CPU adjoints for groups with fewer than four records in the window and GPU adjoints for higher reuse groups, prioritizing the most frequently reused within the 32 MiB staging and resident cache limits. CPU-only groups do not transfer a full gradient matrix. The optimizer still normalizes the complete window together and clips a single global norm. Resident mirrors for CPU-updated groups are invalidated selectively. GPU and CPU calibration still chooses based on elapsed update time; all-CPU windows are legal even with GPU requested. CPU remains authoritative and the recurrent forward/backward operations remain on CPU. No hardware speedup is claimed until measured on the owner's GTX 1070. Small-model batches retain the existing selection policy unless staging bounds require a subset.
