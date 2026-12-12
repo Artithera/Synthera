@@ -274,10 +274,15 @@ impl<const W:usize> Fabric<W> {
         Ok(model)
     }
     /// Allocate without randomized initialization for validated checkpoint loads.
+    pub(crate) fn allocation_count(config:Config)->Result<usize>{
+        config.validate()?;
+        if !matches!(W,16|32|64|128){return Err("invalid substrate width".into());}
+        Ok(local_at::<W>(config.populations))
+    }
     pub(crate) fn allocate(config:Config,architecture:Architecture)->Result<Self>{
         config.validate()?;
         if !matches!(W,16|32|64|128){return Err("invalid substrate width".into());}
-        let count=local_at::<W>(config.populations);
+        let count=Self::allocation_count(config)?;
         let mut weights=Vec::new();
         weights.try_reserve_exact(count).map_err(|e|format!("cannot allocate {} FP32 parameters: {e}",count))?;
         weights.resize(count,0.);
@@ -338,8 +343,8 @@ impl<const W:usize> Fabric<W> {
     }
     fn check(&self, state: &FabricState<W>) -> Result<()> {
         if state.traces.len() != self.config.populations
-            ||state.binding.len()!=if self.architecture.binding{W*W}else{0}
-            ||state.route_visits.len()!=if self.architecture.balanced{self.config.populations}else{0} {
+            ||state.binding.len()!=(if self.architecture.binding{W*W}else{0})
+            ||state.route_visits.len()!=(if self.architecture.balanced{self.config.populations}else{0}) {
             return Err("state size mismatch".into());
         }
         Ok(())
@@ -441,7 +446,7 @@ impl<const W:usize> Fabric<W> {
                 let eta=0.5/(dot(&previous,&previous)+0.05);
                 for(j,row)in state.binding.chunks_exact_mut(W).enumerate(){
                     let error=u[j]-dot(row,&previous);
-                    for(k,w)in row.iter_mut().enumerate(){*w=(0.98**w+eta*error*previous[k]).clamp(-4.,4.);}
+                    for(k,w)in row.iter_mut().enumerate(){*w=(0.98 * *w+eta*error*previous[k]).clamp(-4.,4.);}
                 }
             }
         }

@@ -21,6 +21,7 @@ impl Mapping{
         if y==x{y=(y+2)%8;}
         Self{a,b,x,y,query:r.next(2)==1}
     }
+    fn held_combination(self)->bool{(self.a/2+self.b/2+self.x/2+self.y/2)%4==0}
     fn swap(self)->Self{Self{x:self.y,y:self.x,..self}}
     fn sequence(self,continuous:bool,offset:u8)->[Signal;6]{
         let encode=|i:usize|{
@@ -35,11 +36,14 @@ fn pairs(seq:[Signal;6])->[(Signal,Signal);6]{
     let mut prev=Signal::Start;
     seq.map(|s|(std::mem::replace(&mut prev,s),s))
 }
-fn score(net:&Network,continuous:bool,offset:u8,seed:u64)->Result<(f64,f64)>{
+fn score(net:&Network,continuous:bool,offset:u8,seed:u64,split:&str)->Result<(f64,f64)>{
     let mut random=Random(seed);let mut state=net.state();
     let mut both=0;let mut exact=0;
     for _ in 0..TEST{
-        let mapping=Mapping::new(&mut random,true);
+        let mapping=loop{
+            let m=Mapping::new(&mut random,split=="reversed");
+            if split=="reversed"||m.held_combination()==(split=="combination"){break m;}
+        };
         let mut correct=true;
         for m in [mapping,mapping.swap()]{
             let seq=m.sequence(continuous,offset);
@@ -70,7 +74,8 @@ fn train_stage(net:&mut Network,learner:&mut Learner,continuous:bool,scrambled:b
     let mut random=Random(seed);let mut order=Random(seed^0x9e3779b97f4a7c15);let mut state=net.state();
     for i in 0..count{
         if i%32==0&&Instant::now()>=deadline{return Err("transfer study time bound".into());}
-        let mut seq=Mapping::new(&mut random,false).sequence(continuous,0);
+        let mapping=loop{let m=Mapping::new(&mut random,false);if !m.held_combination(){break m;}};
+        let mut seq=mapping.sequence(continuous,0);
         if scrambled{for j in (1..seq.len()).rev(){seq.swap(j,order.next(j+1));}}
         state.reset();learner.train(net,&mut state,&pairs(seq),0.4)?;
     }
@@ -80,12 +85,12 @@ pub(super) fn study(args:&[String])->Result<()>{
     if args.len()!=1{return Err("transfer-study NEW_DIRECTORY".into());}
     let out=Path::new(&args[0]);fs::create_dir(out)?;
     let mut csv=File::create(out.join("transfer.csv"))?;
-    writeln!(csv,"seed,arm,source_examples,target_examples,source_before_pairs,source_after_pairs,target_before_pairs,target_after_pairs,target_exact,remapped_pairs,remapped_exact,wall_ms,cpu_ms")?;
+    writeln!(csv,"seed,arm,source_examples,target_examples,source_before_pairs,source_after_pairs,target_before_pairs,target_after_pairs,target_exact,remapped_pairs,remapped_exact,wall_ms,cpu_ms,familiar_pairs,familiar_exact,combination_pairs,combination_exact")?;
     let deadline=Instant::now()+std::time::Duration::from_secs(60);
     for seed in SEEDS{
-        for arm in ["target","target-extra","ordered","scrambled","relation-ordered","relation-scrambled"]{
+        for arm in ["target","target-extra","ordered","scrambled","relation-ordered","relation-scrambled","binding-ordered","binding-scrambled"]{
             let mut net=Network::with_architecture(Config{seed,growth_window:0,..Config::default()},
-                Architecture{relational:arm.starts_with("relation"),..Architecture::default()})?;
+                Architecture{relational:arm.starts_with("relation"),binding:arm.starts_with("binding"),..Architecture::default()})?;
             let mut learner=Learner::default();
             let source=usize::from(!arm.starts_with("target"))*EXAMPLES;
             let extra=usize::from(arm=="target-extra")*EXAMPLES;
@@ -94,17 +99,19 @@ pub(super) fn study(args:&[String])->Result<()>{
             if extra>0{train_stage(&mut net,&mut learner,false,false,extra,193,deadline)?;}
             let first_wall=now.elapsed();
             let first_cpu=train::process_cpu_time().zip(c).and_then(|(a,b)|a.checked_sub(b));
-            let before=score(&net,true,0,1237)?.0;
-            let target_before=score(&net,false,0,1237)?.0;
+            let before=score(&net,true,0,1237,"reversed")?.0;
+            let target_before=score(&net,false,0,1237,"reversed")?.0;
             let now=Instant::now();let c=train::process_cpu_time();
             train_stage(&mut net,&mut learner,false,false,EXAMPLES,617,deadline)?;
             let wall=(first_wall+now.elapsed()).as_secs_f64()*1000.;
             let second_cpu=train::process_cpu_time().zip(c).and_then(|(a,b)|a.checked_sub(b));
             let cpu=first_cpu.zip(second_cpu).map(|(a,b)|format!("{:.4}",(a+b).as_secs_f64()*1000.)).unwrap_or_default();
-            let after=score(&net,true,0,1237)?.0;
-            let (target,exact)=score(&net,false,0,1237)?;
-            let (remapped,rexact)=score(&net,false,64,1237)?;
-            writeln!(csv,"{seed},{arm},{source},{},{before:.6},{after:.6},{target_before:.6},{target:.6},{exact:.6},{remapped:.6},{rexact:.6},{wall:.4},{cpu}",EXAMPLES+extra)?;
+            let after=score(&net,true,0,1237,"reversed")?.0;
+            let (target,exact)=score(&net,false,0,1237,"reversed")?;
+            let (remapped,rexact)=score(&net,false,64,1237,"reversed")?;
+            let (familiar,fexact)=score(&net,false,0,1237,"familiar")?;
+            let (combination,cexact)=score(&net,false,0,1237,"combination")?;
+            writeln!(csv,"{seed},{arm},{source},{},{before:.6},{after:.6},{target_before:.6},{target:.6},{exact:.6},{remapped:.6},{rexact:.6},{wall:.4},{cpu},{familiar:.6},{fexact:.6},{combination:.6},{cexact:.6}",EXAMPLES+extra)?;
             csv.flush()?;println!("{arm} {seed}: paired={target:.3} exact={exact:.3}");
         }
     }
@@ -120,6 +127,7 @@ fn binding_splits_and_counterfactual_pairs(){
             assert_eq!((m.a+m.x)%2,usize::from(held));assert_eq!((m.b+m.y)%2,usize::from(held));
             let a=m.sequence(false,0);let b=m.swap().sequence(false,0);
             assert_eq!(a[4],b[4]);assert_ne!(a[5],b[5]);
+            assert_eq!(m.held_combination(),m.swap().held_combination());
         }
     }
 }

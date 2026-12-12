@@ -548,6 +548,7 @@ fn run() -> Result<()> {
         Some("width-study")=>compare::study_variant(&args[1..],"width"),
         Some("routing-study")=>compare::study_variant(&args[1..],"routing"),
         Some("next-study")=>compare::study_variant(&args[1..],"next"),
+        Some("language-long-study")=>compare::study_variant(&args[1..],"language-long"),
         Some("transfer-study")=>transfer::study(&args[1..]),
         Some("scale-check")=>scale::check(&args[1..]),
         #[cfg(windows)]
