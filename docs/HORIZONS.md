@@ -98,3 +98,29 @@ Additional comparison columns:
 The timed comparison excludes replay scoring, calibration and validation from training measurements. If a candidate exhausts the finite pool before the CPU endpoint, its exposure rows remain valid and the missing CPU endpoint is reported. Never compare unmatched endpoints as equal compute.
 
 Two arithmetic-preserving optimizations reuse the already computed input encoding during reverse credit and for contiguous forecast targets, and reset only visited population traces for networks above 64 populations. They add bounded scratch (16 floats per training trace and dirty flags/visited IDs for large sessions). Checkpoint format and default training objective remain unchanged. Speed and checkpoint parity require new measurements; no current-run performance or compilation result is claimed.
+
+
+## Results of the rule and capacity pilots
+
+Local Windows results for the preceding revision (7495791), supplied as the two comparison and reference CSV pairs, contain all 81 rule and 84 capacity runs. At 16,384 observations the adaptive symbol loss reached 7.786 bits on unseen masks against 1.578 on replayed training observations. Mean correct alphabet mass was 0.9491; conditional loss inside that alphabet was 7.6957 bits. This isolates a rule generalization failure rather than merely a failure to learn the symbol vocabulary. The causal references know the rule family and infer the unknown mask or increment from two previous observations; their success is not evidence of learned intelligence.
+
+At the equal exposure language endpoint, combined shared resets and forecast decoder supervision reached 4.0978 BPB versus adaptive 4.2860, with mean training wall time 161.61 versus 109.83 ms. Forecast alone reached 4.1275 BPB. Both worsened held out symbolic loss. Combined also worsened modular arithmetic, and remains experimental.
+
+At equal exposure, two eligible populations among 1,024 stored produced identical metrics to two eligible among sixteen stored; motion training took 41.41 versus 41.89 ms. Exposing all 1,024 increased motion training to 162.59 ms and worsened RMSE from 0.3119 to 0.4043. More stored parameters do not yet demonstrate more learned capacity. Peak memory grows with stored weights. These are short pilots on one machine.
+
+## Relational, width, routing and transfer studies
+
+```bash
+cargo build --release --locked --bin synthera-substrate
+S=./target/release/synthera-substrate.exe
+"$S" relational-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/relations-v1
+"$S" width-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/width-v1
+"$S" routing-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/routing-v1
+"$S" transfer-study experiments/transfer-v1
+```
+
+Run each study in a fresh directory. The first three reuse the matched exposure and CPU endpoints, separate worker processes, fixed seed order and training split calibration from the preceding experiments. The relational study compares the adaptive and fixed controls, combined forecast/reset, causal difference/product features, smoothing, sampled forecast decoder, their combinations, and the two block Transformer (108 runs). The width study fixes two eligible populations and varies internal width 16, 32, 64 and 128 against the existing small Transformer (60 runs). It tests representation capacity independently of stored population count, not parameter matched wider Transformers. The routing study compares flat and hierarchical eligibility at 256 and 1,024 plus fixed two and two growth schedules (84 runs). The two growth schedules share the hierarchical router and 2,048 observation minimum stage length. The new report columns describe internal width and an upper bound on routing key evaluations. Active parameter access remains an estimate, not a FLOP count.
+
+The transfer study uses a new episodic binding task. Each episode demonstrates two distinct arbitrary key/value pairs and then queries one key. Held out pairs reverse the parity relationship used to construct training pairs; both counterfactual examples have the same query, but swap demonstrated values. No task labels enter the network. The evaluator compares both candidate outputs and separately reports exact predictions. Continuous sources use one active channel per observation; symbolic targets use distinct learned symbol embeddings. Six arms compare target only, equal total exposure target only, ordered or scrambled continuous pretraining, and ordered or scrambled pretraining with relation features. Each arm uses 1,024 target episodes and where applicable 1,024 source or extra target episodes. The source histogram is unchanged by scrambling. The report measures paired query success before and after target training, source retention and unseen symbol remapping as a separate diagnostic. The remapped symbol embeddings and outputs have not been trained, so failure cannot alone establish a lack of abstract knowledge. Training time excludes intervening evaluation. This is a bounded proof of concept (18 runs, cooperative 60 second parent limit), not broad general intelligence validation.
+
+All new mechanisms remain experimental. No new quality, speed, compilation, Linux or physical GPU claim is made until tests and studies are run. Preserve the previous checkpoints and use the default model as a control.

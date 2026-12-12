@@ -224,7 +224,7 @@ fn cpu() -> Result<Duration> {
 
 pub(super) fn study(args: &[String]) -> Result<()> {study_variant(args,"original")}
 pub(super) fn study_variant(args:&[String],kind:&str)->Result<()> {
-    if args.len()!=3{return Err("compare, rule-study or capacity-study: TRAIN VALID NEW_DIRECTORY".into());}
+    if args.len()!=3{return Err("comparison studies require TRAIN VALID NEW_DIRECTORY".into());}
     let (arms,tasks):(&[&str],&[&str])=match kind {
         "original"=>(&ARMS,&TASKS),
         "rules"=>(&RULE_ARMS,&["symbols","math","language"]),

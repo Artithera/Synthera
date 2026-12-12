@@ -156,3 +156,30 @@ The original stream command remains valid. Optional flags make experiments avail
 New models accept 1 to 1,024 populations, an eligible count within the stored count, a seed and a growth window (zero fixes eligibility). Credit windows accept 1 to 256 observations. Resume inherits architecture from the checkpoint and rejects architecture overrides. Training policies remain external to version 8; use the same flags for exact continuation.
 
 `--credit full|local|shared-local|selective`, `--horizon 1|2|4`, `--reset-shared N` (zero disables), `--forecast-decode W` (zero to one), and component multipliers `--encoder-rate`, `--decoder-rate`, `--forecast-rate`, `--recurrent-rate`, `--router-rate` (zero to one) are experimental. The joint gradient is clipped before component scaling. The reset policy clears shared context before a transition but retains local traces, and detaches shared gradients at the same boundary. Defaults reproduce the original objective. The CLI reports the selected training policy and local update/reset counts. See [HORIZONS.md](HORIZONS.md#next-research-phase-rule-learning-shared-credit-and-capacity) for matched research controls and limitations.
+
+
+## Wider representations and relational architecture
+
+The external observation port still accepts 16 normalized channels or a symbol. The experimental recurrent core now supports internal widths 16, 32, 64 and 128 through `Fabric<W>`, `FabricState<W>` and `Trainer<W>`. Existing `Network`, `State` and `Learner` names are width 16 aliases. Numerical frames are zero extended into the wider state; symbol embeddings and recurrent projections scale with internal width. The continuous output adapter uses only 16 rows. This separates input dimensionality from recurrent capacity, but it is not yet a learned perceptual encoder.
+
+- `--relations on` adds causal difference and elementwise product features from the preceding encoded observation, feeding them into the existing learned input and context projections. It uses no domain IDs, additional matrix weights, or rule scripts. Credit flows through consecutive encodings inside a window and detaches at its boundary. A reset also clears the previous observation.
+- `--routing hierarchical` uses groups of at most 32 populations. Above 32 eligible populations, a coarse competition among bank leaders selects one bank, then a fine competition selects one population within it. Both winning scores contribute to the differentiable gain; both keys receive credit. One recurrent population executes. At 1,024 eligible populations the upper bound is 64 key evaluations instead of 1,024. This is a key evaluation count, not a measured speedup. Coarse leaders can require an additional sparse gradient block.
+- `--growth gradual` recruits one or one quarter of current eligibility, whichever is greater, after the existing forecast progress gate. The gate can still respond to distribution changes. It does not establish mastery or solve interference.
+- `--smoothing 0.05` uses uniform symbol label smoothing during training only; evaluation remains unmasked. `--forecast-stride 2` samples approximately half the forecast decoder objectives using a deterministic lifetime index hash and rescales their weight. It does not skip the ordinary readout objective or recurrent step.
+
+```bash
+./target/release/synthera-substrate.exe train-stream train.txt validation.txt wide.synthera --width 32 --populations 64 --eligible 2 --growth-window 2048 --relations on --routing hierarchical --growth gradual --credit-window 128 --smoothing 0.05
+```
+
+Default width 16 with default architecture continues to write version 8. Wider or modified architectures write version 9 with internal width and architecture flags. The loader verifies the width, configuration, file length and checksum. The CLI selects the appropriate width for training continuation, prediction and generation. Training policies are still external to the checkpoint; repeat them for exact continuation. Existing Studio and GPU inference continue to use the original engine/layout; experimental wider and relation aware models are CPU only for now.
+
+## Frozen resident GPU readout training
+
+Windows Direct3D 11 now has an experimental training path for the original width 16 continuous substrate with fixed eligibility (at most 64 populations). The recurrent and forecast weights remain frozen. Each update dispatches independent recurrent episodes, writes the representations into device memory, then trains the shared symbol adapter with a clipped batch gradient and fixed learning rate on the device. No activation, gradient or probability readback is needed during training. The final readback is the 4,352 FP32 symbol adapter coefficients (17,408 bytes), regardless of the number of updates. This excludes uploads, buffer memory and final evaluation. The CPU reference implements the same frozen update. Full recurrent credit assignment and continuous output training on the GPU remain open.
+
+```bash
+./target/release/synthera-substrate.exe readout-study data/diverse-v2/train/mixed.txt data/diverse-v2/validation/mixed.txt experiments/readout-v1
+cargo test --release --locked resident_readout_matches_cpu -- --ignored --nocapture
+```
+
+The optional fourth study argument is an existing width 16 default architecture checkpoint with fixed eligibility. The study trains 16 KiB in 512 observation batches and evaluates 4 KiB. It records initialization and synchronized training times separately, probability parity, upload and readback bytes and dispatch count. It is a frozen readout comparison, not a benchmark of full neural training. Physical GPU correctness and performance remain unverified for this revision.

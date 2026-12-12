@@ -41,7 +41,7 @@ impl<const W: usize> Layout<W> {
     const DECODE: usize = 257 * W;
     const BIAS: usize = Self::DECODE + 256 * W;
     const VECTOR: usize = Self::BIAS + 256;
-    const FORECAST: usize = Self::VECTOR + W * W;
+    const FORECAST: usize = Self::VECTOR + D * W;
     const BASE: usize = Self::FORECAST + W * W;
     const KEY: usize = 2 * W * W;
     const LOCAL: usize = Self::KEY + 7 * W;
@@ -143,7 +143,7 @@ struct Traces<const W:usize> {
 impl<const W:usize> Default for Traces<W>{fn default()->Self{Self{chemical:[0.;W],protein:[0.;W]}}}
 #[derive(Clone)]
 pub struct FabricState<const W:usize> {
-    traces: Vec<Traces::<W>>,
+    traces: Vec<Traces<W>>,
     dirty:Vec<bool>,
     touched:Vec<usize>,
     representation: [f32; W],
@@ -212,8 +212,8 @@ struct Step<const W:usize> {
     previous:[f32;W],
     related:bool,
     prior: [f32; W],
-    old: Traces::<W>,
-    new: Traces::<W>,
+    old: Traces<W>,
+    new: Traces<W>,
     x: [f32; W],
     encoded:[f32; W],
     error: [f32; W],

@@ -92,15 +92,19 @@ pub(super) fn study(args:&[String])->Result<()>{
             let now=Instant::now();let c=train::process_cpu_time();
             if source>0{train_stage(&mut net,&mut learner,true,arm.ends_with("scrambled"),source,911,deadline)?;}
             if extra>0{train_stage(&mut net,&mut learner,false,false,extra,193,deadline)?;}
+            let first_wall=now.elapsed();
+            let first_cpu=train::process_cpu_time().zip(c).and_then(|(a,b)|a.checked_sub(b));
             let before=score(&net,true,0,1237)?.0;
             let target_before=score(&net,false,0,1237)?.0;
+            let now=Instant::now();let c=train::process_cpu_time();
             train_stage(&mut net,&mut learner,false,false,EXAMPLES,617,deadline)?;
-            let wall=now.elapsed().as_secs_f64()*1000.;
-            let cpu=train::process_cpu_time().zip(c).and_then(|(a,b)|a.checked_sub(b)).map(|x|x.as_secs_f64()*1000.).unwrap_or_default();
+            let wall=(first_wall+now.elapsed()).as_secs_f64()*1000.;
+            let second_cpu=train::process_cpu_time().zip(c).and_then(|(a,b)|a.checked_sub(b));
+            let cpu=first_cpu.zip(second_cpu).map(|(a,b)|format!("{:.4}",(a+b).as_secs_f64()*1000.)).unwrap_or_default();
             let after=score(&net,true,0,1237)?.0;
             let (target,exact)=score(&net,false,0,1237)?;
             let (remapped,rexact)=score(&net,false,64,1237)?;
-            writeln!(csv,"{seed},{arm},{source},{},{before:.6},{after:.6},{target_before:.6},{target:.6},{exact:.6},{remapped:.6},{rexact:.6},{wall:.4},{cpu:.4}",EXAMPLES+extra)?;
+            writeln!(csv,"{seed},{arm},{source},{},{before:.6},{after:.6},{target_before:.6},{target:.6},{exact:.6},{remapped:.6},{rexact:.6},{wall:.4},{cpu}",EXAMPLES+extra)?;
             csv.flush()?;println!("{arm} {seed}: paired={target:.3} exact={exact:.3}");
         }
     }

@@ -17,10 +17,10 @@ Synthera is experimental. Its current results support continued research, not a 
 | Computation | Sparse recurrent groups and multiscale traces | Sparse recurrent populations, shared state and prediction residuals |
 | Learning | Bounded temporal credit, sparse optimizers, optional memory | Learned retention, adaptive plasticity, latent forecasting and experimental recruitment |
 | Output | Byte prediction | Shared symbol and continuous output adapters |
-| Acceleration | CPU and restricted Direct3D 11 training | CPU training and resident Direct3D 11 batch inference |
-| Checkpoints | Versions 3 through 7 | Version 8 |
+| Acceleration | CPU and restricted Direct3D 11 training | CPU training, resident Direct3D 11 batch inference and experimental frozen symbol readout training |
+| Checkpoints | Versions 3 through 7 | Version 8 default; version 9 experimental |
 
-The continuous substrate currently uses a 16 dimensional internal representation, one selected population per observation and 18,960 parameters in its default experimental shape. Its router and populations receive no domain labels. Shared interfaces let the same recurrent substrate process different types of observations, but sharing weights does not yet establish shared concepts or cross domain knowledge transfer.
+The continuous substrate defaults to a 16 dimensional internal representation, one selected population per observation and 18,960 parameters. Experimental internal widths 32, 64 and 128, relation features, hierarchical routing and gradual recruitment are available without changing the 16 channel observation interface. Its router and populations receive no domain labels. Shared interfaces let the same recurrent substrate process different types of observations, but sharing weights does not yet establish shared concepts or cross domain knowledge transfer.
 
 The original byte engine powers Synthera Studio and remains available as a tested control. Both implementations preserve bounded recurrent state rather than requiring an expanding attention cache. The continuous implementation is the focus of the proposed **SESF 3.0: General Adaptive Computation** research phase.
 
@@ -53,7 +53,7 @@ The next milestone is demonstrating that SESF's advantages grow with capacity an
 5. Measure long context learning, abstraction, retention and cross domain transfer against tuned Transformer and recurrent controls.
 6. Promote mechanisms only when replicated measurements establish better capability per unit of computation.
 
-The first implementation step in this phase adds rule diagnostics, causal reference predictors, independent population capacity controls, experimental shared memory corruption, forecast supervision and component learning rates. Use the [rule and capacity studies](docs/HORIZONS.md#next-research-phase-rule-learning-shared-credit-and-capacity) to evaluate them; no new candidate has earned promotion.
+The completed rule and capacity pilots show substantial memorization of seen symbol transformations and no benefit from exposing all stored populations early. The next experimental batch introduces wider internal representations, causal relation features, hierarchical routing, gradual recruitment, label smoothing, sampled forecast supervision, cross interface binding tests and a resident GPU frozen readout trainer. See [the new studies](docs/HORIZONS.md#relational-width-routing-and-transfer-studies) and [GPU readout details](docs/SUBSTRATE.md#frozen-resident-gpu-readout-training). No new candidate has earned promotion; full recurrent GPU training remains open.
 
 The [active research roadmap](https://github.com/Artithera/Synthera/issues/9) tracks completed work, open questions, concrete experiments and advancement gates. [AGENTS.md](AGENTS.md) defines the engineering and resource constraints.
 
@@ -176,7 +176,7 @@ Six slots were the smallest tested cache that consistently beat the control on b
 3. **Predict.** Active groups contribute to a distribution over 256 possible bytes. Optional associative memory compares relay states against up to 256 earlier positions in the session and blends their observed continuations into the prediction.
 4. **Learn.** The trainer propagates errors through a bounded window. The memory variant also trains the vocabulary head directly so it keeps learning when retrieval supplies the correct byte.
 
-The core uses portable Rust with **zero external crates**. The desktop interface uses handwritten Win32 and GDI bindings. Checkpoints store the model in one versioned `.synthera` file. Existing checkpoints are never overwritten. The byte engine reads versions 3 through 7. Development schedules use version 7. The continuous substrate has its own version 8 reader and writer. Studio continues to use the byte engine.
+The core uses portable Rust with **zero external crates**. The desktop interface uses handwritten Win32 and GDI bindings. Checkpoints store the model in one versioned `.synthera` file. Existing checkpoints are never overwritten. The byte engine reads versions 3 through 7. Development schedules use version 7. The continuous substrate has its own version 8 and experimental version 9 reader and writer. Studio continues to use the byte engine.
 
 ## Run Synthera
 
