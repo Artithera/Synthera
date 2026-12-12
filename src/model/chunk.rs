@@ -31,15 +31,21 @@ pub(crate) struct Trace {
     medium:Option<Event>,slow:Option<Event>,
 }
 impl Trace {
+    pub(crate) fn event_rates(&self)->[Option<f32>;2] {
+        [&self.medium,&self.slow].map(|t|t.as_ref().map(|e|u8::from(e.event) as f32))
+    }
     pub(crate) fn probabilities(&self)->[Option<f32>;2] {
         [&self.medium,&self.slow].map(|t|t.as_ref().filter(|e|e.eligible).map(|e|e.p))
     }
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(crate) enum Mode { Learned,Fixed,Local,Ordered,Integrated,Semantic }
+pub(crate) enum Mode { Learned,Fixed,Local,Ordered,Integrated,Semantic,Stable,Wide }
 impl Mode {
-    pub(crate) fn ordered(self)->bool {matches!(self,Self::Ordered|Self::Integrated|Self::Semantic)}
-    pub(crate) fn integrated(self)->bool {matches!(self,Self::Integrated|Self::Semantic)}
+    pub(crate) fn ordered(self)->bool {matches!(self,Self::Ordered|Self::Integrated|Self::Semantic|Self::Stable|Self::Wide)}
+    pub(crate) fn integrated(self)->bool {matches!(self,Self::Integrated|Self::Semantic|Self::Stable|Self::Wide)}
+    pub(crate) fn semantic(self)->bool {matches!(self,Self::Semantic|Self::Stable|Self::Wide)}
+    pub(crate) fn stable(self)->bool {matches!(self,Self::Stable|Self::Wide)}
+    pub(crate) fn wide(self)->bool {self==Self::Wide}
     fn learned(self)->bool {self!=Self::Fixed && self!=Self::Local}
 }
 impl State {
@@ -55,15 +61,31 @@ fn lane(j:usize,pos:usize,mode:Mode)->usize {if mode.ordered(){(j+pos*7)%D}else{
 pub(crate) fn extend(w:&mut Vec<f32>,width:usize,banks:usize,mode:Mode,seed:u64){
     if !mode.integrated(){return;}
     w.resize(PARAMS+2*width,0.);
-    if mode==Mode::Semantic {
+    if mode.semantic() {
         let mut rng=Rng::new(seed^0x8a7b5913);
         w.extend((0..banks*D).map(|_|(rng.float()-0.5)*0.2));
     }
+    if mode.wide(){w.extend(initialize(seed^0x191c727a));}
 }
 pub(crate) fn bank_score(w:&[f32],width:usize,bank:usize,input:u16,context:&V)->f32 {
     let at=PARAMS+2*width+bank*D;
     let e=embedding(w,input);
     w[at..at+D].iter().zip(e.iter().zip(context)).map(|(k,(a,b))|k*(a+b)).sum::<f32>()*SCALE
+}
+pub(crate) fn wide_offset(width:usize,banks:usize)->usize {PARAMS+2*width+banks*D}
+pub(crate) fn bounded_bank_score(w:&[f32],width:usize,bank:usize,input:u16,context:&V,mode:Mode)->f32 {
+    let raw=bank_score(w,width,bank,input,context);if mode.stable(){raw.tanh()}else{raw}
+}
+pub(crate) fn bounded_drive(w:&[f32],width:usize,j:usize,input:u16,context:&V,mode:Mode)->f32 {
+    if !mode.stable(){return drive(w,width,j,input,context);}
+    0.25*(w[PARAMS+j].tanh()*embedding(w,input)[j%D]+w[PARAMS+width+j].tanh()*context[j%D])
+}
+pub(crate) fn bounded_drive_reverse(w:&[f32],grad:&mut[f32],width:usize,j:usize,input:u16,context:&V,delta:f32,prior:&mut V,mode:Mode){
+    if !mode.stable(){drive_reverse(w,grad,width,j,input,context,delta,prior);return;}
+    let lane=j%D;let e=input as usize*D+lane;
+    let a=w[PARAMS+j].tanh();let b=w[PARAMS+width+j].tanh();let d=0.25*delta;
+    grad[PARAMS+j]+=d*(1.-a*a)*w[e];grad[PARAMS+width+j]+=d*(1.-b*b)*context[lane];
+    grad[e]+=d*a;prior[lane]+=d*b;
 }
 pub(crate) fn drive(w:&[f32],width:usize,j:usize,input:u16,context:&V)->f32 {
     w[PARAMS+j]*embedding(w,input)[j%D]+w[PARAMS+width+j]*context[j%D]
@@ -169,7 +191,7 @@ pub(crate) fn forward(w:&[f32],st:&mut State,input:u16,bus:&[f32],
 struct Adj {prev:V,sum:V,h:V,smooth:V}
 #[derive(Default)]
 pub(crate) struct Backward {x:V,stages:[Adj;2]}
-fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32)->V {
+fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32,limit:usize)->V {
     let d=*adj;let mut old=Adj::default();
     let mut dx=[0.;D];let mut dp=0.;
     for j in 0..D {dx[j]=d.prev[j]+d.sum[lane(j,if e.event{0}else{e.old.count},mode)];}
@@ -190,7 +212,11 @@ fn reverse_step(w:&[f32],grad:&mut[f32],e:&Event,adj:&mut Adj,mode:Mode,mean:f32
     if e.eligible && mode.learned() {
         // Smoothing supplies the task gradient at actual boundaries. The
         // mean-rate objective supplies a gradient at every eligible input.
-        dp+=2.*RATIO*(mean-TARGET);
+        if mode.stable() {
+            // Straight-through derivative of squared observed event-rate error.
+            // Mandatory minimum/maximum events do not have a learnable choice.
+            if e.old.count>=2 && e.old.count<limit {dp+=2.*RATIO*(mean-TARGET);}
+        }else{dp+=2.*RATIO*(mean-TARGET);}
         let (q,k,qn,kn,cos)=similarity(w,&e.input,&e.old.prev);
         let dz=dp*e.p*(1.-e.p);
         grad[0]+=dz;
@@ -221,12 +247,12 @@ impl Backward {
         if mode!=Mode::Local {for j in 0..D {self.stages[0].smooth[j]+=0.5*shared[j];self.stages[1].smooth[j]+=0.5*shared[j];}}
         if let Some(s)=&tr.slow {
             let ds=reverse_step(&w[EMB+STAGE..HEAD],&mut grad[EMB+STAGE..HEAD],
-                s,&mut self.stages[1],mode,means[1]);
+                s,&mut self.stages[1],mode,means[1],8);
             for j in 0..D {self.stages[0].smooth[j]+=ds[j];}
         }
         if let Some(m)=&tr.medium {
             let dm=reverse_step(&w[EMB..EMB+STAGE],&mut grad[EMB..EMB+STAGE],
-                m,&mut self.stages[0],mode,means[0]);
+                m,&mut self.stages[0],mode,means[0],12);
             for j in 0..D {dx[j]+=dm[j];}
         }
         let mut old=[0.;D];

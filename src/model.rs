@@ -144,6 +144,8 @@ pub struct Session {
     fabric: fabric::State,
     hierarchy: hierarchy::State,
     chunk: chunk::State,
+    wide_chunk:chunk::State,
+    bank_visits:Vec<u64>,
     pool: Vec<Vec<CellTrace>>,
     v: Vec<f32>,
     pub(crate) c: Vec<f32>,
@@ -163,7 +165,7 @@ impl Session {
     pub fn new(config: &Config) -> Self {
         let units = config.groups * config.width;
         Self {
-            fabric: fabric::State::default(), hierarchy: hierarchy::State::default(), chunk:chunk::State::default(), pool: Vec::new(),
+            fabric: fabric::State::default(), hierarchy: hierarchy::State::default(), chunk:chunk::State::default(), wide_chunk:chunk::State::default(), bank_visits:Vec::new(), pool: Vec::new(),
             v: vec![0.0; units], c: vec![0.0; units], p: vec![0.0; units],
             bus: vec![0.0; config.width],
             previous_bus: vec![0.0; config.width],
@@ -247,6 +249,7 @@ impl CellTrace {
 pub(crate) struct Trace {
     pub hierarchy: Option<Box<hierarchy::Trace>>,
     pub chunk: Option<Box<chunk::Trace>>,
+    pub wide_chunk:Option<Box<chunk::Trace>>,
     pub slow: Vec<f32>,
     pub memory: Option<Box<memory::Gradient>>,
     pub input: u16,
@@ -871,13 +874,18 @@ fn route_banked(config: &Config, router: &[f32], session: &mut Session, input: u
 pub(crate) fn bank_of(group:usize,groups:usize)->usize {
     ((group+1)*groups.div_ceil(64)-1)/groups
 }
-fn route_semantic(config:&Config,router:&[f32],session:&mut Session,input:u16,w:&[f32]){
+fn route_semantic(config:&Config,router:&[f32],session:&mut Session,input:u16,w:&[f32],mode:chunk::Mode){
     let banks=config.groups.div_ceil(64);
     let context=session.chunk.context();
     // Deterministic sparse exploration, independent of the prediction target.
+    if mode.stable(){session.bank_visits.resize(banks,0);}
     let bank=if session.ticks%16==0 {((session.ticks/16)%banks as u64) as usize}
-        else {(0..banks).map(|b|(b,chunk::bank_score(w,config.width,b,input,&context)))
-            .max_by(|a,b|a.1.total_cmp(&b.1).then_with(||b.0.cmp(&a.0))).unwrap().0};
+        else {(0..banks).map(|b|{
+            let score=chunk::bounded_bank_score(w,config.width,b,input,&context,mode);
+            let penalty=if mode.stable(){0.10*((1.+session.bank_visits[b] as f32)/(1.+session.ticks as f32/banks as f32)).ln()}else{0.};
+            (b,score-penalty)
+        }).max_by(|a,b|a.1.total_cmp(&b.1).then_with(||b.0.cmp(&a.0))).unwrap().0};
+    if mode.stable(){session.bank_visits[bank]+=1;}
     route_bank(config,router,session,input,bank,banks);
 }
 fn route_bank(config:&Config,router:&[f32],session:&mut Session,input:u16,bank:usize,banks:usize){
@@ -989,8 +997,8 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
         let b = group(g);
         let begin = g * width;
         let range = begin..begin + width;
-        let semantic_gain=if fabric.chunk_mode()==Some(chunk::Mode::Semantic){
-            chunk::bank_score(fabric.hierarchy_weights(),width,bank_of(g,config.groups),input,&shared_context)
+        let semantic_gain=if let Some(mode)=fabric.chunk_mode().filter(|m|m.semantic()){
+            chunk::bounded_bank_score(fabric.hierarchy_weights(),width,bank_of(g,config.groups),input,&shared_context,mode)
         }else{0.};
         let gain = 2.0 * sigmoid(router[input as usize * config.groups + g]
             + session.fabric.offsets.get(g).copied().unwrap_or(0.)+semantic_gain);
@@ -1034,7 +1042,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
                 + (b.lateral[j] + fast_lateral) * neighbor
                 + b.relay[j] * session.previous_bus[j]
                 + fabric.extra(&session.fabric, g, j)
-                + if integrated {chunk::drive(fabric.hierarchy_weights(),width,j,input,&shared_context)}else{0.};
+                + if let Some(mode)=fabric.chunk_mode().filter(|m|m.integrated()) {chunk::bounded_drive(fabric.hierarchy_weights(),width,j,input,&shared_context,mode)}else{0.};
             let drive = if fabric.mesh() { drive + fabric.mesh_drive(g, j, &session.fabric.old_group, &session.previous_bus) } else { drive };
             let activation = (drive * (1.0 + excitability)).tanh();
             let gate = sigmoid(b.gate[j] + 0.12 * old_p + 0.20 * session.surprise);
@@ -1101,6 +1109,10 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     let chunk_trace=if let Some(mode)=fabric.chunk_mode(){
         chunk::forward(fabric.hierarchy_weights(),&mut session.chunk,input,&session.bus,&mut logits,mode,RECORD)
     }else{None};
+    let wide_trace=if fabric.chunk_mode().is_some_and(chunk::Mode::wide){
+        let at=chunk::wide_offset(width,config.groups.div_ceil(64));
+        chunk::forward(&fabric.hierarchy_weights()[at..],&mut session.wide_chunk,input,&session.bus,&mut logits,chunk::Mode::Stable,RECORD)
+    }else{None};
     let hierarchy_trace=if fabric.hierarchy() && fabric.chunk_mode().is_none(){
         hierarchy::forward(fabric.hierarchy_weights(),&mut session.hierarchy,input,&session.bus,&mut logits,fabric.fixed_hierarchy(),fabric.hard_hierarchy(),RECORD)
     }else{None};
@@ -1134,6 +1146,7 @@ fn evolve<'a, const RECORD: bool, F: Fn(usize) -> &'a Group>(
     Trace {
         hierarchy: hierarchy_trace,
         chunk:chunk_trace,
+        wide_chunk:wide_trace,
         slow,
         memory: None,
         input,

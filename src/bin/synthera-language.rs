@@ -158,7 +158,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("synthera-language --train FILE --valid FILE --out NEW_DIRECTORY [--preset smoke|1m|5m|10m|sparse4m|sparse17m|banked67m|banked250m|banked1b --train-kib 64 --valid-kib 16 --epochs 3 --lr 0.04 --chunk 64 --route-every 1 --seed 73 --budget-seconds 600 --resume-dir PRIOR_RESULTS --credit-window 64 --future-word-weight 0 --memory on|off]");
         println!("Additional options: --pathways consolidate,recruit --optimizer sgd|momentum|sparse-momentum --backend cpu|gpu|auto --sequences 1 --sequence-context reset|carry --update-bytes N --lr-scale none|sqrt|linear --lr-reference-bytes 128 --momentum-beta 0.9 --momentum-scale fixed|bytes --warmup-bytes N --decay-bytes N --lr-floor 0.1 --adaptive-lr on|off --gpu-resident-heads on|off --samples on|off --references on|off --reasoning on|off --curriculum off|mixed");
-        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed hierarchy-hard chunk chunk-fixed chunk-local chunk-ordered chunk-integrated chunk-semantic");
+        println!("Pathways (comma separated): scales context relay refresh selective electric consolidate recruit trace mesh bind rewire banked hierarchy hierarchy-fixed hierarchy-hard chunk chunk-fixed chunk-local chunk-ordered chunk-integrated chunk-semantic chunk-stable chunk-wide");
         println!("synthera-language compare TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB budget_ms [intrinsic|trace|mesh|capacity]]");
         println!("synthera-language batch-study|optimizer-study TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB seed]");
         println!("synthera-language optimizer-grid TRAIN_FILE VALID_FILE NEW_DIRECTORY [train_KiB]");
@@ -269,7 +269,7 @@ fn run(args: &[String]) -> Result<()> {
         || !(0.0..=1.0).contains(&future_word_weight) {
         return Err("invalid training objective or credit window".into());
     }
-    if groups>256 && !matches!(pathways,Some("electric,banked"|"banked"|"electric,banked,hierarchy"|"electric,banked,hierarchy-fixed"|"banked,hierarchy"|"banked,hierarchy-fixed"|"electric,banked,hierarchy-hard"|"banked,hierarchy-hard"|"electric,banked,chunk"|"banked,chunk"|"electric,banked,chunk-fixed"|"banked,chunk-fixed"|"electric,banked,chunk-local"|"banked,chunk-local"|"electric,banked,chunk-ordered"|"banked,chunk-ordered"|"electric,banked,chunk-integrated"|"banked,chunk-integrated"|"electric,banked,chunk-semantic"|"banked,chunk-semantic")) {
+    if groups>256 && !matches!(pathways,Some("electric,banked"|"banked"|"electric,banked,hierarchy"|"electric,banked,hierarchy-fixed"|"banked,hierarchy"|"banked,hierarchy-fixed"|"electric,banked,hierarchy-hard"|"banked,hierarchy-hard"|"electric,banked,chunk"|"banked,chunk"|"electric,banked,chunk-fixed"|"banked,chunk-fixed"|"electric,banked,chunk-local"|"banked,chunk-local"|"electric,banked,chunk-ordered"|"banked,chunk-ordered"|"electric,banked,chunk-integrated"|"banked,chunk-integrated"|"electric,banked,chunk-semantic"|"banked,chunk-semantic"|"electric,banked,chunk-stable"|"banked,chunk-stable"|"electric,banked,chunk-wide"|"banked,chunk-wide")) {
         return Err("large presets require banked pathways, optionally electric and hierarchy".into());
     }
     if groups>256 && (optimizer=="momentum" || memory==Some(true) || future_word_weight!=0.0) {
@@ -363,7 +363,7 @@ fn run(args: &[String]) -> Result<()> {
             requested.sort_unstable();active.sort_unstable();
             if requested!=active {
                 // A neutral shared decoder can be appended; other replacements remain prohibited.
-                if !requested.iter().any(|&s|matches!(s,"hierarchy"|"hierarchy-fixed"|"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic")) {return Err("init-run requires identical pathways or neutral hierarchy extension".into());}
+                if !requested.iter().any(|&s|matches!(s,"hierarchy"|"hierarchy-fixed"|"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide")) {return Err("init-run requires identical pathways or neutral hierarchy extension".into());}
                 model.enable_pathways(spec)?;
                 upgraded=true;
             }
@@ -426,7 +426,7 @@ fn run(args: &[String]) -> Result<()> {
     let mut contexts = File::create(out.join("context.csv"))?;
     writeln!(contexts, "{}", context::HEADER)?;
     context::report(&model, &valid, start_epoch, &mut contexts, || budget(start, seconds))?;
-    let hierarchical=model.pathways().split(',').any(|s|matches!(s,"hierarchy"|"hierarchy-fixed"|"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"));
+    let hierarchical=model.pathways().split(',').any(|s|matches!(s,"hierarchy"|"hierarchy-fixed"|"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide"));
     if hierarchical {hierarchy_report(&model,&valid,start_epoch,&out,||budget(start,seconds))?;}
     let mut latest_epoch = start_epoch;
     let mut previous_loss=initial.bits_per_byte();
@@ -559,7 +559,7 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
     }
     let (steps,sums,hard)=session.hierarchy_statistics();
     if steps==0{return Err("missing hierarchy statistics".into());}
-    let chunk_mode=model.pathways().split(',').any(|s|matches!(s,"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"));
+    let chunk_mode=model.pathways().split(',').any(|s|matches!(s,"chunk"|"chunk-fixed"|"chunk-local"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide"));
     let decisions=if chunk_mode {session.chunk_decisions()}else{[steps;2]};
     let means=std::array::from_fn::<_,2,_>(|k|sums[k]/decisions[k].max(1) as f64);
     let file=out.join("hierarchy.csv");
@@ -574,7 +574,7 @@ fn hierarchy_report(model:&Model,valid:&[u8],epoch:u64,out:&Path,check:impl Fn()
         if new {writeln!(csv,"epoch,bytes,medium_decisions,slow_decisions,medium_events,slow_events,medium_events_per_byte,slow_events_per_byte,mean_medium_probability,mean_slow_probability")?;}
         writeln!(csv,"{epoch},{steps},{},{},{},{},{:.8},{:.8},{:.8},{:.8}",decisions[0],decisions[1],hard[0],hard[1],hard[0] as f64/steps as f64,hard[1] as f64/steps as f64,means[0],means[1])?;
     }
-    if model.pathways().split(',').any(|s|matches!(s,"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic")) {
+    if model.pathways().split(',').any(|s|matches!(s,"hierarchy-hard"|"chunk"|"chunk-fixed"|"chunk-ordered"|"chunk-integrated"|"chunk-semantic"|"chunk-stable"|"chunk-wide")) {
         console::field("Discrete state updates",format!("medium {:.2}% / slow {:.2}%",100.*hard[0] as f64/steps as f64,100.*hard[1] as f64/steps as f64));
     }
     Ok(())

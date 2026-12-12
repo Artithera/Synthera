@@ -279,9 +279,15 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
 
     let chunk_mode=model.fabric.chunk_mode();
     let mut chunk=chunk_mode.map(|_|crate::model::chunk::Backward::default());
+    let mut wide=chunk_mode.filter(|m|m.wide()).map(|_|crate::model::chunk::Backward::default());
+    let mut wide_means=[0.;2];let mut wide_counts=[0u32;2];
+    if wide.is_some(){for step in window {if let Some(t)=&step.wide_chunk {
+        for (k,p) in t.event_rates().into_iter().enumerate(){if let Some(p)=p{wide_means[k]+=p;wide_counts[k]+=1;}}
+    }}}
+    for k in 0..2 {wide_means[k]/=wide_counts[k].max(1) as f32;}
     let mut chunk_means=[0.;2];let mut chunk_counts=[0u32;2];
     if chunk.is_some(){for step in window {if let Some(t)=&step.chunk {
-        for (k,p) in t.probabilities().into_iter().enumerate(){if let Some(p)=p{chunk_means[k]+=p;chunk_counts[k]+=1;}}
+        for (k,p) in if chunk_mode.is_some_and(crate::model::chunk::Mode::stable){t.event_rates()}else{t.probabilities()}.into_iter().enumerate(){if let Some(p)=p{chunk_means[k]+=p;chunk_counts[k]+=1;}}
     }}}
     for k in 0..2 {chunk_means[k]/=chunk_counts[k].max(1) as f32;}
     let mut hierarchy= (model.fabric.hierarchy() && chunk_mode.is_none()).then(crate::model::hierarchy::Backward::default);
@@ -329,6 +335,11 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
         if let (Some(c),Some(trace),Some(path),Some(mode))=(&mut chunk,&step.chunk,&mut pathways,chunk_mode) {
             c.reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),trace,
                 step.input,&dlogits,&mut dbus,detach,mode,chunk_means);
+        }
+        if let (Some(h),Some(trace),Some(path))=(&mut wide,&step.wide_chunk,&mut pathways) {
+            let at=crate::model::chunk::wide_offset(width,cfg.groups.div_ceil(64));
+            h.reverse(&model.fabric.hierarchy_weights()[at..],&mut model.fabric.hierarchy_gradient(&mut path.grad)[at..],trace,
+                step.input,&dlogits,&mut dbus,detach,crate::model::chunk::Mode::Stable,wide_means);
         }
         let mut prior_chunk=[0.;crate::model::chunk::D];
         // Cross entropy -> output heads, differentiable routing gains and state.
@@ -379,10 +390,13 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
             let index = step.input as usize * cfg.groups + g;
             let delta = d_gain * cell.gain * (1.0 - cell.gain * 0.5);
             router_grad(index,delta);
-            if chunk_mode==Some(crate::model::chunk::Mode::Semantic) {
+            if let Some(mode)=chunk_mode.filter(|m|m.semantic()) {
                 let tr=step.chunk.as_ref().unwrap();let path=pathways.as_mut().unwrap();
+                let bank=crate::model::bank_of(g,cfg.groups);
+                let score=crate::model::chunk::bounded_bank_score(model.fabric.hierarchy_weights(),width,bank,step.input,tr.prior_context(),mode);
+                let d=if mode.stable(){delta*(1.-score*score)}else{delta};
                 crate::model::chunk::bank_reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),width,
-                    crate::model::bank_of(g,cfg.groups),step.input,tr.prior_context(),delta,&mut prior_chunk);
+                    bank,step.input,tr.prior_context(),d,&mut prior_chunk);
             }
             if let Some(path) = &mut pathways { path.gain(&model.fabric, g, delta, &features); }
         }
@@ -467,9 +481,9 @@ fn update_objective<const THROUGH_TIME: bool, const SPAN: usize>(
                     }
                 }
 
-                if chunk_mode.is_some_and(crate::model::chunk::Mode::integrated) {
+                if let Some(mode)=chunk_mode.filter(|m|m.integrated()) {
                     let tr=step.chunk.as_ref().unwrap();let path=pathways.as_mut().unwrap();
-                    crate::model::chunk::drive_reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),width,j,step.input,tr.prior_context(),drive_grad,&mut prior_chunk);
+                    crate::model::chunk::bounded_drive_reverse(model.fabric.hierarchy_weights(),model.fabric.hierarchy_gradient(&mut path.grad),width,j,step.input,tr.prior_context(),drive_grad,&mut prior_chunk,mode);
                 }
                 grad.embed[step.input as usize * width + j] += drive_grad;
                 grad.electrical[j] += drive_grad * cell.old_v[j];

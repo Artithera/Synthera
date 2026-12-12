@@ -25,9 +25,11 @@ const CHUNK_LOCAL:u32=524288;
 const CHUNK_ORDERED:u32=1<<20;
 const CHUNK_INTEGRATED:u32=1<<21;
 const CHUNK_SEMANTIC:u32=1<<22;
-const CHUNKS:u32=CHUNK|CHUNK_FIXED|CHUNK_LOCAL|CHUNK_ORDERED|CHUNK_INTEGRATED|CHUNK_SEMANTIC;
+const CHUNK_STABLE:u32=1<<23;
+const CHUNK_WIDE:u32=1<<24;
+const CHUNKS:u32=CHUNK|CHUNK_FIXED|CHUNK_LOCAL|CHUNK_ORDERED|CHUNK_INTEGRATED|CHUNK_SEMANTIC|CHUNK_STABLE|CHUNK_WIDE;
 const HIERARCHIES:u32=HIERARCHY|HIERARCHY_FIXED|HIERARCHY_HARD|CHUNKS;
-const NAMES: [(&str, u32); 22] = [
+const NAMES: [(&str, u32); 24] = [
     ("scales", SCALES),
     ("context", CONTEXT),
     ("relay", LINK),
@@ -50,6 +52,8 @@ const NAMES: [(&str, u32); 22] = [
     ("chunk-ordered",CHUNK_ORDERED),
     ("chunk-integrated",CHUNK_INTEGRATED),
     ("chunk-semantic",CHUNK_SEMANTIC),
+    ("chunk-stable",CHUNK_STABLE),
+    ("chunk-wide",CHUNK_WIDE),
 ];
 const HORIZONS: [f32; 3] = [8., 64., 256.];
 const CHANNELS: usize = 4;
@@ -179,7 +183,7 @@ impl Fabric {
         if flags&CHUNKS!=0 {
             weights.extend(super::chunk::initialize(cfg.seed));
             if let Some(mode)=Self::mode(flags){
-                if mode==super::chunk::Mode::Semantic && flags&BANKED==0 {return Err("semantic routing requires banked pathways".into());}
+                if mode.semantic() && flags&BANKED==0 {return Err("semantic routing requires banked pathways".into());}
                 super::chunk::extend(&mut weights,cfg.width,cfg.groups.div_ceil(64),mode,cfg.seed);
             }
         }
@@ -224,13 +228,13 @@ impl Fabric {
     pub fn hard_hierarchy(&self)->bool {self.flags&HIERARCHY_HARD!=0}
     fn mode(flags:u32)->Option<super::chunk::Mode>{
         use super::chunk::Mode;
-        match flags&CHUNKS {CHUNK=>Some(Mode::Learned),CHUNK_FIXED=>Some(Mode::Fixed),CHUNK_LOCAL=>Some(Mode::Local),CHUNK_ORDERED=>Some(Mode::Ordered),CHUNK_INTEGRATED=>Some(Mode::Integrated),CHUNK_SEMANTIC=>Some(Mode::Semantic),_=>None}
+        match flags&CHUNKS {CHUNK=>Some(Mode::Learned),CHUNK_FIXED=>Some(Mode::Fixed),CHUNK_LOCAL=>Some(Mode::Local),CHUNK_ORDERED=>Some(Mode::Ordered),CHUNK_INTEGRATED=>Some(Mode::Integrated),CHUNK_SEMANTIC=>Some(Mode::Semantic),CHUNK_STABLE=>Some(Mode::Stable),CHUNK_WIDE=>Some(Mode::Wide),_=>None}
     }
     pub fn chunk_mode(&self)->Option<super::chunk::Mode>{Self::mode(self.flags)}
     pub fn hierarchy_weights(&self)->&[f32]{&self.weights[self.hierarchy_offset..]}
     pub fn hierarchy_gradient<'a>(&self,grad:&'a mut[f32])->&'a mut[f32]{&mut grad[self.hierarchy_offset..]}
     pub fn hierarchy_extension_of(&self,old:&Self)->bool {
-        self.hierarchy() && self.chunk_mode()!=Some(super::chunk::Mode::Semantic) && !old.hierarchy() && self.flags&!HIERARCHIES==old.flags && old.weights.is_empty()
+        self.hierarchy() && !self.chunk_mode().is_some_and(super::chunk::Mode::semantic) && !old.hierarchy() && self.flags&!HIERARCHIES==old.flags && old.weights.is_empty()
     }
     pub fn enhanced(&self) -> bool {
         self.flags & (ELECTRIC | CONSOLIDATE | TRACE_READOUT) != 0
@@ -400,8 +404,8 @@ impl Fabric {
             st.skipped = 0;
         }
         st.decisions += 1;
-        if self.chunk_mode()==Some(super::chunk::Mode::Semantic) {
-            super::route_semantic(cfg,router,s,input,self.hierarchy_weights());
+        if let Some(mode)=self.chunk_mode().filter(|m|m.semantic()) {
+            super::route_semantic(cfg,router,s,input,self.hierarchy_weights(),mode);
         }else if self.banked() { super::route_banked(cfg,router,s,input); }
         else { route(cfg, router, s, input, every); }
         if learn {
